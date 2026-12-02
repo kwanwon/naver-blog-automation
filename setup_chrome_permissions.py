@@ -12,36 +12,15 @@ import subprocess
 from pathlib import Path
 
 def setup_chrome_clipboard_permissions():
-    """Chrome 브라우저의 클립보드 권한을 자동으로 허용하도록 설정"""
+    """자동화 전용 Chrome 프로필의 클립보드 권한을 자동으로 허용하도록 설정 (개인 Chrome 종료 금지)"""
     
-    print("🔧 Chrome 클립보드 권한 자동 설정 시작...")
+    print("🔧 자동화 전용 Chrome 프로필 클립보드 권한 설정 시작...")
     
-    # 운영체제별 Chrome 설정 경로
-    system = platform.system()
+    # 모든 OS에서 자동화 전용 프로필(~/naver_automation_profile)만 대상으로 설정
+    chrome_config_path = os.path.expanduser("~/naver_automation_profile")
+    preferences_path = os.path.join(chrome_config_path, "Default", "Preferences")
     
-    if system == "Darwin":  # macOS
-        chrome_config_path = os.path.expanduser("~/Library/Application Support/Google/Chrome")
-        preferences_path = os.path.join(chrome_config_path, "Default", "Preferences")
-    elif system == "Windows":
-        chrome_config_path = os.path.expanduser("~/AppData/Local/Google/Chrome/User Data")
-        preferences_path = os.path.join(chrome_config_path, "Default", "Preferences")
-    else:  # Linux
-        chrome_config_path = os.path.expanduser("~/.config/google-chrome")
-        preferences_path = os.path.join(chrome_config_path, "Default", "Preferences")
-    
-    print(f"Chrome 설정 경로: {chrome_config_path}")
-    
-    # Chrome이 실행 중인지 확인하고 종료
-    try:
-        if system == "Darwin":
-            subprocess.run(["pkill", "-f", "Google Chrome"], check=False)
-        elif system == "Windows":
-            subprocess.run(["taskkill", "/f", "/im", "chrome.exe"], check=False)
-        else:
-            subprocess.run(["pkill", "-f", "chrome"], check=False)
-        print("✅ Chrome 프로세스 종료 완료")
-    except Exception as e:
-        print(f"Chrome 프로세스 종료 중 오류 (무시): {e}")
+    print(f"자동화 Chrome 프로필 경로: {chrome_config_path}")
     
     # 설정 디렉토리 생성
     os.makedirs(os.path.dirname(preferences_path), exist_ok=True)

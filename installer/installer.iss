@@ -22,7 +22,7 @@ AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
 
 ; 설치 폴더 설정
-DefaultDirName=C:\{#MyAppName}
+DefaultDirName={localappdata}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 
@@ -66,6 +66,17 @@ Type: filesandordirs; Name: "{app}\*.log"
 Type: filesandordirs; Name: "{app}\__pycache__"
 
 [Code]
+function IsChromeInstalled(): Boolean;
+begin
+  Result :=
+    RegKeyExists(HKCU, 'SOFTWARE\Google\Chrome') or
+    RegKeyExists(HKLM32, 'SOFTWARE\Google\Chrome') or
+    (IsWin64 and RegKeyExists(HKLM64, 'SOFTWARE\Google\Chrome')) or
+    FileExists(ExpandConstant('{localappdata}\Google\Chrome\Application\chrome.exe')) or
+    FileExists(ExpandConstant('{pf32}\Google\Chrome\Application\chrome.exe')) or
+    (IsWin64 and FileExists(ExpandConstant('{pf64}\Google\Chrome\Application\chrome.exe')));
+end;
+
 // 설치 후 Chrome 설치 확인 및 안내
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
@@ -73,8 +84,8 @@ begin
   
   if CurPageID = wpSelectTasks then
   begin
-    // Chrome 설치 여부 확인
-    if not RegKeyExists(HKEY_LOCAL_MACHINE, 'SOFTWARE\Google\Chrome') then
+    // Chrome 설치 여부 확인 (64비트/32비트/사용자별 설치 모두 확인)
+    if not IsChromeInstalled() then
     begin
       if MsgBox('Chrome 브라우저가 설치되어 있지 않습니다.' + #13#10 + 
                 '블로그 자동화 프로그램을 사용하려면 Chrome 브라우저가 필요합니다.' + #13#10 + 

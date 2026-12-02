@@ -43,20 +43,26 @@ class NaverBlogCommentReply:
             return value
         
         try:
-            # 🆕 user_settings.txt (JSON 형식)에서 blog_url 로드 시도
-            settings_paths = [
+            # 🆕 user_settings.txt (JSON 형식)에서 blog_url / naver_id 로드 시도 (get_user_settings_path 1순위)
+            settings_paths = []
+            try:
+                from utils.path_utils import get_user_settings_path
+                settings_paths.append(get_user_settings_path())
+            except Exception:
+                pass
+            settings_paths.extend([
                 os.path.join(os.path.dirname(__file__), '..', 'config', 'user_settings.txt'),
                 os.path.join(os.path.dirname(__file__), 'config', 'user_settings.txt'),
-            ]
+            ])
             for path in settings_paths:
-                if os.path.exists(path):
+                if path and os.path.exists(path):
                     with open(path, 'r', encoding='utf-8') as f:
                         content = f.read().strip()
                         if content:
                             try:
                                 # JSON 형식인 경우
                                 data = json.loads(content)
-                                blog_url = data.get('blog_url', '')
+                                blog_url = data.get('blog_url', '') or data.get('naver_id', '')
                                 if blog_url:
                                     blog_id = extract_id_from_url(blog_url)
                                     if blog_id:
@@ -74,9 +80,8 @@ class NaverBlogCommentReply:
         except Exception as e:
             print(f"⚠️ 블로그 ID 로드 중 오류: {e}")
         
-        # 🆕 기본값 (설정 파일에서 못 찾으면 하드코딩 사용)
-        print("ℹ️ 블로그 ID: 기본값 사용 (gm2hapkido)")
-        return "gm2hapkido"
+        print("⚠️ [경고] 설정 파일에서 블로그 ID/URL을 찾을 수 없습니다. 사용자 설정에 블로그 주소를 입력해주세요.")
+        return ""
     
     def set_my_blog_id(self, blog_id):
         """내 블로그 아이디 설정"""
@@ -388,14 +393,14 @@ class NaverBlogCommentReply:
                     except Exception:
                         new_url = current_url
                     
-                    if new_url != current_url and "blog.naver.com" in new_url:
-                        unread_links.append({'url': new_url, 'type': current_type})
-                        print(f"    ✅ URL 수집: {new_url[:50]}... (타입: {current_type})")
-                        processed_count += 1
-                    elif "m.blog.naver.com" in new_url:
+                    if new_url != current_url and "m.blog.naver.com" in new_url:
                         pc_url = new_url.replace("m.blog.naver.com", "blog.naver.com")
                         unread_links.append({'url': pc_url, 'type': current_type})
                         print(f"    ✅ URL 수집 (모바일→PC 변환): {pc_url[:50]}... (타입: {current_type})")
+                        processed_count += 1
+                    elif new_url != current_url and "blog.naver.com" in new_url:
+                        unread_links.append({'url': new_url, 'type': current_type})
+                        print(f"    ✅ URL 수집: {new_url[:50]}... (타입: {current_type})")
                         processed_count += 1
                     else:
                         print(f"    ⚠️ URL 수집 불가 (삭제된 댓글): {new_url[:50]}...")
@@ -741,11 +746,38 @@ class NaverBlogCommentReply:
                         except:
                             pass  # 원본 댓글 (대댓글 아님)
                         
-                        # [중복 방지] 해당 댓글에 내 답글이 이미 있는지 확인
+                        # [중복 방지] 해당 댓글에 내 답글이 이미 있는지 확인 (접힌 답글이 있으면 먼저 펼치기)
                         has_my_reply = False
                         try:
-                            # 대댓글 영역 확인
-                            reply_area = comment_box.find_element(By.XPATH, "./following-sibling::div[contains(@class, 'u_cbox_reply_area')]")
+                            reply_area = None
+                            try:
+                                reply_area = comment_box.find_element(By.XPATH, "./following-sibling::div[contains(@class, 'u_cbox_reply_area')]")
+                            except Exception:
+                                reply_area = None
+
+                            # 접힌 답글 펼치기: 답글 수(u_cbox_reply_cnt)가 1 이상인데 보이는 자식 댓글이 없으면 버튼 클릭
+                            try:
+                                cnt_els = comment_box.find_elements(By.CSS_SELECTOR, ".u_cbox_reply_cnt")
+                                cnt_val = int(cnt_els[0].text.strip()) if cnt_els and cnt_els[0].text.strip().isdigit() else 0
+                                if cnt_val > 0:
+                                    visible_children = []
+                                    if reply_area:
+                                        visible_children = [
+                                            el for el in reply_area.find_elements(By.CSS_SELECTOR, ".u_cbox_comment_box")
+                                            if el.is_displayed()
+                                        ]
+                                    if not visible_children:
+                                        toggle_btns = comment_box.find_elements(By.CSS_SELECTOR, ".u_cbox_btn_reply")
+                                        if toggle_btns:
+                                            self.driver.execute_script("arguments[0].click();", toggle_btns[0])
+                                            time.sleep(0.8)
+                                            try:
+                                                reply_area = comment_box.find_element(By.XPATH, "./following-sibling::div[contains(@class, 'u_cbox_reply_area')]")
+                                            except Exception:
+                                                pass
+                            except Exception:
+                                pass
+
                             if reply_area:
                                 my_replies = reply_area.find_elements(By.CSS_SELECTOR, ".u_cbox_mine, .u_cbox_btn_delete, .u_cbox_my")
                                 if my_replies:
@@ -793,9 +825,33 @@ class NaverBlogCommentReply:
                             except:
                                 blog_title = ""
                             
-                            # [브라우저 테스트 결과] 입력창은 contenteditable div
+                            # [브라우저 테스트 결과] 대상 댓글 전용 대댓글 영역(u_cbox_reply_area / li) 내부로만 한정 탐색 (원댓글창 오입력 방지)
                             input_selector = ".u_cbox_text[contenteditable='true'], .u_cbox_text.u_cbox_text_mention[contenteditable='true']"
-                            text_area = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, input_selector)))
+                            reply_scope = None
+                            try:
+                                reply_scope = target_comment.find_element(By.XPATH, "./following-sibling::div[contains(@class, 'u_cbox_reply_area')]")
+                            except Exception:
+                                try:
+                                    reply_scope = target_comment.find_element(By.XPATH, "./ancestor::li[1]")
+                                except Exception:
+                                    reply_scope = None
+
+                            if reply_scope is None:
+                                print("  ⚠️ 대상 댓글의 대댓글 영역을 찾지 못해 안전을 위해 건너뜁니다.")
+                                break
+
+                            text_area = None
+                            for _ in range(10):
+                                candidates = reply_scope.find_elements(By.CSS_SELECTOR, input_selector)
+                                visible_inputs = [c for c in candidates if c.is_displayed()]
+                                if visible_inputs:
+                                    text_area = visible_inputs[0]
+                                    break
+                                time.sleep(0.5)
+
+                            if text_area is None:
+                                print("  ⚠️ 대상 댓글 전용 입력창을 찾지 못해 건너뜁니다.")
+                                break
                             
                             reply_content = self.generate_ai_reply(comment_text) if use_ai else self._get_next_default_reply()
                             
@@ -812,8 +868,18 @@ class NaverBlogCommentReply:
                             """, text_area, reply_content)
                             time.sleep(0.5)
                             
-                            # 5. 등록 버튼 찾기 및 클릭
-                            submit_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".u_cbox_btn_upload")))
+                            # 5. 등록 버튼 찾기 및 클릭 (반드시 동일 reply_scope 내부 버튼만 클릭)
+                            submit_btn = None
+                            for _ in range(10):
+                                btns = reply_scope.find_elements(By.CSS_SELECTOR, ".u_cbox_btn_upload")
+                                visible_btns = [b for b in btns if b.is_displayed() and b.is_enabled()]
+                                if visible_btns:
+                                    submit_btn = visible_btns[0]
+                                    break
+                                time.sleep(0.5)
+                            if submit_btn is None:
+                                print("  ⚠️ 대상 댓글 전용 등록 버튼을 찾지 못해 건너뜁니다.")
+                                break
                             self.driver.execute_script("arguments[0].click();", submit_btn)
                             
                             # 최종 결과 로그

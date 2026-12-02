@@ -87,13 +87,13 @@ class ManualSessionHelper:
         project_root = os.path.dirname(os.path.dirname(os.path.dirname(self.base_dir)))
         chromedriver_path = os.path.join(project_root, "chromedriver")
         
-        # 로컬 ChromeDriver 우선 시도
+        # 로컬 ChromeDriver 우선 시도 (chromedriver 폴더가 아닌 실제 파일인지 확인)
         local_chromedriver_path = os.path.join(self.base_dir, 'chromedriver')
-        if os.path.exists(local_chromedriver_path):
+        if os.path.isfile(local_chromedriver_path):
             print(f"✅ 로컬 ChromeDriver 사용: {local_chromedriver_path}")
             self._fix_permissions(local_chromedriver_path)
             service = Service(executable_path=local_chromedriver_path)
-        elif os.path.exists(chromedriver_path):
+        elif os.path.isfile(chromedriver_path):
             print(f"✅ 프로젝트 ChromeDriver 사용: {chromedriver_path}")
             self._fix_permissions(chromedriver_path)
             service = Service(executable_path=chromedriver_path)

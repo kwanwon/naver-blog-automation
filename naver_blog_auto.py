@@ -1821,11 +1821,11 @@ class NaverBlogAutomation:
                     self.driver.execute_script("arguments[0].click();", body_areas[-1])
                     print("글로벌 오류 복구: 본문 영역 재포커스 성공")
                 
-                # 푸터 추가 시도
+                # 푸터 추가 시도 (오류 복구 시 미완성 초안이 라이브 발행되지 않도록 skip_publish=True 고정)
                 try:
                     post_finisher = NaverBlogPostFinisher(self.driver, self.settings)
                     post_finisher.add_footer()
-                    post_finisher.add_tags(self.settings.get('tags', []))
+                    post_finisher.add_tags(self.settings.get('tags', []), skip_publish=True)
                 except Exception as footer_error:
                     print(f"푸터 추가 중 오류: {str(footer_error)}")
                 

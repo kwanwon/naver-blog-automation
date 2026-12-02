@@ -31,7 +31,7 @@ jobs:
           
       - name: Build with PyInstaller (Onedir mode)
         run: |
-          pyinstaller blog_writer_app.py --name BlogApp --noconsole --onedir --clean --icon assets/icon.ico --collect-all requests --collect-all flet --collect-all flet_desktop --collect-all certifi --collect-all selenium --collect-all webdriver_manager --collect-all geopy --collect-all openpyxl --collect-all pdfplumber --collect-all pdfminer --hidden-import pandas --hidden-import watchdog --hidden-import openpyxl --hidden-import pdfplumber --hidden-import pdfminer --hidden-import geopy --hidden-import holidays --hidden-import modules.schedule_parser --hidden-import modules.training_planner --hidden-import modules.training_planner.planner_engine --hidden-import modules.training_planner.calendar_writer --hidden-import modules.training_planner.curriculum_loader --hidden-import manual_session_helper --hidden-import setup_chrome_permissions --noconfirm
+          pyinstaller blog_writer_app.py --name BlogApp --noconsole --onedir --clean --icon assets/icon.ico --collect-all requests --collect-all flet --collect-all flet_desktop --collect-all certifi --collect-all selenium --collect-all webdriver_manager --collect-all geopy --collect-all openpyxl --collect-all pdfplumber --collect-all pdfminer --hidden-import pandas --hidden-import watchdog --hidden-import openpyxl --hidden-import pdfplumber --hidden-import pdfminer --hidden-import geopy --hidden-import holidays --hidden-import modules.schedule_parser --hidden-import modules.training_planner --hidden-import modules.training_planner.planner_engine --hidden-import modules.training_planner.calendar_writer --hidden-import modules.training_planner.curriculum_loader --hidden-import modules.onboarding_helper --hidden-import manual_session_helper --hidden-import setup_chrome_permissions --noconfirm
 
           pyinstaller launcher.py --name BlogAutomation_Windows --noconsole --onefile --clean --icon assets/icon.ico --collect-all flet --collect-all flet_desktop --collect-all requests --collect-all certifi --noconfirm
         shell: cmd
@@ -85,6 +85,11 @@ jobs:
           if not exist "dist\BlogAutomation_Windows\data" mkdir "dist\BlogAutomation_Windows\data"
           if not exist "dist\BlogAutomation_Windows\drafts" mkdir "dist\BlogAutomation_Windows\drafts"
           del /F dist\BlogAutomation_Windows\modules\.developer_mode 2>nul
+          del /F dist\BlogAutomation_Windows\config\device_info.json 2>nul
+          del /F dist\BlogAutomation_Windows\config\user_settings.txt 2>nul
+          del /F dist\BlogAutomation_Windows\config\usage_stats.json 2>nul
+          del /F dist\BlogAutomation_Windows\modules\blog_serial_auth.log 2>nul
+          if exist "dist\BlogAutomation_Windows\modules\graphify-out" rmdir /S /Q "dist\BlogAutomation_Windows\modules\graphify-out"
         shell: cmd
       
       - name: Install Inno Setup
@@ -178,7 +183,8 @@ jobs:
             --hidden-import modules.training_planner \
             --hidden-import modules.training_planner.planner_engine \
             --hidden-import modules.training_planner.calendar_writer \
-            --hidden-import modules.training_planner.curriculum_loader
+            --hidden-import modules.training_planner.curriculum_loader \
+            --hidden-import modules.onboarding_helper
           
       - name: Copy additional data files to app bundle
         run: |
@@ -206,8 +212,13 @@ jobs:
           mkdir -p "$APP_RESOURCES/default_images"
           mkdir -p "$APP_RESOURCES/data"
           mkdir -p "$APP_RESOURCES/drafts"
-          # 개발자 모드 파일 삭제 (일반 사용자는 시리얼 인증 필요)
-          # rm -f "$APP_RESOURCES/modules/.developer_mode"
+          # 개발자 모드 파일 및 개인정보/캐시 삭제 (일반 사용자는 시리얼 인증 필요)
+          rm -f "$APP_RESOURCES/modules/.developer_mode"
+          rm -f "$APP_RESOURCES/config/device_info.json"
+          rm -f "$APP_RESOURCES/config/user_settings.txt"
+          rm -f "$APP_RESOURCES/config/usage_stats.json"
+          rm -f "$APP_RESOURCES/modules/blog_serial_auth.log"
+          rm -rf "$APP_RESOURCES/modules/graphify-out"
           
           # 서명 갱신 (파일 복사로 인해 깨진 서명 복구) - PyInstaller 바이너리 손상을 유발하므로 제거
           # codesign --force --deep --sign - "dist/BlogAutomation_Mac.app"

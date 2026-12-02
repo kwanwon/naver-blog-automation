@@ -7,6 +7,7 @@ import time
 import json
 import os
 import sys
+import platform
 import traceback
 
 # 리소스 경로 처리 함수 추가
@@ -1642,11 +1643,17 @@ class NaverBlogPostFinisher:
                 except:
                     still_visible = False # Exception 발생 시 버튼이 사라진 것(Stale)으로 간주
 
-                if not still_visible:
-                    # ✅ 성공: 버튼이 사라짐 (발행 완료 또는 로딩중)
+                if found_and_clicked and not still_visible:
+                    # ✅ 성공: 클릭 후 버튼이 사라짐 (발행 완료 또는 로딩중)
                     print("  ✅ 최종 발행 버튼이 화면에서 사라졌습니다. (발행 성공)")
                     publish_success = True
                     break
+                elif not found_and_clicked:
+                    print("  ⚠️ 최종 발행 버튼을 찾거나 클릭하지 못했습니다. 재시도합니다...")
+                    if j % 2 == 0:
+                        self.driver.switch_to.default_content()
+                        time.sleep(0.5)
+                        self._switch_to_main_frame_robust()
                 else:
                     print("  ⏳ 버튼이 여전히 보입니다. 재시도합니다...")
                     # 🎯 컨텍스트 매번 교체하여 시도 (프레임 꼬임 방지)
@@ -2055,9 +2062,9 @@ class NaverBlogPostFinisher:
                 if result_item:
                     # 1. 항목 직접 클릭
                     try:
-                        import os
-                        os.system('''osascript -e 'tell application "Google Chrome" to activate' ''')
-                        time.sleep(0.5)
+                        if platform.system() == 'Darwin':
+                            os.system('''osascript -e 'tell application "Google Chrome" to activate' ''')
+                            time.sleep(0.5)
                         result_item.click()
                         time.sleep(0.5)
                     except Exception as e:

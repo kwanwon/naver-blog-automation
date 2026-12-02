@@ -15,7 +15,7 @@ import threading
 from datetime import datetime, timedelta
 from typing import Any, List
 from utils.path_utils import get_config_dir, get_log_dir, get_api_key_path, get_app_settings_path
-from utils.security_utils import deobfuscate, deobfuscate_dict_fields
+from utils.security_utils import deobfuscate, deobfuscate_dict_fields, obfuscate_dict_fields
 
 # OpenAI 최신 SDK 대응
 try:
@@ -297,8 +297,8 @@ class BaseAIExpert:
 
             if os.path.exists(settings_path):
                 with open(settings_path, 'r', encoding='utf-8') as f:
-                    loaded_settings = json.load(f)
-                    loaded_settings = deobfuscate_dict_fields(loaded_settings)
+                    raw_loaded = json.load(f)
+                    loaded_settings = deobfuscate_dict_fields(raw_loaded)
                 
                 # Windows / Mac 구버전 selected_models 자동 마이그레이션 및 1순위 정렬
                 raw_models = loaded_settings.get('selected_models', [])
@@ -322,9 +322,17 @@ class BaseAIExpert:
                     final_models = g_models + o_models
                     if final_models != raw_models:
                         loaded_settings['selected_models'] = final_models
+                        raw_loaded['selected_models'] = final_models
                         try:
+                            secret_fields = ['api_key', 'gemini_api_key', 'brave_key', 'kma_api_key', 'naver_pw']
+                            to_obfuscate = [
+                                k for k in secret_fields
+                                if isinstance(raw_loaded.get(k), str) and raw_loaded[k] and not raw_loaded[k].startswith('OBF:')
+                            ]
+                            if to_obfuscate:
+                                raw_loaded = obfuscate_dict_fields(raw_loaded, to_obfuscate)
                             with open(settings_path, 'w', encoding='utf-8') as wf:
-                                json.dump(loaded_settings, wf, ensure_ascii=False, indent=2)
+                                json.dump(raw_loaded, wf, ensure_ascii=False, indent=2)
                             logger.info(f"✅ [Auto-Migration] ai_settings.txt 모델 설정을 최신화했습니다: {final_models}")
                         except Exception:
                             pass
@@ -341,9 +349,9 @@ class BaseAIExpert:
                 with open(app_settings_path, 'r', encoding='utf-8') as f:
                     app_settings = json.load(f)
                     app_settings = deobfuscate_dict_fields(app_settings)
-                    # 중요 API 키 및 사용자 설정값 업데이트
+                    # 중요 API 키 및 사용자 설정값 업데이트 (빈 값은 기존 키를 덮어쓰지 않음)
                     for k in ['brave_key', 'kma_api_key', 'api_key', 'gemini_api_key', 'weather_location', 'gym_name', 'dojang_name', 'gym_sport']:
-                        if k in app_settings:
+                        if k in app_settings and app_settings[k]:
                             default_settings[k] = app_settings[k]
                     # 전체 설정을 안전하게 병합 (단, 기존 설정 유지하며 업데이트)
                     # default_settings.update(app_settings) 
@@ -561,7 +569,7 @@ class BaseAIExpert:
         except Exception as e:
             logger.error(f"사용량 업데이트 실패: {e}")
 
-    def _apply_stability_filter(self, text: str, platform: str = 'blog', topic: str = '') -> str:
+    def _apply_stability_filter(self, text: str, platform: str = 'blog', topic: str = '', style_mode: str = 'haeyo') -> str:
         import re  # 함수 로컬 스코프 전체에서 re 모듈을 안전하게 사용하기 위해 맨 위로 이동
         if not text:
             return text
@@ -627,8 +635,8 @@ class BaseAIExpert:
             word = pat.replace(r"[,\s]*", "").replace(r"[~,\s]*", "")
             filtered_text = filtered_text.replace(word, "").strip()
 
-        # [추가] 블로그 전용: 말투 교정 (다. -> 요. / ㄴ다. -> 어요.)
-        if platform == 'blog':
+        # [추가] 블로그 전용: 말투 교정 (해요체 모드일 때만 ~다. -> ~요. 교정; 격식체/반반 모드는 원문 보존)
+        if platform == 'blog' and style_mode == 'haeyo':
             filtered_text = self._correct_blog_tone(filtered_text)
 
         # 굵기 표시(**) 및 따옴표 제거
@@ -642,10 +650,21 @@ class BaseAIExpert:
             filtered_text = re.sub(r'[ \t]+', ' ', filtered_text)
         return filtered_text
 
+    @staticmethod
+    def _has_batchim(char: str) -> bool:
+        """Return True if a Hangul syllable has a final consonant (받침)."""
+        return '가' <= char <= '힣' and ((ord(char) - 0xAC00) % 28 != 0)
+
     def _correct_blog_tone(self, text: str) -> str:
-        """딱딱한 '~다' 말투를 '~요' 말투로 강제 변환 (블로그 전용)"""
-        if not text: return text
-        
+        """딱딱한 '~다' 말투를 '~요' 말투로 교정 (블로그 해요체 전용, 받침 구분 포함)"""
+        if not text:
+            return text
+
+        def _copula_repl(match):
+            stem = match.group(1)
+            ending = "이에요." if self._has_batchim(stem[-1]) else "예요."
+            return f"{stem}{ending}"
+
         # 교정 규칙 (정규식)
         corrections = [
             # 1. ~한다. -> ~해요. / ~합니다. -> ~해요.
@@ -653,26 +672,24 @@ class BaseAIExpert:
             (r'([가-힣]+)합니다\.', r'\1해요.'),
             (r'([가-힣]+)했습니다\.', r'\1했어요.'),
             (r'([가-힣]+)했었다\.', r'\1했었어요.'),
-            
-            # 2. ~이다. -> ~예요. / ~입니다. -> ~예요.
-            (r'([가-힣]+)이다\.', r'\1예요.'),
-            (r'([가-힣]+)입니다\.', r'\1예요.'),
+
+            # 2. ~이며. -> ~이구요.
             (r'([가-힣]+)이며\.', r'\1이구요.'),
-            
+
             # 3. ~된다. -> ~돼요. / ~됩니다. -> ~돼요.
             (r'([가-힣]+)된다\.', r'\1돼요.'),
             (r'([가-힣]+)됩니다\.', r'\1돼요.'),
             (r'([가-힣]+)됐다\.', r'\1됐어요.'),
             (r'([가-힣]+)되었습니다\.', r'\1되었어요.'),
-            
+
             # 4. ~있다. -> ~있어요. / ~있습니다. -> ~있어요.
             (r'([가-힣]+)있다\.', r'\1있어요.'),
             (r'([가-힣]+)있습니다\.', r'\1있어요.'),
             (r'([가-힣]+)있죠\.', r'\1있지요.'),
-            
+
             # 5. ~한다면 -> ~한다면요
             (r'([가-힣]+)한다면\s', r'\1한다면요 '),
-            
+
             # 6. 형용사 및 기타 종결어미
             (r'좋다\.', r'좋아요.'),
             (r'같다\.', r'같아요.'),
@@ -682,23 +699,16 @@ class BaseAIExpert:
             (r'적다\.', r'적어요.'),
             (r'크다\.', r'커요.'),
             (r'작다\.', r'작아요.'),
-            
-            # 7. '죠' 말투 강화 (수다스러운 느낌)
-            (r'해요\.', r'해요. '), # 공백 추가로 리듬감
+            (r'높다\.', r'높아요.'),
+
+            # 7. '죠' / 서술형 어미
+            (r'해요\.', r'해요. '),
             (r'않다\.', r'않아요.'),
             (r'나온다\.', r'나오죠.'),
             (r'느껴진다\.', r'느껴지죠.'),
             (r'생각한다\.', r'생각해요.'),
             (r'권장한다\.', r'권장해요.'),
             (r'추천한다\.', r'추천드려요.'),
-            (r'어렵다\.', r'어려워요.'),
-            (r'높다\.', r'높아요.'),
-            (r'적다\.', r'적어요.'),
-            (r'많다\.', r'많아요.'),
-            
-            # 7. 기타 동사/형용사 어미
-            (r'한다\.', r'해요.'),
-            (r'이다\.', r'예요.'),
             (r'킨다\.', r'켜요.'),
             (r'준다\.', r'줘요.'),
             (r'본다\.', r'봐요.'),
@@ -707,11 +717,11 @@ class BaseAIExpert:
             (r'먹는다\.', r'먹어요.'),
             (r'한다\.', r'해요.'),
         ]
-        
-        result = text
+
+        result = re.sub(r'([가-힣]+)(?:이다|입니다)\.', _copula_repl, text)
         for pattern, replacement in corrections:
             result = re.sub(pattern, replacement, result)
-            
+
         return result
 
     def _generate_with_gemini(self, model_name: str, system_message: str, user_prompt: str, api_key: str = None) -> str:
@@ -1145,7 +1155,7 @@ class BaseAIExpert:
             if not tmp: return None
             
             sky_map = {"1": "맑음", "3": "구름많음", "4": "흐림"}
-            pty_map = {"0": "없음", "1": "비", "2": "비/눈", "3": "눈", "4": "소나기"}
+            pty_map = {"0": "", "1": "비", "2": "비/눈", "3": "눈", "4": "소나기"}
             
             sky_str = sky_map.get(sky, "정보없음")
             pty_str = pty_map.get(pty, "")

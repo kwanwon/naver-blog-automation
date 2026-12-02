@@ -1,7 +1,9 @@
+import os
+
 # 네이버 API 설정
 NAVER_API_CONFIG = {
-    'CLIENT_ID': 'sVqQaykvFMsaiG02MRdj',
-    'CLIENT_SECRET': '4iulWFPjXs',  # Client Secret 값 입력 완료
+    'CLIENT_ID': os.getenv('NAVER_CLIENT_ID', ''),
+    'CLIENT_SECRET': os.getenv('NAVER_CLIENT_SECRET', ''),
     'REDIRECT_URI': 'http://localhost:8000/callback',
     'STATE': 'RANDOM_STATE'
 }

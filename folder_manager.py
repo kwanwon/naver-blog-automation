@@ -230,7 +230,12 @@ class ImageFolderManager:
         try:
             for item in os.listdir(scan_base):
                 item_path = os.path.join(scan_base, item)
-                if os.path.isdir(item_path) and item not in excluded_dirs and not item.startswith('.'):
+                if (
+                    os.path.isdir(item_path)
+                    and item not in excluded_dirs
+                    and not item.startswith('.')
+                    and not unicodedata.normalize('NFC', item).startswith('default_images')
+                ):
                     if self._has_images(item_path):
                         # Store relative path from scan_base
                         folders.append(item)
@@ -241,7 +246,7 @@ class ImageFolderManager:
 
     def get_folder_priority(self, folder_name):
         """Calculate initial match priority based on folder names (Gym specific)."""
-        name = folder_name.lower()
+        name = unicodedata.normalize('NFC', folder_name).lower()
         if '대회' in name or 'competition' in name:
             return 5
         elif '대련' in name or 'sparring' in name:
@@ -264,11 +269,17 @@ class ImageFolderManager:
             
         updated = False
         for folder in folders:
-            if folder in current_rules and not force_rescan:
+            norm_folder = unicodedata.normalize('NFC', folder).strip()
+            if (folder in current_rules or norm_folder in current_rules) and not force_rescan:
                 continue
                 
-            priority = self.get_folder_priority(folder)
-            keywords = [folder]  # Folder name is always a keyword
+            priority = self.get_folder_priority(norm_folder)
+            keywords = [norm_folder]  # Folder name is always a keyword
+            if ',' in norm_folder:
+                for part in norm_folder.split(','):
+                    p_clean = part.strip()
+                    if len(p_clean) >= 2:
+                        keywords.append(p_clean)
             
             # 단순 글자 쪼개기(morphological breakdown)는 '음악줄넘기' -> '음악' 등 
             # 치명적인 오작동(음악학원 매칭)을 유발하므로 삭제합니다.
@@ -277,7 +288,7 @@ class ImageFolderManager:
             if ai_ask_fn:
                 prompt = (
                     f"당신은 체육관(태권도, 합기도 등) 블로그 마케팅 전문가입니다.\n"
-                    f"주어진 폴더 이름: '{folder}'\n"
+                    f"주어진 폴더 이름: '{norm_folder}'\n"
                     f"이 폴더 이름과 '가장 직접적이고 직관적으로 일치하는' 단어 딱 1개~3개만 추출하세요.\n"
                     f"절대 금지: '뛰기', '점핑', '음악', '학원', '훈련', '수업', '체육관', '스포츠' 처럼 다른 종목과 겹칠 수 있는 단어나 포괄적 명사는 절대 넣지 마세요. 사용자가 정확한 명칭을 쓸 때만 매칭되도록 극도로 보수적으로 뽑으세요.\n"
                     f"[예시 1] 폴더가 '줄넘기'일 경우 -> 줄넘기 (O) / 음악줄넘기, 뛰기, 점핑 (X)\n"
@@ -288,16 +299,23 @@ class ImageFolderManager:
                 try:
                     ai_res = ai_ask_fn(prompt)
                     if ai_res:
-                        extracted = [kw.strip() for kw in ai_res.split(',') if kw.strip()]
+                        extracted = [
+                            unicodedata.normalize('NFC', kw).strip()
+                            for kw in ai_res.split(',')
+                            if kw.strip()
+                        ]
                         if extracted:
                             keywords.extend(extracted)
                 except Exception as e:
-                    print(f"AI learning failed for folder '{folder}': {e}")
+                    print(f"AI learning failed for folder '{norm_folder}': {e}")
                     
-            # Deduplicate keywords
-            keywords = list(set(keywords))
+            # Deduplicate keywords after NFC normalization
+            keywords = list(dict.fromkeys(
+                unicodedata.normalize('NFC', kw).strip()
+                for kw in keywords if kw and kw.strip()
+            ))
             
-            current_rules[folder] = {
+            current_rules[norm_folder] = {
                 "keywords": keywords,
                 "priority": priority,
                 "learned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -316,49 +334,68 @@ class ImageFolderManager:
         if rules is None:
             rules = {}
             
-        # 모든 하위 폴더를 스캔하여 rules에 없는 경우 기본 키워드(폴더명)로 자동 추가
+        # 모든 하위 폴더를 스캔하여 실제 존재하는 비어있지 않은 폴더 목록 확보 (NFC 키 -> 실제 폴더명)
         all_folders = self.get_all_subfolders()
+        valid_folder_map = {}
         for folder in all_folders:
-            if folder.startswith("default_images"):
+            norm_f = unicodedata.normalize('NFC', folder).strip()
+            if norm_f.startswith("default_images"):
                 continue
-            if folder not in rules:
-                rules[folder] = {
-                    "keywords": [folder],
-                    "priority": self.get_folder_priority(folder)
+            valid_folder_map[norm_f] = folder
+
+        # rules 키도 NFC 기준으로 정리하면서 실제 존재하는 폴더만 후보에 포함
+        merged_rules = {}
+        for rule_key, rule_val in rules.items():
+            norm_rk = unicodedata.normalize('NFC', rule_key).strip()
+            if norm_rk in valid_folder_map and isinstance(rule_val, dict):
+                merged_rules[norm_rk] = {
+                    "keywords": list(rule_val.get("keywords", [])),
+                    "priority": self.get_folder_priority(norm_rk)
+                }
+
+        for norm_f in valid_folder_map:
+            if norm_f not in merged_rules:
+                kws = [norm_f]
+                if ',' in norm_f:
+                    kws.extend([p.strip() for p in norm_f.split(',') if len(p.strip()) >= 2])
+                merged_rules[norm_f] = {
+                    "keywords": kws,
+                    "priority": self.get_folder_priority(norm_f)
                 }
             else:
-                if folder not in rules[folder].get("keywords", []):
-                    rules[folder].setdefault("keywords", []).append(folder)
+                if norm_f not in merged_rules[norm_f]["keywords"]:
+                    merged_rules[norm_f]["keywords"].append(norm_f)
+                if ',' in norm_f:
+                    for p in norm_f.split(','):
+                        p_clean = p.strip()
+                        if len(p_clean) >= 2 and p_clean not in merged_rules[norm_f]["keywords"]:
+                            merged_rules[norm_f]["keywords"].append(p_clean)
                     
-        if not rules:
-            print("[Warning] [FolderManager] 매칭할 수 있는 특정 주제 폴더가 없어 기본 폴더 순환을 사용합니다.")
-            return self.get_current_folder()
+        if not merged_rules:
+            print("[Warning] [FolderManager] 매칭할 수 있는 특정 주제 폴더가 없어 기본 폴더 순환으로 전환합니다.")
+            return None
             
         best_folder = None
         max_score = -1
         
         # Normalize search inputs to NFC (Standard Korean compatibility)
-        norm_title = unicodedata.normalize('NFC', title).strip().lower()
-        norm_text = unicodedata.normalize('NFC', text).strip().lower()
-        search_text = (norm_title + " " + norm_text)
+        norm_title = unicodedata.normalize('NFC', title or '').strip().lower()
+        norm_text = unicodedata.normalize('NFC', text or '').strip().lower()
+        search_text = f"{norm_title} {norm_text}".strip()
         
         print(f"[DEBUG] [FolderManager] 정규화 검색어: '{search_text}'")
         
-        for folder, rule in rules.items():
+        for norm_folder, rule in merged_rules.items():
             score = 0
-            keywords = rule.get("keywords", [])
+            # NFC 정규화 + 중복 제거 (macOS NFD/NFC 중복 카운팅 방지)
+            dedup_keywords = list(dict.fromkeys(
+                unicodedata.normalize('NFC', kw).strip().lower()
+                for kw in rule.get("keywords", [])
+                if kw and len(unicodedata.normalize('NFC', kw).strip()) >= 2
+            ))
             priority = rule.get("priority", 1)
             
-            # Normalize folder name to NFC for strict priority substring checking
-            norm_folder = unicodedata.normalize('NFC', folder).lower()
-            
-            # Score matches based on NFC normalized keyword frequency
-            for kw in keywords:
-                norm_kw = unicodedata.normalize('NFC', kw).strip().lower()
-                if not norm_kw or len(norm_kw) < 2:
-                    continue
-                
-                # Check for direct matches in search text
+            for norm_kw in dedup_keywords:
                 if norm_kw in search_text:
                     # Grant higher weight for matching in title
                     title_weight = 3 if norm_kw in norm_title else 1
@@ -368,16 +405,16 @@ class ImageFolderManager:
             # Boost score based on folder priority
             if score > 0:
                 score += priority
-                print(f"[DEBUG] [FolderManager] 매칭 후보 폴더: '{folder}' (Score: {score}, Priority: {priority})")
+                print(f"[DEBUG] [FolderManager] 매칭 후보 폴더: '{norm_folder}' (Score: {score}, Priority: {priority})")
                 
             if score > max_score:
                 max_score = score
-                best_folder = folder
+                best_folder = valid_folder_map[norm_folder]
                 
-        # If no keywords matched, rotate sequentially via sequential list
+        # If no keywords matched, return None so caller rotates default folders
         if max_score <= 0 or not best_folder:
             print(f"[Step 1] [FolderManager] 매칭되는 키워드가 없어 순차 폴더 순환으로 전환 (상태: 실패)")
-            return self.get_current_folder()
+            return None
             
         print(f"[Step 1] [FolderManager] 스마트 이미지 매칭 결과: 폴더 '{best_folder}' (Score: {max_score}) (상태: 성공)")
         return best_folder 

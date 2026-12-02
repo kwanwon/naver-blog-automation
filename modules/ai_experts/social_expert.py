@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import logging
+import re
 from .base_expert import BaseAIExpert
 from config.config import Config
 from datetime import datetime
@@ -64,7 +65,7 @@ class SocialExpert(BaseAIExpert):
                     # 최종 검증: 만약 AI가 지침을 어기고 '안녕하세요', '반갑네요' 등으로 시작하면 강제 제거
                     for greeting in ['안녕하세요', '반갑습니다', '반갑네요', '반가워요']:
                         if content.startswith(greeting):
-                            content = re.sub(f'^{greeting}[,!\.\s]*', '', content).strip()
+                            content = re.sub(rf'^{greeting}[,!\.\s]*', '', content).strip()
                     
                     return {
                         "content": content,

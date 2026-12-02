@@ -213,7 +213,7 @@ class WeatherCacheManager:
                 for h_key, metrics in hours.items():
                     # Calculate sky status string
                     sky_map = {"1": "맑음", "3": "구름많음", "4": "흐림"}
-                    pty_map = {"0": "없음", "1": "비", "2": "비/눈", "3": "눈", "4": "소나기"}
+                    pty_map = {"0": "", "1": "비", "2": "비/눈", "3": "눈", "4": "소나기"}
                     
                     sky = metrics.get('sky', '1')
                     pty = metrics.get('pty', '0')
@@ -492,6 +492,10 @@ class WeatherCacheManager:
                         rain_hours.append(h_val)
             except:
                 pass
+
+        if rain_hours:
+            first_rain = min(rain_hours)
+            rain_alert = f"☔ {first_rain}시경부터 비 예보가 있으니 우산 챙기세요!"
                 
         # Final output structure matching the expected format exactly
         label_map = {0: "현재", 1: "내일", 2: "모레"}

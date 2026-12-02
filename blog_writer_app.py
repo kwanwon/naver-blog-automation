@@ -39,6 +39,7 @@ from modules.schedule_parser import (
 
 import subprocess
 import os
+import tempfile
 import openpyxl
 import asyncio
 import sys  # sys 모듈 추가
@@ -66,6 +67,14 @@ from utils.path_utils import (
     get_app_data_dir, get_config_dir, get_data_dir, get_log_dir,
     get_app_settings_path, get_ai_settings_path, get_api_key_path,
     get_user_settings_path, get_custom_prompts_path
+)
+from utils.security_utils import obfuscate_dict_fields, deobfuscate_dict_fields
+from modules.onboarding_helper import (
+    build_blog_photo_box,
+    build_readiness_status_bar,
+    is_first_run_setup_needed,
+    open_onboarding_wizard,
+    test_gemini_api_key,
 )
 import random
 import hashlib
@@ -1121,7 +1130,7 @@ class BlogWriterApp:
                     # 🆕 gpt_handler 대신 AI 전문가 Facade 시스템인 AIHandler를 가져와 스캔
                     from modules.ai_handler import AIHandler
                     ai_handler = AIHandler(use_dummy=self.use_dummy)
-                    result = ai_handler.scan_and_learn_image_folders(base_dir=self.base_dir, force_rescan=True)
+                    result = ai_handler.scan_and_learn_image_folders(base_dir=self.user_data_dir, force_rescan=True)
                     count = len(result)
                     
                     # 🆕 UI 스레드 안전성을 위해 직접 SnackBar 띄우고 page.update() 처리
@@ -1795,6 +1804,29 @@ class BlogWriterApp:
         
         def open_browser():
             try:
+                # 0. 기존 열린 브라우저가 살아있고 로그인 상태인지 우선 확인
+                existing_drv = getattr(self, 'browser_driver', None)
+                if existing_drv is not None:
+                    try:
+                        if existing_drv.window_handles:
+                            existing_drv.get('https://blog.naver.com/MyBlog.naver')
+                            time.sleep(2)
+                            cur_url = str(existing_drv.current_url or '').lower()
+                            if 'blog.naver.com' in cur_url and 'nidlogin' not in cur_url and 'nid.naver.com' not in cur_url:
+                                if getattr(self, '_refresh_readiness_bar', None):
+                                    self._refresh_readiness_bar()
+                                page.snack_bar = ft.SnackBar(
+                                    content=ft.Text("✅ 이미 네이버에 로그인되어 있습니다!"),
+                                    bgcolor=ft.Colors.GREEN
+                                )
+                                page.snack_bar.open = True
+                                page.update()
+                                return
+                    except Exception:
+                        self.browser_driver = None
+                        if getattr(self, '_refresh_readiness_bar', None):
+                            self._refresh_readiness_bar()
+
                 # 1. 먼저 Chrome 클립보드 권한 설정
                 print("🔧 Chrome 클립보드 권한 자동 설정 시작...")
                 try:
@@ -1814,19 +1846,53 @@ class BlogWriterApp:
                     page.snack_bar.open = True
                     page.update()
                 
-                # 2. 브라우저 시작
+                # 2. 브라우저 시작 후 기존 로그인 세션 유지 여부 먼저 확인
                 from manual_session_helper import ManualSessionHelper
                 helper = ManualSessionHelper()
-                
-                # 브라우저 설정 및 시작
                 helper.setup_driver()
                 
-                # 네이버 로그인 페이지로 이동
-                helper.driver.get('https://nid.naver.com/nidlogin.login')
+                helper.driver.get('https://blog.naver.com/MyBlog.naver')
                 time.sleep(2)
+                cur_url = str(helper.driver.current_url or '').lower()
                 
-                # 브라우저 인스턴스를 임시 저장
+                if 'blog.naver.com' in cur_url and 'nidlogin' not in cur_url and 'nid.naver.com' not in cur_url:
+                    # 이미 로그인 유지 중 -> 쿠키 저장 후 즉시 연결 완료 처리
+                    try:
+                        cookies = helper.driver.get_cookies()
+                        cookies_file = os.path.join(get_config_dir(), 'naver_cookies.json')
+                        with open(cookies_file, 'w', encoding='utf-8') as f:
+                            json.dump(cookies, f, ensure_ascii=False, indent=2)
+                    except Exception:
+                        pass
+                    self.browser_driver = helper.driver
+                    self.temp_driver = None
+                    if getattr(self, '_refresh_readiness_bar', None):
+                        self._refresh_readiness_bar()
+                    page.snack_bar = ft.SnackBar(
+                        content=ft.Text("✅ 기존 네이버 로그인 세션이 유지되어 바로 연결되었습니다!"),
+                        bgcolor=ft.Colors.GREEN
+                    )
+                    page.snack_bar.open = True
+                    page.update()
+                    return
+                
+                # 3. 로그아웃 상태면 로그인 페이지로 이동 + '로그인 상태 유지' 자동 체크 시도
+                if 'nidlogin' not in cur_url:
+                    helper.driver.get('https://nid.naver.com/nidlogin.login')
+                    time.sleep(1.5)
+                try:
+                    helper.driver.execute_script("""
+                        const keep = document.querySelector('input#keep');
+                        if (keep && !keep.checked) { keep.click(); }
+                    """)
+                except Exception:
+                    pass
+                
+                # 로그인 완료 대기 상태로 전환 (신호등도 즉시 대기 상태로 갱신)
+                self.browser_driver = None
                 self.temp_driver = helper.driver
+                if getattr(self, '_refresh_readiness_bar', None):
+                    self._refresh_readiness_bar()
                 
                 # 로그인 완료 버튼 표시
                 self.show_login_complete_button(page)
@@ -1900,6 +1966,8 @@ class BlogWriterApp:
                     # 원래 로그인 버튼으로 복원
                     original_button = self.create_simple_login_button(page)
                     self.update_login_button(page, original_button.content)
+                    if getattr(self, '_refresh_readiness_bar', None):
+                        self._refresh_readiness_bar()
                     
                 else:
                     page.snack_bar = ft.SnackBar(
@@ -1915,6 +1983,8 @@ class BlogWriterApp:
                     # 원래 로그인 버튼으로 복원
                     original_button = self.create_simple_login_button(page)
                     self.update_login_button(page, original_button.content)
+                    if getattr(self, '_refresh_readiness_bar', None):
+                        self._refresh_readiness_bar()
                     
             except Exception as e:
                 print(f"로그인 완료 처리 중 오류: {str(e)}")
@@ -2160,8 +2230,8 @@ class BlogWriterApp:
             on_click=lambda e: self.simple_login(page, e),
             bgcolor=ft.Colors.BLUE,
             color=ft.Colors.WHITE,
-            width=150,
-            height=50
+            width=145,
+            height=42
         )
         
         # 밴드 로그인 버튼 추가
@@ -2171,8 +2241,8 @@ class BlogWriterApp:
             on_click=lambda e: self.band_login(page, e),
             bgcolor=ft.Colors.GREEN_700,
             color=ft.Colors.WHITE,
-            width=150,
-            height=50
+            width=145,
+            height=42
         )
         
         # 타이머 제어 버튼들
@@ -2183,9 +2253,9 @@ class BlogWriterApp:
             color=ft.Colors.WHITE,
             disabled=False,  # 기능 활성화
             width=120,
-            height=50,
+            height=42,
             style=ft.ButtonStyle(
-                shape=ft.RoundedRectangleBorder(radius=25)
+                shape=ft.RoundedRectangleBorder(radius=21)
             ),
             on_click=lambda e: self.start_timer(page)
         )
@@ -2197,9 +2267,9 @@ class BlogWriterApp:
             color=ft.Colors.WHITE,
             disabled=True,  # 초기에는 비활성화
             width=90,
-            height=50,
+            height=42,
             style=ft.ButtonStyle(
-                shape=ft.RoundedRectangleBorder(radius=25)
+                shape=ft.RoundedRectangleBorder(radius=21)
             ),
             on_click=lambda e: self.stop_timer(page)
         )
@@ -2210,9 +2280,9 @@ class BlogWriterApp:
                 band_login_btn,
                 self.timer_start_btn,
                 self.timer_stop_btn
-            ], spacing=10, alignment=ft.MainAxisAlignment.CENTER),
+            ], spacing=8, run_spacing=8, wrap=True, alignment=ft.MainAxisAlignment.CENTER),
             alignment=ft.alignment.center,
-            padding=ft.padding.all(10)
+            padding=ft.padding.symmetric(vertical=6, horizontal=8)
         )
 
     def calculate_image_positions(self, content, mode):
@@ -3028,7 +3098,7 @@ class BlogWriterApp:
                             page=self.page_ref,
                             topic=title,
                             content_str=content,
-                            target_folder=None,
+                            target_folder=custom_images_folder,
                             reservation_time=res_time,
                             ai_tags=result.get('tags', []),
                             title=title
@@ -4323,7 +4393,7 @@ class BlogWriterApp:
             try:
                 if self.clock_text and self.page_ref:
                     current_time = datetime.now()
-                    time_str = current_time.strftime("[Date] %Y-%m-%d %p %I:%M:%S")
+                    time_str = current_time.strftime("🕒 %Y-%m-%d %p %I:%M:%S")
                     # 한국어 오전/오후 변환
                     time_str = time_str.replace("AM", "오전").replace("PM", "오후")
                     
@@ -4364,7 +4434,7 @@ class BlogWriterApp:
                     self.serial_status_text_ref.color = serial_status['color']
                     
                     if serial_status['days_remaining'] > 0:
-                        self.days_text_ref.value = f"[Date] 유효기간: {serial_status['days_remaining']}일 남음"
+                        self.days_text_ref.value = f"📅 유효기간: {serial_status['days_remaining']}일 남음"
                         self.days_text_ref.visible = True
                     else:
                         self.days_text_ref.value = ""
@@ -6390,7 +6460,13 @@ class BlogWriterApp:
     def _load_main_ui(self, page: ft.Page):
         
         # ========== 시작 안내 다이얼로그 ==========
+        hide_checklist_cb = ft.Checkbox(
+            label="다음부터 이 안내 창 보지 않기",
+            value=bool(self.settings.get('hide_startup_checklist', False))
+        )
+
         def close_startup_guide(e):
+            self._save_setting('hide_startup_checklist', bool(hide_checklist_cb.value))
             startup_dialog.open = False
             page.update()
         
@@ -6491,11 +6567,10 @@ class BlogWriterApp:
                     ),
                     
                     ft.Divider(height=10),
-                    ft.Text("💡 이 안내는 프로그램 시작 시마다 표시됩니다.", 
-                           size=11, color=ft.Colors.GREY_500, italic=True)
+                    hide_checklist_cb,
                 ], spacing=12, scroll=ft.ScrollMode.AUTO),
                 width=450,
-                height=420
+                height=430
             ),
             actions=[
                 ft.ElevatedButton(
@@ -6510,14 +6585,13 @@ class BlogWriterApp:
         )
         
         page.overlay.append(startup_dialog)
-        startup_dialog.open = True
         # ========== 시작 안내 다이얼로그 끝 ==========
 
         
         # 실시간 시계 컴포넌트 생성
         self.clock_text = ft.Text(
-            value="[Date] 로딩 중...",
-            size=16,
+            value="🕒 로딩 중...",
+            size=14,
             weight=ft.FontWeight.BOLD,
             color=ft.Colors.BLUE_600,
             text_align=ft.TextAlign.CENTER
@@ -6705,7 +6779,7 @@ class BlogWriterApp:
             label="OpenAI API 키",
             hint_text="OpenAI API 키를 입력하세요...",
             password=True,
-            can_reveal_password=False,
+            can_reveal_password=True,
             visible=not self.use_dummy,
             expand=True
         )
@@ -6721,9 +6795,36 @@ class BlogWriterApp:
             label="Gemini API 키",
             hint_text="Gemini API 키를 입력하세요...",
             password=True,
-            can_reveal_password=False,
+            can_reveal_password=True,
             visible=True,
             expand=True
+        )
+
+        gemini_test_result_text = ft.Text("", size=12, visible=False)
+
+        def _on_test_gemini_in_tab(_):
+            key = (gemini_api_key_field.value or "").strip()
+            gemini_test_result_text.value = "🔄 연결 테스트 중..."
+            gemini_test_result_text.color = ft.Colors.BLUE_700
+            gemini_test_result_text.visible = True
+            page.update()
+
+            def _worker():
+                ok, msg = test_gemini_api_key(key)
+                gemini_test_result_text.value = msg
+                gemini_test_result_text.color = ft.Colors.GREEN_700 if ok else ft.Colors.RED_700
+                try:
+                    page.update()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        gemini_test_btn = ft.ElevatedButton(
+            "🔍 연결 테스트",
+            on_click=_on_test_gemini_in_tab,
+            bgcolor=ft.Colors.BLUE_700,
+            color=ft.Colors.WHITE,
         )
 
         gemini_help_btn = ft.IconButton(
@@ -7251,20 +7352,38 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                     "brave_key": brave_api_key_field.value,
                     "last_updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 }
-                # 🆕 글로벌 설정 경로 사용
+                # 🆕 글로벌 설정 경로 사용 (민감 키 난독화 저장)
                 ai_settings_path = get_ai_settings_path()
                 os.makedirs(os.path.dirname(ai_settings_path), exist_ok=True)
+                to_obf = [
+                    k for k in ("api_key", "gemini_api_key", "brave_key")
+                    if isinstance(settings.get(k), str) and settings[k].strip() and not settings[k].startswith("OBF:")
+                ]
+                settings_to_write = obfuscate_dict_fields(settings, to_obf) if to_obf else settings
                 with open(ai_settings_path, 'w', encoding='utf-8') as f:
-                    json.dump(settings, f, ensure_ascii=False, indent=2)
+                    json.dump(settings_to_write, f, ensure_ascii=False, indent=2)
                 
-                # API 키 저장 (환경 변수 파일에)
-                if use_api_checkbox.value and api_key_field.value:
-                    env_content = f"OPENAI_API_KEY={api_key_field.value}\n"
+                # API 키 저장 (환경 변수 파일에 - OpenAI 또는 Gemini 중 하나라도 있으면 안전 병합 저장)
+                if use_api_checkbox.value and (api_key_field.value or gemini_api_key_field.value):
+                    env_file_path = os.path.join(self.user_data_dir, '.env')
+                    env_map = {}
+                    if os.path.exists(env_file_path):
+                        try:
+                            with open(env_file_path, 'r', encoding='utf-8') as ef:
+                                for line in ef:
+                                    if '=' in line and not line.strip().startswith('#'):
+                                        k_env, v_env = line.strip().split('=', 1)
+                                        env_map[k_env] = v_env
+                        except Exception:
+                            pass
+                    if api_key_field.value:
+                        env_map['OPENAI_API_KEY'] = api_key_field.value.strip()
                     if gemini_api_key_field.value:
-                        env_content += f"GEMINI_API_KEY={gemini_api_key_field.value}\n"
-                    env_content += "GEMINI_MODEL=gemini-3.1-flash-lite\n"
-                    with open(os.path.join(self.user_data_dir, '.env'), 'w', encoding='utf-8') as f:
-                        f.write(env_content)
+                        env_map['GEMINI_API_KEY'] = gemini_api_key_field.value.strip()
+                    env_map.setdefault('GEMINI_MODEL', 'gemini-3.1-flash-lite')
+                    with open(env_file_path, 'w', encoding='utf-8') as f:
+                        for k_env, v_env in env_map.items():
+                            f.write(f"{k_env}={v_env}\n")
                 
                 # GPT 핸들러 재초기화
                 self.use_dummy = not use_api_checkbox.value
@@ -7292,6 +7411,8 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 
                 # 앱 설정 저장
                 save_app_settings()
+                if getattr(self, '_refresh_readiness_bar', None):
+                    self._refresh_readiness_bar()
                 
                 page.snack_bar = ft.SnackBar(content=ft.Text("AI 설정이 저장되었습니다."))
                 page.snack_bar.open = True
@@ -7307,7 +7428,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 ai_settings_path = get_ai_settings_path()
                 if os.path.exists(ai_settings_path):
                     with open(ai_settings_path, 'r', encoding='utf-8') as f:
-                        settings = json.load(f)
+                        settings = deobfuscate_dict_fields(json.load(f))
                         # 고정 검토 지침 제거 (UI에 표시하지 않음)
                         instructions = settings.get('instructions', '')
                         fixed_review_prefix = """글 작성 후 반드시 다음 사항을 검토해주세요:
@@ -7916,12 +8037,23 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 self.blog_drive_folder_path.value = self.user_blog_drive_folder.value
                 self.cafe_drive_folder_path.value = self.user_cafe_drive_folder.value
                 
-                with open(os.path.join(self._get_app_data_dir(), 'config', 'user_settings.txt'), 'w', encoding='utf-8') as f:
-                    json.dump(settings, f, ensure_ascii=False, indent=2)
+                user_settings_file = os.path.join(self._get_app_data_dir(), 'config', 'user_settings.txt')
+                existing_user_settings = {}
+                if os.path.exists(user_settings_file):
+                    try:
+                        with open(user_settings_file, 'r', encoding='utf-8') as rf:
+                            existing_user_settings = json.load(rf)
+                    except Exception:
+                        existing_user_settings = {}
+                existing_user_settings.update(settings)
+                with open(user_settings_file, 'w', encoding='utf-8') as f:
+                    json.dump(existing_user_settings, f, ensure_ascii=False, indent=2)
                 
                 # 환경 변수 설정
                 os.environ['NAVER_ID'] = naver_id.value
                 os.environ['NAVER_PW'] = naver_pw.value
+                if getattr(self, '_refresh_readiness_bar', None):
+                    self._refresh_readiness_bar()
                 
                 page.snack_bar = ft.SnackBar(content=ft.Text("사용자 설정이 저장되었습니다."))
                 page.snack_bar.open = True
@@ -8171,7 +8303,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
 
         chat_messages = ft.Column(
             scroll=ft.ScrollMode.AUTO,
-            expand=True,
+            height=220,
             spacing=10
         )
 
@@ -8451,34 +8583,34 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                     if not success:
                         raise Exception("통합 파이프라인 업로드 실패")
                         
-                        # 사용 횟수 증가
-                        increment_usage_count()
-                        
-                        # 업로드 성공 로그
-                        duration = time.time() - start_time
-                        self.add_model_usage_log(
-                            topic=title_input.value,
-                            model=current_model_text.value.replace("현재 모델: ", ""),
-                            status="업로드 성공",
-                            reason="네이버 블로그",
-                            target="블로그 업로드",
-                            duration_sec=duration
-                        )
-                        
-                        dlg.open = False
-                        page.update()
-                        page.snack_bar = ft.SnackBar(
-                            content=ft.Text("✅ 블로그에 성공적으로 업로드되었습니다! 브라우저는 다음 업로드를 위해 유지됩니다."),
-                            bgcolor=ft.Colors.GREEN
-                        )
-                        page.snack_bar.open = True
-                        page.update()
-                        
-                        # 성공 상태 저장
-                        if hasattr(self, 'last_upload_success'):
-                            self.last_upload_success = True
-                        
-                        return True  # 성공 반환
+                    # 사용 횟수 증가
+                    increment_usage_count()
+                    
+                    # 업로드 성공 로그
+                    duration = time.time() - start_time
+                    self.add_model_usage_log(
+                        topic=title_input.value,
+                        model=current_model_text.value.replace("현재 모델: ", ""),
+                        status="업로드 성공",
+                        reason="네이버 블로그",
+                        target="블로그 업로드",
+                        duration_sec=duration
+                    )
+                    
+                    dlg.open = False
+                    page.update()
+                    page.snack_bar = ft.SnackBar(
+                        content=ft.Text("✅ 블로그에 성공적으로 업로드되었습니다! 브라우저는 다음 업로드를 위해 유지됩니다."),
+                        bgcolor=ft.Colors.GREEN
+                    )
+                    page.snack_bar.open = True
+                    page.update()
+                    
+                    # 성공 상태 저장
+                    if hasattr(self, 'last_upload_success'):
+                        self.last_upload_success = True
+                    
+                    return True  # 성공 반환
                             
 
                         
@@ -8579,7 +8711,9 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                         auto_topic_checkbox, # 🆕 자동 주제 체크박스 추가
                         auto_topic_status
                     ],
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    wrap=True,
+                    run_spacing=6
                 ),
                 # 사용 현황
                 ft.Container(
@@ -8598,8 +8732,14 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 ),
                 chat_messages
             ],
-            spacing=10,
-            expand=True
+            spacing=10
+        )
+
+        # 📷 블로그 시작 탭 간편 사진함
+        blog_photo_box, self._refresh_blog_photo_box = build_blog_photo_box(
+            page,
+            self,
+            on_photos_changed=lambda: self._refresh_readiness_bar() if getattr(self, '_refresh_readiness_bar', None) else None
         )
 
         # 오른쪽 패널
@@ -8632,6 +8772,8 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 # 🖼️ 이미지 및 발행 옵션 섹션
                 ft.Container(
                     content=ft.Column([
+                        blog_photo_box,
+                        ft.Divider(height=1, color=ft.Colors.GREY_300),
                         ft.Row([
                             auto_image_checkbox,
                             ft.Text("🖼️ 이미지 자동 모드", size=14, weight=ft.FontWeight.BOLD)
@@ -8652,7 +8794,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                                 color=ft.Colors.WHITE
                             ),
                             ft.Text("💡 새 폴더 생성 시 스캔하여 키워드를 AI에게 자동 학습시킵니다.", size=11, color=ft.Colors.GREY_600)
-                        ], spacing=10),
+                        ], spacing=10, run_spacing=6, wrap=True),
                         ft.Divider(height=1, color=ft.Colors.GREY_300),
                         auto_final_publish_checkbox, # 🆕 태그 완료 후 자동 발행
                         auto_final_publish_help_text,
@@ -8686,8 +8828,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 upload_button,
                 status_text
             ],
-            spacing=15,
-            expand=True
+            spacing=15
         )
 
         # GPT 설정 탭
@@ -8811,7 +8952,8 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                         content=ft.Column([
                             use_api_checkbox,
                             ft.Row([api_key_field, openai_help_btn], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                            ft.Row([gemini_api_key_field, gemini_help_btn], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                            ft.Row([gemini_api_key_field, gemini_test_btn, gemini_help_btn], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                            gemini_test_result_text,
                             ft.Row([brave_api_key_field, brave_help_btn], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                             api_key_help_text,
                             auto_upload_checkbox,
@@ -9019,7 +9161,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
         # 로그인 버튼 생성
         login_button = self.create_simple_login_button(page)
 
-        # 메인 컨텐츠 탭 (상단 버튼 고정형으로 구조 변경)
+        # 메인 컨텐츠 탭 (상단 버튼 고정형 + 창 크기 축소 시 반응형 1열 전환)
         main_content_tab = ft.Column(
             controls=[
                 login_button,  # 📍 상단 고정 영역 (로그인/시작/중지 버튼)
@@ -9027,25 +9169,26 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                     scroll=ft.ScrollMode.AUTO,
                     expand=True,
                     controls=[
-                        ft.Row(
+                        ft.ResponsiveRow(
                             controls=[
                                 ft.Container(
                                     content=left_panel,
-                                    padding=10,
-                                    border=ft.border.all(1, ft.Colors.GREY_400),
+                                    padding=12,
+                                    border=ft.border.all(1, ft.Colors.GREY_300),
                                     border_radius=10,
-                                    expand=True
+                                    col={"xs": 12, "lg": 5},
                                 ),
                                 ft.Container(
                                     content=right_panel,
-                                    padding=10,
-                                    border=ft.border.all(1, ft.Colors.GREY_400),
+                                    padding=12,
+                                    border=ft.border.all(1, ft.Colors.GREY_300),
                                     border_radius=10,
-                                    expand=True
-                                )
+                                    col={"xs": 12, "lg": 7},
+                                ),
                             ],
-                            spacing=20,
-                            expand=True
+                            spacing=16,
+                            run_spacing=16,
+                            vertical_alignment=ft.CrossAxisAlignment.START,
                         )
                     ]
                 )
@@ -10079,8 +10222,12 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             border_radius=10
         )
 
-        # ========== 🆕 매일 자동 시작 설정 UI ==========
-        daily_start_time = ft.TextField(label="시작 시간", value="07:00", width=100, hint_text="HH:MM")
+        # ========== 🆕 매일 자동 시작 설정 UI (설정 저장/복원 지원) ==========
+        saved_daily_enabled = bool(self.settings.get('daily_auto_enabled', False))
+        saved_daily_time = str(self.settings.get('daily_start_time', '07:00') or '07:00')
+        saved_daily_random = str(self.settings.get('daily_random_range', '15') or '15')
+
+        daily_start_time = ft.TextField(label="시작 시간", value=saved_daily_time, width=100, hint_text="HH:MM")
         daily_random_range = ft.Dropdown(
             label="랜덤 범위",
             options=[
@@ -10090,11 +10237,15 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 ft.dropdown.Option("15", "±15분"),
                 ft.dropdown.Option("30", "±30분"),
             ],
-            value="15",
+            value=saved_daily_random if saved_daily_random in ("0", "5", "10", "15", "30") else "15",
             width=100
         )
-        daily_auto_enabled_checkbox = ft.Checkbox(label="매일 자동 시작", value=False)
-        daily_status_text = ft.Text("🔴 비활성화됨", color=ft.Colors.RED, size=12)
+        daily_auto_enabled_checkbox = ft.Checkbox(label="매일 자동 시작", value=saved_daily_enabled)
+        daily_status_text = ft.Text(
+            f"🟢 활성화됨 (매일 {saved_daily_time} ±{daily_random_range.value}분)" if saved_daily_enabled else "🔴 비활성화됨",
+            color=ft.Colors.GREEN if saved_daily_enabled else ft.Colors.RED,
+            size=12
+        )
         
         def toggle_daily_auto_start(e):
             """매일 자동 시작 활성화/비활성화"""
@@ -10111,6 +10262,11 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 page.update()
                 return
             
+            # 영구 설정 저장
+            self._save_setting('daily_auto_enabled', bool(enabled))
+            self._save_setting('daily_start_time', start_time)
+            self._save_setting('daily_random_range', str(random_range_val))
+
             # 스케줄러에 설정 적용
             self.scheduler.set_daily_auto_start(enabled, start_time, random_range_val)
             
@@ -10129,6 +10285,14 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             page.update()
         
         daily_auto_enabled_checkbox.on_change = toggle_daily_auto_start
+
+        # 앱 재시작 시 저장된 매일 자동 시작 설정 자동 복구
+        if saved_daily_enabled:
+            try:
+                self.scheduler.set_daily_auto_start(True, saved_daily_time, int(daily_random_range.value))
+                self.scheduler.start_daily_auto_monitor()
+            except Exception as ex_daily:
+                print(f"⚠️ 매일 자동 시작 복구 중 오류: {ex_daily}")
         
         daily_auto_section = ft.Container(
             content=ft.Column([
@@ -12068,9 +12232,10 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
         # 날씨/뉴스 탭 생성 (New)
         weather_news_tab = self._create_weather_news_tab()
 
-        # 탭 컨트롤
+        # 탭 컨트롤 (기본 첫 화면: 블로그 시작, 좁은 창에서도 스크롤 가능)
         tabs = ft.Tabs(
-            selected_index=0,
+            selected_index=1,
+            scrollable=True,
             animation_duration=300,
             tabs=[
                 ft.Tab(
@@ -12155,7 +12320,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
         
         # 유효기간 표시 (인증된 경우에만)
         days_text = ft.Text(
-            value=f"[Date] 유효기간: {serial_status['days_remaining']}일 남음" if serial_status['days_remaining'] > 0 else "",
+            value=f"📅 유효기간: {serial_status['days_remaining']}일 남음" if serial_status['days_remaining'] > 0 else "",
             size=12,
             color=ft.Colors.GREY_600
         )
@@ -12201,30 +12366,69 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             icon_color=ft.Colors.GREY_700
         )
 
-        # 상단 헤더 (시계 + 시리얼 상태 + 업데이트 버튼)
+        def open_wizard(initial_step=0):
+            open_onboarding_wizard(
+                page,
+                self,
+                reload_callbacks={
+                    "load_user_settings": load_user_settings,
+                    "load_gpt_settings": load_gpt_settings,
+                    "load_app_settings": load_app_settings,
+                    "tabs": tabs,
+                },
+                initial_step=initial_step,
+            )
+
+        wizard_button = ft.ElevatedButton(
+            text="✨ 간편 초기 설정",
+            icon=ft.Icons.AUTO_AWESOME,
+            on_click=lambda _: open_wizard(initial_step=0),
+            bgcolor=ft.Colors.BLUE_700,
+            color=ft.Colors.WHITE,
+            style=ft.ButtonStyle(
+                shape=ft.RoundedRectangleBorder(radius=8)
+            ),
+            tooltip="도장 정보·AI 키·사진을 3단계로 쉽게 설정합니다"
+        )
+
+        readiness_bar, self._refresh_readiness_bar = build_readiness_status_bar(
+            page,
+            self,
+            tabs,
+            open_wizard,
+        )
+
+        # 상단 헤더 (시계 + 시리얼 상태 + 기능 버튼 + 준비 상태 신호등)
+        top_header_row = ft.Row([
+            # 왼쪽: 시리얼 상태
+            ft.Column([
+                serial_status_text,
+                days_text
+            ], spacing=2, horizontal_alignment=ft.CrossAxisAlignment.START),
+            
+            # 중앙: 시계
+            self.clock_text,
+            
+            # 오른쪽: 기능 버튼들 (간편 설정, 설명서, 로그, 업데이트)
+            ft.Row([
+                wizard_button,
+                manual_button,
+                log_button,
+                update_button
+            ], spacing=6, run_spacing=6, wrap=True)
+        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, wrap=True, spacing=12, run_spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
         header = ft.Container(
-            content=ft.Row([
-                # 왼쪽: 시리얼 상태
-                ft.Column([
-                    serial_status_text,
-                    days_text
-                ], spacing=2, horizontal_alignment=ft.CrossAxisAlignment.START),
-                
-                # 중앙: 시계
-                self.clock_text,
-                
-                # 오른쪽: 기능 버튼들 (설명서, 로그, 업데이트)
-                ft.Row([
-                    manual_button,
-                    log_button,
-                    update_button
-                ], spacing=5)
-            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-            padding=ft.padding.symmetric(vertical=15, horizontal=20),
+            content=ft.Column([
+                top_header_row,
+                ft.Divider(height=6, color=ft.Colors.BLUE_GREY_100),
+                readiness_bar,
+            ], spacing=6),
+            padding=ft.padding.symmetric(vertical=10, horizontal=14),
             bgcolor=ft.Colors.BLUE_GREY_50,
             border=ft.border.all(1, ft.Colors.BLUE_GREY_200),
             border_radius=10,
-            margin=ft.margin.only(bottom=10)
+            margin=ft.margin.only(bottom=8)
         )
         
         # 페이지에 헤더와 탭 추가
@@ -12240,6 +12444,22 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
         load_timer_settings()
         load_usage_stats()  # 사용 통계 로드 추가
         load_draft()
+
+        # 준비 상태 신호등 & 간편 사진함 초기 갱신
+        if getattr(self, '_refresh_blog_photo_box', None):
+            self._refresh_blog_photo_box()
+        if getattr(self, '_refresh_readiness_bar', None):
+            self._refresh_readiness_bar()
+
+        # 첫 실행 시 3분 간편 설정 마법사 우선 안내, 기존 사용자는 체크리스트(숨김 미선택 시) 표시
+        try:
+            if is_first_run_setup_needed(self.user_data_dir):
+                open_wizard(initial_step=0)
+            elif not self.settings.get('hide_startup_checklist', False):
+                startup_dialog.open = True
+                page.update()
+        except Exception as ex_start:
+            print(f"⚠️ 초기 안내 창 표시 중 오류: {ex_start}")
 
         # 백그라운드 날씨/뉴스 갱신 타이머 시작
         import threading
@@ -12304,7 +12524,12 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 if remote_version and updater.compare_versions(remote_version):
                     print(f"🎉 새 버전 발견: v{remote_version}")
                     print("📋 변경사항:")
-                    for change in changelog:
+                    changelog_lines = (
+                        [line.strip() for line in changelog.splitlines() if line.strip()]
+                        if isinstance(changelog, str)
+                        else list(changelog or [])
+                    )
+                    for change in changelog_lines:
                         print(f"  - {change}")
                     print("\n💡 프로그램 재시작 시 자동으로 업데이트됩니다.")
                 else:
@@ -12326,7 +12551,8 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             if getattr(sys, 'frozen', False):
                 exe_dir = os.path.dirname(sys.executable)
                 possible_paths.append(os.path.join(exe_dir, 'version.json'))
-                possible_paths.append(os.path.join(exe_dir, '..', 'Frameworks', 'version.json')) # macOS
+                possible_paths.append(os.path.join(exe_dir, '..', 'Resources', 'version.json')) # macOS Resources
+                possible_paths.append(os.path.join(exe_dir, '..', 'Frameworks', 'version.json')) # macOS Frameworks
                 possible_paths.append(os.path.join(exe_dir, '_internal', 'version.json')) # PyInstaller onedir
             else:
                 # 스크립트 실행 시
@@ -12441,7 +12667,12 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                     return
                 
                 # 업데이트 확인 다이얼로그
-                changelog_text = "\n".join([f"• {change}" for change in changelog])
+                changelog_lines = (
+                    [line.strip() for line in changelog.splitlines() if line.strip()]
+                    if isinstance(changelog, str)
+                    else list(changelog or [])
+                )
+                changelog_text = "\n".join([f"• {change}" for change in changelog_lines])
                 
                 # 확인 버튼 핸들러 (내부 함수)
                 def perform_update_action(e):
@@ -13799,7 +14030,8 @@ if __name__ == "__main__":
             if getattr(sys, 'frozen', False):
                 exe_dir = os.path.dirname(sys.executable)
                 possible_paths.append(os.path.join(exe_dir, 'version.json'))
-                possible_paths.append(os.path.join(exe_dir, '..', 'Frameworks', 'version.json')) # macOS
+                possible_paths.append(os.path.join(exe_dir, '..', 'Resources', 'version.json')) # macOS Resources
+                possible_paths.append(os.path.join(exe_dir, '..', 'Frameworks', 'version.json')) # macOS Frameworks
                 possible_paths.append(os.path.join(exe_dir, '_internal', 'version.json')) # PyInstaller onedir
             possible_paths.extend([
                 os.path.join(current_dir, 'version.json'),

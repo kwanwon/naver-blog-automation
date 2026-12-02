@@ -83,8 +83,11 @@ class SmartScheduler:
         # 현재 실행 위치 (플레이리스트 인덱스)
         self.current_index = 0
         
-        # 작업 실행 락
+        # 작업 실행 락 및 상태 동기화 락 / 중단 이벤트
         self.current_task_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._daily_stop_event = threading.Event()
+        self._special_stop_event = threading.Event()
         self.is_task_running = False
         
         # 🆕 매일 자동 시작 설정
@@ -129,11 +132,15 @@ class SmartScheduler:
                 self.tasks = []
 
     def save_tasks(self):
-        try:
-            with open(self.config_path, 'w', encoding='utf-8') as f:
-                json.dump([t.to_dict() for t in self.tasks], f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"Error saving tasks: {e}")
+        with self._state_lock:
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(self.config_path)), exist_ok=True)
+                tmp_path = f"{self.config_path}.tmp"
+                with open(tmp_path, 'w', encoding='utf-8') as f:
+                    json.dump([t.to_dict() for t in self.tasks], f, indent=2, ensure_ascii=False)
+                os.replace(tmp_path, self.config_path)
+            except Exception as e:
+                print(f"Error saving tasks: {e}")
 
     def add_task(self, platform, task_type, start_time="00:00", end_time="23:59", data=None):
         """🎵 플레이리스트에 작업 추가 (맨 뒤에 추가)"""
@@ -164,29 +171,30 @@ class SmartScheduler:
 
     def start(self):
         """▶️ 플레이리스트 시작 (처음부터 실행)"""
-        if self.running:
-            print("⚠️ 스케줄러가 이미 실행 중입니다.")
-            return
-        
-        # 모든 작업 초기화
-        self.current_index = 0
-        for task in self.tasks:
-            task.reset_for_today()
-        self.save_tasks()
-        
-        self.running = True
-        
-        # 특별 예약(폴더 감지) 중이면 시작과 동시에 일시정지로 둠
-        if getattr(self, 'special_reservation_running', False):
-            self.paused = True
-            self.paused_by_special = True
-            print("⚠️ 특별 예약(폴더 감지) 작동 중이므로 예약 포스팅은 일시정지 상태로 대기합니다.")
-        else:
-            self.paused = False
+        with self._state_lock:
+            if self.running or (self.thread and self.thread.is_alive()):
+                print("⚠️ 스케줄러가 이미 실행 중이거나 이전 작업 정리 중입니다.")
+                return
             
-        self.thread = threading.Thread(target=self._run_playlist, daemon=True)
-        self.thread.start()
-        print("▶️ 플레이리스트 스케줄러 시작됨")
+            # 모든 작업 초기화
+            self.current_index = 0
+            for task in self.tasks:
+                task.reset_for_today()
+            self.save_tasks()
+            
+            self.running = True
+            
+            # 특별 예약(폴더 감지) 중이면 시작과 동시에 일시정지로 둠
+            if getattr(self, 'special_reservation_running', False):
+                self.paused = True
+                self.paused_by_special = True
+                print("⚠️ 특별 예약(폴더 감지) 작동 중이므로 예약 포스팅은 일시정지 상태로 대기합니다.")
+            else:
+                self.paused = False
+                
+            self.thread = threading.Thread(target=self._run_playlist, daemon=True)
+            self.thread.start()
+            print("▶️ 플레이리스트 스케줄러 시작됨")
 
     def pause(self):
         """⏸️ 일시정지 (현재 작업 완료 후 대기)"""
@@ -216,14 +224,15 @@ class SmartScheduler:
 
     def stop(self):
         """⏹️ 중지 (처음으로 초기화)"""
-        self.running = False
-        self.paused = False
-        self.current_index = 0
-        
-        # 모든 작업 초기화
-        for task in self.tasks:
-            task.reset_for_today()
-        self.save_tasks()
+        with self._state_lock:
+            self.running = False
+            self.paused = False
+            self.current_index = 0
+            
+            # 모든 작업 초기화
+            for task in self.tasks:
+                task.reset_for_today()
+            self.save_tasks()
         
         if self.thread:
             self.thread.join(timeout=2)
@@ -232,13 +241,17 @@ class SmartScheduler:
     def _run_playlist(self):
         """🎵 플레이리스트 순차 실행 루프"""
         print(f"🎵 플레이리스트 실행 시작 - 총 {len(self.tasks)}개 작업")
+        pause_logged = False
         
         while self.running and self.current_index < len(self.tasks):
-            # 일시정지 상태 확인
+            # 일시정지 상태 확인 (로그 도배 방지: 진입 시 1회만 출력)
             if self.paused:
-                print(f"⏸️ 일시정지 중... (현재 위치: {self.current_index + 1}/{len(self.tasks)})")
+                if not pause_logged:
+                    print(f"⏸️ 일시정지 중... (현재 위치: {self.current_index + 1}/{len(self.tasks)})")
+                    pause_logged = True
                 time.sleep(1)
                 continue
+            pause_logged = False
             
             # 현재 작업 가져오기
             task = self.tasks[self.current_index]
@@ -410,6 +423,9 @@ class SmartScheduler:
                     self._today_started_date = today_str
                     self._today_random_delay_date = today_str
                     print(f"   ℹ️ 오늘 시작 시간({start_time})이 이미 지났습니다. 내일부터 정상 작동합니다.")
+                else:
+                    self._today_started = False
+                    self._today_started_date = None
             except Exception as e:
                 print(f"⚠️ 매일 자동 시작 시간 계산 중 오류: {e}")
 
@@ -420,6 +436,7 @@ class SmartScheduler:
         if self.daily_auto_thread and self.daily_auto_thread.is_alive():
             return
         
+        self._daily_stop_event.clear()
         self.daily_auto_thread = threading.Thread(
             target=self._daily_auto_monitor_loop, 
             daemon=True
@@ -430,19 +447,20 @@ class SmartScheduler:
     def stop_daily_auto_monitor(self):
         """매일 자동 시작 감시 스레드 중지"""
         self.daily_auto_enabled = False
+        self._daily_stop_event.set()
         print("🔄 매일 자동 시작 감시 중지됨")
     
     def _daily_auto_monitor_loop(self):
         """매일 자동 초기화 및 시작 감시 루프"""
         print("🔍 매일 자동 시작 감시 루프 시작")
         
-        while self.daily_auto_enabled:
+        while self.daily_auto_enabled and not self._daily_stop_event.is_set():
             now = datetime.now()
             today_str = now.strftime("%Y-%m-%d")
             
             try:
-                # 1️⃣ 자정 초기화 체크 (날짜가 바뀌면)
-                if self._last_reset_date != today_str:
+                # 1️⃣ 자정 초기화 체크 (날짜가 바뀌고 플레이리스트 미실행 중일 때만 초기화)
+                if self._last_reset_date != today_str and not self.running:
                     print(f"\n🌅 [일일 초기화] 새로운 날짜 감지: {today_str}")
                     self._reset_all_tasks()
                     self._last_reset_date = today_str
@@ -475,7 +493,7 @@ class SmartScheduler:
             except Exception as e:
                 print(f"⚠️ 일일 자동 시작 감시 오류: {e}")
             
-            time.sleep(60)  # 1분마다 체크
+            self._daily_stop_event.wait(60)  # 1분마다 체크 (중지 시 즉시 깨어남)
     
     def _reset_all_tasks(self):
         """모든 작업 상태 초기화"""
@@ -499,6 +517,7 @@ class SmartScheduler:
         if self.special_reservation_thread and self.special_reservation_thread.is_alive():
             return
         
+        self._special_stop_event.clear()
         self.special_reservation_thread = threading.Thread(
             target=self._special_reservation_monitor_loop, 
             daemon=True
@@ -509,6 +528,7 @@ class SmartScheduler:
     def stop_special_reservation_monitor(self):
         """특별 예약 감시 스레드 중지"""
         self.special_reservation_enabled = False
+        self._special_stop_event.set()
         if self.special_reservation_thread:
             self.special_reservation_thread = None
         print("🔍 특별 예약 감시 중지됨")
@@ -517,7 +537,7 @@ class SmartScheduler:
         """특별 예약 시간 감시 루프"""
         print("🔍 특별 예약 감시 루프 시작")
         
-        while self.special_reservation_enabled:
+        while self.special_reservation_enabled and not self._special_stop_event.is_set():
             now = datetime.now()
             current_time_str = now.strftime("%H:%M")
             
@@ -555,7 +575,7 @@ class SmartScheduler:
             except Exception as e:
                 print(f"⚠️ 특별 예약 감시 오류: {e}")
             
-            time.sleep(30)  # 30초마다 체크
+            self._special_stop_event.wait(30)  # 30초마다 체크 (중지 시 즉시 깨어남)
     
     def _run_special_reservation(self):
         """특별 예약 (폴더 감지) 실행"""
@@ -584,7 +604,7 @@ class SmartScheduler:
             print("⚠️ [특별 예약] 콜백 함수가 설정되지 않았습니다.")
         
         # 종료 시간까지 대기 (추가 폴더 감지가 있을 수 있음)
-        while True:
+        while self.special_reservation_enabled and not self._special_stop_event.is_set():
             now = datetime.now()
             current_time_str = now.strftime("%H:%M")
             
@@ -600,7 +620,7 @@ class SmartScheduler:
                     
                 remaining = (end_dt - now).total_seconds()
                 print(f"⏳ [특별 예약] 종료까지 {int(remaining/60)}분 {int(remaining%60)}초 남음...")
-                time.sleep(60)  # 1분마다 체크
+                self._special_stop_event.wait(60)  # 1분마다 체크 (중지 시 즉시 종료)
                 
             except:
                 break

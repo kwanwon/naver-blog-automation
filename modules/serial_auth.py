@@ -17,8 +17,8 @@ import socket
 import platform
 import subprocess
 from typing import Optional, List, Dict, Any, Union, Tuple
-from datetime import datetime
-from utils.path_utils import get_config_dir
+from datetime import datetime, timedelta
+from utils.path_utils import get_config_dir, get_log_dir
 from utils.security_utils import deobfuscate_dict_fields, obfuscate_dict_fields
 
 class BlogSerialAuth:
@@ -46,23 +46,27 @@ class BlogSerialAuth:
         self.serial_db_path = self.find_serial_db()
         
     def setup_logging(self):
-        """로깅 설정"""
-        import sys
-        if getattr(sys, 'frozen', False):
-            # PyInstaller 빌드 환경: exe가 있는 폴더에 로그 저장
-            base_log_dir = os.path.dirname(sys.executable)
-        else:
-            # 소스 실행 환경
-            base_log_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            
-        log_dir = os.path.join(base_log_dir, 'modules')
-        os.makedirs(log_dir, exist_ok=True)
-        log_file = os.path.join(log_dir, "blog_serial_auth.log")
-        logging.basicConfig(
-            filename=log_file,
-            level=logging.INFO,
-            format='%(asctime)s - %(levelname)s - %(message)s'
-        )
+        """로깅 설정 (쓰기 가능한 로그 디렉토리 사용)"""
+        import tempfile
+        try:
+            log_dir = get_log_dir()
+            os.makedirs(log_dir, exist_ok=True)
+            log_file = os.path.join(log_dir, "blog_serial_auth.log")
+            logging.basicConfig(
+                filename=log_file,
+                level=logging.INFO,
+                format='%(asctime)s - %(levelname)s - %(message)s'
+            )
+        except Exception:
+            try:
+                fallback_file = os.path.join(tempfile.gettempdir(), "blog_serial_auth.log")
+                logging.basicConfig(
+                    filename=fallback_file,
+                    level=logging.INFO,
+                    format='%(asctime)s - %(levelname)s - %(message)s'
+                )
+            except Exception:
+                logging.basicConfig(level=logging.INFO)
         self.logger = logging.getLogger(__name__)
     
     def _check_developer_mode(self) -> bool:

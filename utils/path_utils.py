@@ -22,13 +22,75 @@ DEFAULT_APP_DATA_SUBDIRS = [
     'temp'
 ]
 
+def _has_existing_user_data(base_path: str) -> bool:
+    """Checks if a legacy Windows data directory already contains user settings or photos."""
+    if not os.path.exists(base_path):
+        return False
+    if os.path.exists(os.path.join(base_path, 'config', 'user_settings.txt')):
+        return True
+    blog_photo_dir = os.path.join(base_path, '블로그사진폴더')
+    if os.path.isdir(blog_photo_dir):
+        try:
+            for root, _, files in os.walk(blog_photo_dir):
+                if any(not f.startswith('.') for f in files):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def _get_windows_documents_dir() -> str:
+    """Resolves the actual Windows Explorer Documents folder (including OneDrive redirection)."""
+    fallback = os.path.join(os.path.expanduser('~'), 'Documents')
+    if sys.platform != 'win32':
+        return fallback
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        # FOLDERID_Documents: {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+        folder_id = GUID(
+            0xFDD39AD0, 0x238F, 0x46AF,
+            (ctypes.c_ubyte * 8)(0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7)
+        )
+        p_path = ctypes.c_wchar_p()
+        hr = ctypes.windll.shell32.SHGetKnownFolderPath(
+            ctypes.byref(folder_id), 0, None, ctypes.byref(p_path)
+        )
+        if hr == 0 and p_path.value:
+            resolved = p_path.value
+            ctypes.windll.ole32.CoTaskMemFree(p_path)
+            if os.path.isdir(resolved):
+                return resolved
+    except Exception:
+        pass
+    return fallback
+
+
 def get_app_data_dir() -> str:
     """
     Returns the platform-specific application data directory.
-    - Windows & macOS: ~/Documents/블로그자동화_데이터
+    - macOS: ~/Documents/블로그자동화_데이터
+    - Windows: legacy ~/Documents/블로그자동화_데이터 if populated, else Explorer Documents (OneDrive-aware)/블로그자동화_데이터
     """
-    documents_dir = os.path.join(os.path.expanduser('~'), 'Documents')
-    base_path = os.path.join(documents_dir, '블로그자동화_데이터')
+    if sys.platform == 'win32':
+        legacy_dir = os.path.join(os.path.expanduser('~'), 'Documents')
+        legacy_base = os.path.join(legacy_dir, '블로그자동화_데이터')
+        if _has_existing_user_data(legacy_base):
+            base_path = legacy_base
+        else:
+            base_path = os.path.join(_get_windows_documents_dir(), '블로그자동화_데이터')
+    else:
+        documents_dir = os.path.join(os.path.expanduser('~'), 'Documents')
+        base_path = os.path.join(documents_dir, '블로그자동화_데이터')
     
     # Ensure base directory exists
     os.makedirs(base_path, exist_ok=True)

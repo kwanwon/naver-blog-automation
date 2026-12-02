@@ -67,23 +67,23 @@ class BlogExpert(BaseAIExpert):
                 t_hour, t_min = map(int, target_time.split(':'))
                 target_hour = t_hour
                 
-                # 예약 시간이 현재 시각보다 이전이면(오늘 이미 지나갔으면) 내일 예약으로 판별하여 날짜 조정
+                # 호출부가 아직 delta_days를 계산하지 않은 경우(delta_days == 0)에만 내일 예약으로 보정
                 target_dt = now_dt.replace(hour=t_hour, minute=t_min, second=0, microsecond=0)
-                if target_dt < now_dt:
-                    now_dt = now_dt + timedelta(days=1)
-                    delta_days += 1  # 날씨 조회 시 내일 날씨를 가져오도록 delta_days 증가
+                if delta_days == 0 and target_dt < now_dt:
+                    delta_days = 1  # 날씨 조회 시 내일 날씨를 가져오도록 delta_days 설정
             except Exception as e:
                 logger.error(f"target_time ({target_time}) 파싱 중 오류: {e}")
                 target_hour = now_dt.hour
                 
-        # Calculate actual training date based on delta_days
-        training_dt = now_dt + timedelta(days=delta_days)
+        # 발행 예정일(publish_dt) 및 활동 날짜(training_dt) 계산 (이중 시프트 방지)
+        publish_dt = now_dt + timedelta(days=delta_days) if delta_days > 0 else now_dt
+        training_dt = publish_dt if delta_days >= 0 else (now_dt + timedelta(days=delta_days))
         
         days_ko = ['월요일', '화요일', '수요일', '목요일', '금요일', '토요일', '일요일']
         time_name = self._get_time_of_day_name(target_hour)
         
         # Construct detailed date context for AI
-        current_dt_info = f"발행(현재) 날짜: {now_dt.strftime('%Y년 %m월 %d일')} ({days_ko[now_dt.weekday()]}) / 활동(실제) 날짜: {training_dt.strftime('%Y년 %m월 %d일')} ({days_ko[training_dt.weekday()]}) / 시간대: {time_name}"
+        current_dt_info = f"발행(현재) 날짜: {publish_dt.strftime('%Y년 %m월 %d일')} ({days_ko[publish_dt.weekday()]}) / 활동(실제) 날짜: {training_dt.strftime('%Y년 %m월 %d일')} ({days_ko[training_dt.weekday()]}) / 시간대: {time_name}"
 
         # Past training record tone guideline based on delta_days
         past_guideline = ""
@@ -547,7 +547,7 @@ class BlogExpert(BaseAIExpert):
                     if len(title) > 50:
                         title = title[:47] + "..."
                         
-                    body = self._apply_stability_filter(body, 'blog')
+                    body = self._apply_stability_filter(body, 'blog', style_mode=blog_style_mode)
                     body = self._apply_blog_readability_filter(body)
                     
                     # ⚠️ [지침 유출 방지 락(Lock)] 지침 대괄호 텍스트 및 맺음말 타이틀 노출 잔재 완전 제거
@@ -573,28 +573,28 @@ class BlogExpert(BaseAIExpert):
         return self._get_dummy_content(topic)
 
     def _apply_blog_readability_filter(self, text: str) -> str:
-        """네이버 블로그 전용 가독성 필터: 마침표마다 무조건 줄바꿈 두 번(엔터 2번) 적용하여 모바일 가독성 극대화"""
-        if not text: return text
-        
-        # 1. 기존 줄바꿈을 공백으로 임시 치환 (문장별 재조립을 위해)
-        text = text.replace('\n', ' ')
-        
-        # 2. 마침표(.), 느낌표(!), 물음표(?) 등을 기준으로 확실하게 쪼개기
-        sentences = re.split(r'(?<=[.!?])\s+', text)
-        
-        processed_sentences = []
-        for s in sentences:
-            s_strip = s.strip()
-            if not s_strip: continue
-            processed_sentences.append(s_strip)
-            
-        # 3. 모든 문장 사이에 무조건 2번의 줄바꿈(\n\n) 적용
-        final_text = '\n\n'.join(processed_sentences).strip()
-        
-        # 4. [본문] 마커 등 기타 마커 사이의 불필요한 공백 정리
+        """네이버 블로그 전용 가독성 필터: 소제목/번호 목록(1. 내용)을 보존하면서 문장 사이 줄바꿈 두 번 적용"""
+        if not text:
+            return text
+
+        blocks = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            # 소제목/섹션 마커는 쪼개지 않고 그대로 블록 유지
+            if line.startswith('#') or (line.startswith('[') and line.endswith(']')):
+                blocks.append(line)
+                continue
+            # 문장 앞 번호 목록("1. 내용", "10. 내용")의 마침표에서 쪼개지지 않도록 임시 보호 후 문장 분리
+            protected_line = re.sub(r'^(\d+)\.\s+', r'\1__NUMDOT__ ', line)
+            sentences = re.split(r'(?<=[.!?])\s+', protected_line)
+            for s in sentences:
+                s_strip = s.replace('__NUMDOT__', '.').strip()
+                if s_strip:
+                    blocks.append(s_strip)
+
+        final_text = '\n\n'.join(blocks).strip()
         final_text = re.sub(r'\n{3,}', '\n\n', final_text)
-        
-        # [홈 케어 팁]과 같은 특정 섹션 앞에는 명확히 띄워주기
         final_text = re.sub(r'([^\n])\s*(\[(?:홈\s*케어(?:\s*팁)?|홈케어)\])', r'\1\n\n\2', final_text)
-        
         return final_text
