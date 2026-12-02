@@ -9,10 +9,35 @@ import unicodedata
 class ImageFolderManager:
     """이미지 폴더 순환 관리 클래스"""
     
-    def __init__(self, base_dir=None):
+    def __init__(self, base_dir=None, platform='blog'):
         self.base_dir = base_dir if base_dir else os.path.abspath(".")
+        self.platform = platform
+        self.photo_root_name = '카페사진폴더' if platform == 'cafe' else '블로그사진폴더'
+        self.rules_filename = 'smart_folder_rules_cafe.json' if platform == 'cafe' else 'smart_folder_rules.json'
         self.config_file = os.path.join(self.base_dir, 'config', 'folder_index.json')
         self.ensure_config_dir()
+
+    def _is_rotation_folder(self, folder_name):
+        """Return True when folder_name is a numbered rotation folder (not a topic folder)."""
+        norm_name = unicodedata.normalize('NFC', folder_name or '').strip()
+        return (
+            norm_name.startswith('default_images')
+            or norm_name.startswith('cafe_images')
+            or norm_name.startswith('카페사진_')
+        )
+
+    def _resolve_existing_dir(self, parent_dir, folder_name):
+        """Resolve a subfolder path under parent_dir across macOS NFD/NFC normalization."""
+        if not parent_dir or not folder_name:
+            return None
+        candidate = os.path.join(parent_dir, folder_name)
+        if os.path.exists(candidate):
+            return candidate
+        for form in ('NFC', 'NFD'):
+            alt = os.path.join(parent_dir, unicodedata.normalize(form, folder_name))
+            if os.path.exists(alt):
+                return alt
+        return None
     
     def ensure_config_dir(self):
         """config 디렉토리가 없으면 생성"""
@@ -24,9 +49,18 @@ class ImageFolderManager:
         """사용 가능한 이미지 폴더 목록 반환"""
         folders = []
         
-        # '블로그사진폴더' 경로를 먼저 확인
-        blog_photo_dir = os.path.join(self.base_dir, '블로그사진폴더')
-        search_base = blog_photo_dir if os.path.exists(blog_photo_dir) else self.base_dir
+        # 플랫폼별 사진 루트 경로를 먼저 확인 ('블로그사진폴더' / '카페사진폴더')
+        photo_root_dir = os.path.join(self.base_dir, self.photo_root_name)
+        search_base = photo_root_dir if os.path.exists(photo_root_dir) else self.base_dir
+        
+        if self.platform == 'cafe':
+            for prefix in ('카페사진', 'cafe_images', 'default_images'):
+                for i in range(1, 11):
+                    folder_name = f'{prefix}_{i}'
+                    resolved = self._resolve_existing_dir(search_base, folder_name)
+                    if resolved and self._has_images(resolved):
+                        folders.append(os.path.basename(resolved))
+            return folders
         
         # default_images 폴더 확인
         default_folder = os.path.join(search_base, 'default_images')
@@ -113,43 +147,19 @@ class ImageFolderManager:
         return next_folder
     
     def get_folder_path(self, folder_name):
-        """폴더명으로 전체 경로 반환 ('블로그사진폴더' 우선 탐색 및 macOS 자모음 정규화 처리)"""
+        """폴더명으로 전체 경로 반환 (플랫폼별 사진 루트 우선 탐색 및 macOS 자모음 정규화 처리)"""
         if not folder_name:
             return None
             
-        # 1. '블로그사진폴더' 하위 경로를 1순위로 조립 및 검사
-        gym_img_dir = os.path.join(self.base_dir, '블로그사진폴더')
-        if os.path.exists(gym_img_dir):
-            target_path = os.path.join(gym_img_dir, folder_name)
-            
-            # macOS 한글 자모음 정규화 호환 다중 확인
-            if os.path.exists(target_path):
-                return target_path
-                
-            nfc_p = unicodedata.normalize('NFC', target_path)
-            if os.path.exists(nfc_p):
-                return nfc_p
-                
-            nfd_p = unicodedata.normalize('NFD', target_path)
-            if os.path.exists(nfd_p):
-                return nfd_p
-                
-            return target_path
+        # 1. 플랫폼별 사진 루트('블로그사진폴더' / '카페사진폴더') 하위 경로를 1순위로 조립 및 검사
+        photo_root_dir = os.path.join(self.base_dir, self.photo_root_name)
+        if os.path.exists(photo_root_dir):
+            resolved = self._resolve_existing_dir(photo_root_dir, folder_name)
+            return resolved if resolved else os.path.join(photo_root_dir, folder_name)
             
         # 2. 2순위 디렉토리 (프로젝트 루트 기준)
-        fallback_path = os.path.join(self.base_dir, folder_name)
-        if os.path.exists(fallback_path):
-            return fallback_path
-            
-        nfc_f = unicodedata.normalize('NFC', fallback_path)
-        if os.path.exists(nfc_f):
-            return nfc_f
-            
-        nfd_f = unicodedata.normalize('NFD', fallback_path)
-        if os.path.exists(nfd_f):
-            return nfd_f
-            
-        return fallback_path
+        resolved_fallback = self._resolve_existing_dir(self.base_dir, folder_name)
+        return resolved_fallback if resolved_fallback else os.path.join(self.base_dir, folder_name)
     
     def get_images_from_folder(self, folder_name):
         """특정 폴더에서 이미지 파일 목록 반환"""
@@ -190,7 +200,7 @@ class ImageFolderManager:
 
     def load_smart_rules(self):
         """Load AI folder keyword mapping rules from JSON."""
-        rules_file = os.path.join(self.base_dir, 'config', 'smart_folder_rules.json')
+        rules_file = os.path.join(self.base_dir, 'config', self.rules_filename)
         if not os.path.exists(rules_file):
             return {}
         try:
@@ -202,7 +212,7 @@ class ImageFolderManager:
 
     def save_smart_rules(self, rules):
         """Save AI folder keyword mapping rules to JSON."""
-        rules_file = os.path.join(self.base_dir, 'config', 'smart_folder_rules.json')
+        rules_file = os.path.join(self.base_dir, 'config', self.rules_filename)
         rules_dir = os.path.dirname(rules_file)
         if not os.path.exists(rules_dir):
             os.makedirs(rules_dir, exist_ok=True)
@@ -213,7 +223,7 @@ class ImageFolderManager:
             print(f"Error saving smart rules: {e}")
 
     def get_all_subfolders(self):
-        """Scan and return all subfolders containing image files, excluding system folders."""
+        """Scan and return all subfolders containing image files, excluding system and rotation folders."""
         excluded_dirs = {
             'venv', '.venv', '.git', '.agent', '.agents', '.cursor', 'modules', 'config', 'logs',
             'temp', 'chromedriver', 'chrome_profile', '__pycache__', 'scratch', 'tests', 'build',
@@ -223,9 +233,9 @@ class ImageFolderManager:
         
         folders = []
         
-        # Check standard Gym blog image folder priority
-        gym_img_dir = os.path.join(self.base_dir, '블로그사진폴더')
-        scan_base = gym_img_dir if os.path.exists(gym_img_dir) else self.base_dir
+        # Check platform photo root priority ('블로그사진폴더' / '카페사진폴더')
+        photo_root_dir = os.path.join(self.base_dir, self.photo_root_name)
+        scan_base = photo_root_dir if os.path.exists(photo_root_dir) else self.base_dir
         
         try:
             for item in os.listdir(scan_base):
@@ -234,7 +244,7 @@ class ImageFolderManager:
                     os.path.isdir(item_path)
                     and item not in excluded_dirs
                     and not item.startswith('.')
-                    and not unicodedata.normalize('NFC', item).startswith('default_images')
+                    and not self._is_rotation_folder(item)
                 ):
                     if self._has_images(item_path):
                         # Store relative path from scan_base
@@ -339,7 +349,7 @@ class ImageFolderManager:
         valid_folder_map = {}
         for folder in all_folders:
             norm_f = unicodedata.normalize('NFC', folder).strip()
-            if norm_f.startswith("default_images"):
+            if self._is_rotation_folder(norm_f):
                 continue
             valid_folder_map[norm_f] = folder
 

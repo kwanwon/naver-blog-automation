@@ -1,0 +1,10 @@
+{
+  "name": "라이온 모바일 리모컨",
+  "short_name": "라이온포털",
+  "description": "PC 블로그/밴드/카페 자동화 원격 제어 및 현장 사진 즉석 발행",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f766e",
+  "orientation": "portrait"
+}

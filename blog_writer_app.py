@@ -71,10 +71,15 @@ from utils.path_utils import (
 from utils.security_utils import obfuscate_dict_fields, deobfuscate_dict_fields
 from modules.onboarding_helper import (
     build_blog_photo_box,
+    build_cafe_photo_box,
     build_readiness_status_bar,
     is_first_run_setup_needed,
     open_onboarding_wizard,
     test_gemini_api_key,
+)
+from modules.mobile_portal_client import (
+    MobilePortalClient,
+    build_mobile_portal_dialog,
 )
 import random
 import hashlib
@@ -249,6 +254,9 @@ class BlogWriterApp:
         # 댓글 모니터링 모듈 (백그라운드)
         self.comment_monitor = None
         self.comment_monitor_active = False
+
+        # 스마트폰 모바일 포털 클라이언트 (main에서 초기화)
+        self.mobile_portal = None
         
         # 드라이브 자동 포스팅 및 파일 관리 시스템
         from modules.file_manager import FileManager
@@ -1766,6 +1774,10 @@ class BlogWriterApp:
             
             # 시리얼 상태 업데이터 중지
             self.stop_serial_status_updater()
+
+            # 모바일 포털 리스너 중지
+            if getattr(self, 'mobile_portal', None):
+                self.mobile_portal.stop()
             
             # 타이머 중지
             if self.timer_running:
@@ -3623,7 +3635,7 @@ class BlogWriterApp:
                         ]
                 else: # "auto" or "manual"
                     print(f"🤖 카페 예약 이미지 삽입 모드: {image_mode}")
-                    images = self.get_images_to_upload(platform='cafe')
+                    images = self.get_images_to_upload(platform='cafe', title=result.get('title') or topic)
                     
                 # 🌟 카페 이미지 후처리 (워터마크, EXIF, 각도 조절 등)
                 if images:
@@ -4527,10 +4539,27 @@ class BlogWriterApp:
             print(f"폴더 추가 중 오류 발생: {str(e)}")
             return False
             
-    def get_images_to_upload(self, platform='blog'):
+    def _resolve_nfc_nfd_dir(self, base_dir, folder_name):
+        """macOS NFD/NFC 정규화 차이를 흡수하여 실제 존재하는 하위 폴더 경로를 반환합니다."""
+        import unicodedata
+        if not base_dir or not folder_name:
+            return None
+        candidate = os.path.join(base_dir, folder_name)
+        if os.path.isdir(candidate):
+            return candidate
+        for form in ('NFC', 'NFD'):
+            alt = os.path.join(base_dir, unicodedata.normalize(form, folder_name))
+            if os.path.isdir(alt):
+                return alt
+        return None
+
+    def get_images_to_upload(self, platform='blog', title=None):
         """현재 상태에서 업로드할 이미지 파일 경로 리스트를 반환합니다."""
         try:
-            folder_path = self.get_next_image_folder(platform=platform)
+            if title and platform in ('blog', 'cafe'):
+                folder_path = self.get_smart_image_folder(title, platform=platform)
+            else:
+                folder_path = self.get_next_image_folder(platform=platform)
             if not folder_path or not os.path.exists(folder_path):
                 print(f"ℹ️ {platform} 업로드용 폴더를 찾을 수 없어 이미지를 생략합니다.")
                 return []
@@ -4538,7 +4567,7 @@ class BlogWriterApp:
             valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
             image_paths = [
                 os.path.join(folder_path, f)
-                for f in os.listdir(folder_path)
+                for f in sorted(os.listdir(folder_path))
                 if os.path.splitext(f)[1].lower() in valid_exts and not f.startswith('.')
             ]
             
@@ -4563,8 +4592,8 @@ class BlogWriterApp:
             
         try:
             from folder_manager import ImageFolderManager
-            # folder_manager는 self.base_dir 기준으로 초기화
-            folder_manager = ImageFolderManager(base_dir=self.user_data_dir)
+            # folder_manager는 self.user_data_dir 및 플랫폼 루트 기준으로 초기화
+            folder_manager = ImageFolderManager(base_dir=self.user_data_dir, platform=platform)
             
             # 1. 스마트 이미지 매칭 수행
             matched_folder_name = folder_manager.find_matching_folder(text=title, title=title)
@@ -4587,10 +4616,10 @@ class BlogWriterApp:
                                 resolved_path = nfd_path
                                 
                 if resolved_path and folder_manager._has_images(resolved_path):
-                    print(f"🎯 [Smart Matching SUCCESS] 주제 '{title}' -> 매칭 폴더: '{matched_folder_name}' (실제경로: '{resolved_path}')")
+                    print(f"🎯 [Smart Matching SUCCESS] ({platform}) 주제 '{title}' -> 매칭 폴더: '{matched_folder_name}' (실제경로: '{resolved_path}')")
                     return resolved_path
             
-            print(f"⚠️ [Smart Matching FAIL] 주제 '{title}' 에 적합한 폴더를 찾지 못했거나 폴더가 비어 있습니다. 순차 폴더 순환으로 전환합니다.")
+            print(f"⚠️ [Smart Matching FAIL] ({platform}) 주제 '{title}' 에 적합한 폴더를 찾지 못했거나 폴더가 비어 있습니다. 순차 폴더 순환으로 전환합니다.")
         except Exception as e:
             print(f"⚠️ 스마트 이미지 매칭 중 오류 발생: {e}")
             
@@ -4611,7 +4640,7 @@ class BlogWriterApp:
         current_index = self.load_folder_index(platform=platform)
         
         def has_images(path):
-            if not os.path.exists(path): return False
+            if not path or not os.path.exists(path): return False
             try:
                 for f in os.listdir(path):
                     if f.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp', '.mp4', '.mov', '.avi')):
@@ -4620,12 +4649,56 @@ class BlogWriterApp:
                 pass
             return False
 
-        # 기준 디렉토리 설정 (블로그는 '블로그사진폴더' 우선)
+        # 기준 디렉토리 설정 (블로그는 '블로그사진폴더', 카페는 '카페사진폴더' 우선)
         base_search_dir = self.base_dir
         if platform == 'blog':
             blog_photo_dir = os.path.join(self.user_data_dir, '블로그사진폴더')
             if os.path.exists(blog_photo_dir):
                 base_search_dir = blog_photo_dir
+        elif platform == 'cafe':
+            cafe_photo_dir = os.path.join(self.user_data_dir, '카페사진폴더')
+            if os.path.exists(cafe_photo_dir):
+                base_search_dir = cafe_photo_dir
+
+            # 카페는 '카페사진_1..10' -> 'cafe_images_1..10' -> 'default_images_1..10' 순서로 후보 구성
+            import unicodedata
+            candidate_folders = []
+            for cand_prefix in ("카페사진", "cafe_images", "default_images"):
+                for i in range(1, 11):
+                    fname = f"{cand_prefix}_{i}"
+                    resolved = self._resolve_nfc_nfd_dir(base_search_dir, fname)
+                    if resolved and has_images(resolved):
+                        candidate_folders.append((unicodedata.normalize('NFC', fname), resolved))
+
+            if not candidate_folders:
+                print("ℹ️ 사용 가능한 cafe 전용 이미지 폴더(카페사진_1..10)가 없습니다. 이미지 없이 업로드를 진행합니다.")
+                return None
+
+            norm_used = {unicodedata.normalize('NFC', u) for u in used_folders}
+            unused = [(key, p) for key, p in candidate_folders if key not in norm_used]
+            if not unused:
+                used_folders = []
+                cycle_count += 1
+                print(f"모든 cafe 이미지 폴더를 사용했습니다. 새로운 사이클({cycle_count}) 시작")
+                unused = list(candidate_folders)
+
+            next_pos = current_index % len(candidate_folders)
+            selected_key, selected_path = None, None
+            for step in range(len(candidate_folders)):
+                cand_key, cand_path = candidate_folders[(next_pos + step) % len(candidate_folders)]
+                if any(k == cand_key for k, _ in unused):
+                    selected_key, selected_path = cand_key, cand_path
+                    next_pos = (next_pos + step + 1) % len(candidate_folders)
+                    break
+
+            if not selected_path:
+                selected_key, selected_path = unused[0]
+
+            used_folders.append(selected_key)
+            self.save_used_folders({"used_folders": used_folders, "cycle_count": cycle_count}, platform='cafe')
+            self.save_folder_index(next_pos, platform='cafe')
+            print(f"이미지 폴더 선택: {selected_path} (사이클 {cycle_count}, 플랫폼: cafe)")
+            return selected_path
                 
         # 모든 폴더 사용 여부 확인
         all_used = True
@@ -9802,6 +9875,10 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
         btn_pause.on_click = pause_scheduler_click
         btn_stop.on_click = stop_scheduler_click
 
+        # 모바일 포털 원격 제어용 액션 바인딩
+        self._start_scheduler_action = lambda: start_scheduler_click(None)
+        self._stop_scheduler_action = lambda: stop_scheduler_click(None)
+
         # ========== 블로그 예약 프리셋 UI ==========
         blog_preset_start = ft.TextField(label="예약 시작", value="07:00", width=100)
         blog_preset_end = ft.TextField(label="예약 종료", value="23:00", width=100)
@@ -11788,8 +11865,8 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 else:
                     print(f"⚠️ 카페 수동 풀더를 찾을 수 없습니다: {folder_path}")
             elif image_mode == "auto":
-                print("🤖 카페 이미지 삽입 모드: 자동 (순차 폴더)")
-                images = self.get_images_to_upload(platform='cafe')
+                print("🤖 카페 이미지 삽입 모드: 자동 (스마트 매칭 + 순차 폴더)")
+                images = self.get_images_to_upload(platform='cafe', title=cafe_title_input.value)
 
             if images:
                 print(f"📸 카페 업로드용 이미지 {len(images)}개 확보")
@@ -11871,6 +11948,12 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 page.snack_bar.open = True
                 page.update()
 
+        # ☕ 카페 탭 간편 사진함
+        cafe_photo_box, self._refresh_cafe_photo_box = build_cafe_photo_box(
+            page,
+            self,
+        )
+
         cafe_settings_tab = ft.Container(
             content=ft.Column([
                 ft.Text("☕ 네이버 카페 포스팅", size=20, weight=ft.FontWeight.BOLD),
@@ -11900,6 +11983,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                     border=ft.border.all(1, ft.Colors.BROWN_200)
                 ),
                 
+                cafe_photo_box,
                 ft.Row([
                     self.cafe_image_mode_dropdown,
                     self.cafe_image_position_dropdown,
@@ -12391,6 +12475,19 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             tooltip="도장 정보·AI 키·사진을 3단계로 쉽게 설정합니다"
         )
 
+        self.mobile_portal = MobilePortalClient(self)
+        mobile_portal_button = ft.ElevatedButton(
+            text="📱 모바일 연결",
+            icon=ft.Icons.QR_CODE_2,
+            on_click=lambda _: build_mobile_portal_dialog(page, self, self.mobile_portal),
+            bgcolor=ft.Colors.TEAL_700,
+            color=ft.Colors.WHITE,
+            style=ft.ButtonStyle(
+                shape=ft.RoundedRectangleBorder(radius=8)
+            ),
+            tooltip="스마트폰으로 원격 제어 및 현장 사진 10~50장 즉석 발행"
+        )
+
         readiness_bar, self._refresh_readiness_bar = build_readiness_status_bar(
             page,
             self,
@@ -12409,8 +12506,9 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             # 중앙: 시계
             self.clock_text,
             
-            # 오른쪽: 기능 버튼들 (간편 설정, 설명서, 로그, 업데이트)
+            # 오른쪽: 기능 버튼들 (모바일 연결, 간편 설정, 설명서, 로그, 업데이트)
             ft.Row([
+                mobile_portal_button,
                 wizard_button,
                 manual_button,
                 log_button,
@@ -12448,6 +12546,8 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
         # 준비 상태 신호등 & 간편 사진함 초기 갱신
         if getattr(self, '_refresh_blog_photo_box', None):
             self._refresh_blog_photo_box()
+        if getattr(self, '_refresh_cafe_photo_box', None):
+            self._refresh_cafe_photo_box()
         if getattr(self, '_refresh_readiness_bar', None):
             self._refresh_readiness_bar()
 
@@ -12464,6 +12564,13 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
         # 백그라운드 날씨/뉴스 갱신 타이머 시작
         import threading
         threading.Thread(target=self._weather_news_auto_updater, daemon=True).start()
+
+        # 📱 모바일 웹 포털 백그라운드 수신 시작 (활성화 + 서버 설정 완료 시)
+        try:
+            if getattr(self, 'mobile_portal', None) and self.mobile_portal.enabled and self.mobile_portal.is_configured():
+                self.mobile_portal.start()
+        except Exception as ex_portal:
+            print(f"⚠️ 모바일 포털 시작 중 오류: {ex_portal}")
 
         # auto_topic_checkbox 변경 이벤트 처리
         def on_auto_topic_change(e):

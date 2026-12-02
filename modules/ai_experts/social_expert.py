@@ -7,6 +7,11 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
+ANTI_DATE_REPLY_RULE = (
+    "\n- [날짜 언급 금지] 연도(예: 2026년)나 오늘 날짜(예: 12월 2일)를 어색하게 언급하지 마세요."
+)
+
+
 class SocialExpert(BaseAIExpert):
     def __init__(self, use_dummy=False):
         super().__init__(use_dummy)
@@ -30,7 +35,7 @@ class SocialExpert(BaseAIExpert):
 
         system_message = f"""당신은 이웃과 소통하는 블로거입니다.
 지침: {idle_instr}
-{self._get_common_system_rules('idle')}
+{self._get_common_system_rules('idle')}{ANTI_DATE_REPLY_RULE}
 """
         base_prompt = f"상대방 글 주제: {topic}\n공감하는 댓글을 작성해주세요."
 
@@ -54,7 +59,12 @@ class SocialExpert(BaseAIExpert):
                     )
                     content = resp.choices[0].message.content.strip()
                 elif provider == "gemini":
-                    content = self._generate_with_gemini(model_name, system_message, base_prompt)
+                    content = self._generate_with_gemini(
+                        model_name,
+                        system_message,
+                        base_prompt,
+                        include_date_instruction=False,
+                    )
                 else: continue
 
                 if content:
@@ -84,6 +94,7 @@ class SocialExpert(BaseAIExpert):
         
         models_to_use = selected_models if selected_models else self.selected_models
         if not models_to_use: models_to_use = [Config.GEMINI_MODEL, "gpt-4o-mini"]
+        effective_system = f"{system_prompt}{ANTI_DATE_REPLY_RULE}"
             
         for step in range(len(models_to_use)):
             if self.stop_event.is_set():
@@ -98,12 +109,17 @@ class SocialExpert(BaseAIExpert):
                 if provider == "openai":
                     resp = self.openai_client.chat.completions.create(
                         model=model_name,
-                        messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_text}],
+                        messages=[{"role": "system", "content": effective_system}, {"role": "user", "content": user_text}],
                         temperature=0.8, max_tokens=max_tokens
                     )
                     content = resp.choices[0].message.content.strip()
                 elif provider == "gemini":
-                    content = self._generate_with_gemini(model_name, system_prompt, user_text)
+                    content = self._generate_with_gemini(
+                        model_name,
+                        effective_system,
+                        user_text,
+                        include_date_instruction=False,
+                    )
                 else: continue
 
                 if content:

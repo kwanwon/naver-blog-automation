@@ -724,7 +724,14 @@ class BaseAIExpert:
 
         return result
 
-    def _generate_with_gemini(self, model_name: str, system_message: str, user_prompt: str, api_key: str = None) -> str:
+    def _generate_with_gemini(
+        self,
+        model_name: str,
+        system_message: str,
+        user_prompt: str,
+        api_key: str = None,
+        include_date_instruction: bool = True,
+    ) -> str:
         target_api_key = api_key if api_key else self.gemini_api_key
         if not target_api_key:
             raise ValueError("Gemini API 키가 설정되지 않았습니다.")
@@ -733,10 +740,13 @@ class BaseAIExpert:
         if model_name in ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "models/gemini-2.0-flash", "models/gemini-2.0-flash-lite"]:
             model_name = "gemini-3.1-flash-lite"
         
-        current_date_str = datetime.now().strftime("%Y년 %m월 %d일")
-        date_instruction = f"\n\n[System: 시점 고정]\n오늘은 {current_date_str}입니다. 글의 시점은 반드시 오늘({current_date_str})을 기준으로 작성되어야 합니다."
-        full_system = f"{system_message}{date_instruction}" if system_message else date_instruction
-        prompt_text = f"{full_system}\n\n{user_prompt}"
+        if include_date_instruction:
+            current_date_str = datetime.now().strftime("%Y년 %m월 %d일")
+            date_instruction = f"\n\n[System: 시점 고정]\n오늘은 {current_date_str}입니다. 글의 시점은 반드시 오늘({current_date_str})을 기준으로 작성되어야 합니다."
+            full_system = f"{system_message}{date_instruction}" if system_message else date_instruction
+        else:
+            full_system = system_message or ""
+        prompt_text = f"{full_system}\n\n{user_prompt}" if full_system else user_prompt
 
         # 1. Google Generative AI 네이티브 SDK 호출 시도
         try:

@@ -236,21 +236,26 @@ def _count_media_in_dir(dir_path: str) -> int:
         return 0
 
 
-def get_blog_photo_summary(user_data_dir: str) -> dict:
-    """Scan 블로그사진폴더 and return total counts + per-folder breakdown."""
-    blog_photo_dir = os.path.join(user_data_dir, "블로그사진폴더")
-    default_dir = os.path.join(blog_photo_dir, "default_images_1")
+def _get_platform_photo_summary(
+    user_data_dir: str,
+    root_folder_name: str,
+    default_folder_name: str,
+    default_display_label: str,
+) -> dict:
+    """Scan a platform photo folder (블로그사진폴더 / 카페사진폴더) and return counts + breakdown."""
+    photo_root_dir = os.path.join(user_data_dir, root_folder_name)
+    default_dir = os.path.join(photo_root_dir, default_folder_name)
     os.makedirs(default_dir, exist_ok=True)
 
     folders_list: List[dict] = []
     total_count = 0
 
-    root_cnt = _count_media_in_dir(blog_photo_dir)
+    root_cnt = _count_media_in_dir(photo_root_dir)
     if root_cnt > 0:
         total_count += root_cnt
 
     try:
-        entries = os.listdir(blog_photo_dir)
+        entries = os.listdir(photo_root_dir)
     except Exception:
         entries = []
 
@@ -260,15 +265,15 @@ def get_blog_photo_summary(user_data_dir: str) -> dict:
     for item in entries:
         if item.startswith("."):
             continue
-        full_path = os.path.join(blog_photo_dir, item)
+        full_path = os.path.join(photo_root_dir, item)
         if not os.path.isdir(full_path):
             continue
         cnt = _count_media_in_dir(full_path)
         total_count += cnt
         norm_name = unicodedata.normalize("NFC", item)
-        if norm_name == "default_images_1":
+        if norm_name == default_folder_name:
             default_entry = {
-                "name": "기본 사진함 (default_images_1)",
+                "name": default_display_label,
                 "raw_name": item,
                 "path": full_path,
                 "count": cnt,
@@ -285,8 +290,8 @@ def get_blog_photo_summary(user_data_dir: str) -> dict:
 
     if default_entry is None:
         default_entry = {
-            "name": "기본 사진함 (default_images_1)",
-            "raw_name": "default_images_1",
+            "name": default_display_label,
+            "raw_name": default_folder_name,
             "path": default_dir,
             "count": _count_media_in_dir(default_dir),
         }
@@ -295,12 +300,32 @@ def get_blog_photo_summary(user_data_dir: str) -> dict:
     folders_list = [default_entry] + other_folders
 
     return {
-        "root_dir": blog_photo_dir,
+        "root_dir": photo_root_dir,
         "default_dir": default_dir,
         "total_photos": total_count,
         "folder_count": len(folders_list),
         "folders": folders_list,
     }
+
+
+def get_blog_photo_summary(user_data_dir: str) -> dict:
+    """Scan 블로그사진폴더 and return total counts + per-folder breakdown."""
+    return _get_platform_photo_summary(
+        user_data_dir=user_data_dir,
+        root_folder_name="블로그사진폴더",
+        default_folder_name="default_images_1",
+        default_display_label="기본 사진함 (default_images_1)",
+    )
+
+
+def get_cafe_photo_summary(user_data_dir: str) -> dict:
+    """Scan 카페사진폴더 and return total counts + per-folder breakdown."""
+    return _get_platform_photo_summary(
+        user_data_dir=user_data_dir,
+        root_folder_name="카페사진폴더",
+        default_folder_name="카페사진_1",
+        default_display_label="카페 기본함 (카페사진_1)",
+    )
 
 
 def import_photos_to_folder(file_paths: List[str], dest_folder: str) -> int:
@@ -327,19 +352,33 @@ def import_photos_to_folder(file_paths: List[str], dest_folder: str) -> int:
     return copied
 
 
-def create_topic_photo_folder(user_data_dir: str, folder_name: str) -> Tuple[bool, str, str]:
-    """Create a sanitized topic subfolder inside 블로그사진폴더."""
+def _create_platform_topic_photo_folder(
+    user_data_dir: str,
+    folder_name: str,
+    root_folder_name: str,
+) -> Tuple[bool, str, str]:
+    """Create a sanitized topic subfolder inside the given platform photo root."""
     clean = unicodedata.normalize("NFC", (folder_name or "").strip())
     clean = re.sub(r'[\\/:*?"<>|]', "_", clean).strip(". ")
     if not clean:
         return False, "폴더 이름을 입력해 주세요.", ""
-    blog_photo_dir = os.path.join(user_data_dir, "블로그사진폴더")
-    target = os.path.join(blog_photo_dir, clean)
+    photo_root_dir = os.path.join(user_data_dir, root_folder_name)
+    target = os.path.join(photo_root_dir, clean)
     try:
         os.makedirs(target, exist_ok=True)
         return True, clean, target
     except Exception as ex:
         return False, f"폴더 생성 실패: {ex}", ""
+
+
+def create_topic_photo_folder(user_data_dir: str, folder_name: str) -> Tuple[bool, str, str]:
+    """Create a sanitized topic subfolder inside 블로그사진폴더."""
+    return _create_platform_topic_photo_folder(user_data_dir, folder_name, "블로그사진폴더")
+
+
+def create_cafe_topic_photo_folder(user_data_dir: str, folder_name: str) -> Tuple[bool, str, str]:
+    """Create a sanitized topic subfolder inside 카페사진폴더."""
+    return _create_platform_topic_photo_folder(user_data_dir, folder_name, "카페사진폴더")
 
 
 def test_gemini_api_key(api_key: str) -> Tuple[bool, str]:
@@ -632,12 +671,23 @@ def build_readiness_status_bar(
     return bar, refresh
 
 
-def build_blog_photo_box(
+def _build_platform_photo_box(
     page: ft.Page,
     app,
+    summary_fn: Callable[[str], dict],
+    create_folder_fn: Callable[[str, str], Tuple[bool, str, str]],
+    default_key: str,
+    default_label: str,
+    box_title: str,
+    helper_text_str: str,
+    picker_title: str,
+    accent_color: str,
+    title_color: str,
+    bg_color: str,
+    border_color: str,
     on_photos_changed: Optional[Callable] = None,
 ) -> Tuple[ft.Container, Callable]:
-    """Create the beginner-friendly photo box inside the Blog Start tab."""
+    """Create a reusable beginner-friendly photo box for Blog or Cafe tabs."""
     badge_text = ft.Text(
         "총 0장 등록됨",
         size=12,
@@ -652,19 +702,19 @@ def build_blog_photo_box(
     )
     folder_dropdown = ft.Dropdown(
         label="사진을 넣을 폴더",
-        options=[ft.dropdown.Option(key="default_images_1", text="기본 사진함 (default_images_1) - 0장")],
-        value="default_images_1",
+        options=[ft.dropdown.Option(key=default_key, text=f"{default_label} - 0장")],
+        value=default_key,
         text_size=13,
         expand=True,
     )
     helper_hint = ft.Text(
-        "폴더를 직접 찾아 들어갈 필요 없이 아래 버튼으로 바로 사진을 넣으세요.",
+        helper_text_str,
         size=11,
         color=ft.Colors.GREY_700,
     )
 
     def refresh(select_raw_name: Optional[str] = None):
-        summary = get_blog_photo_summary(app.user_data_dir)
+        summary = summary_fn(app.user_data_dir)
         total = summary["total_photos"]
         f_cnt = summary["folder_count"]
         if total > 0:
@@ -692,12 +742,12 @@ def build_blog_photo_box(
             pass
 
     def _on_add_photos_click(_):
-        summary = get_blog_photo_summary(app.user_data_dir)
-        selected_key = folder_dropdown.value or "default_images_1"
+        summary = summary_fn(app.user_data_dir)
+        selected_key = folder_dropdown.value or default_key
         dest_folder = os.path.join(summary["root_dir"], selected_key)
 
         def _worker():
-            files = pick_image_files_native("블로그에 사용할 사진을 선택하세요 (여러 장 가능)")
+            files = pick_image_files_native(picker_title)
             if not files:
                 return
             copied = import_photos_to_folder(files, dest_folder)
@@ -725,7 +775,7 @@ def build_blog_photo_box(
             page.update()
 
         def _confirm_create(_ev):
-            ok, msg_or_name, _path = create_topic_photo_folder(app.user_data_dir, name_input.value or "")
+            ok, msg_or_name, _path = create_folder_fn(app.user_data_dir, name_input.value or "")
             if not ok:
                 err_label.value = msg_or_name
                 err_label.visible = True
@@ -738,7 +788,7 @@ def build_blog_photo_box(
             _show_snackbar(
                 page,
                 f"📁 '{msg_or_name}' 폴더를 만들었습니다. 이제 사진을 추가하세요!",
-                ft.Colors.BLUE_700,
+                accent_color,
             )
 
         create_dlg = ft.AlertDialog(
@@ -749,7 +799,7 @@ def build_blog_photo_box(
                 ft.TextButton("취소", on_click=_close_dlg),
                 ft.ElevatedButton(
                     "만들기",
-                    bgcolor=ft.Colors.BLUE_700,
+                    bgcolor=accent_color,
                     color=ft.Colors.WHITE,
                     on_click=_confirm_create,
                 ),
@@ -760,7 +810,7 @@ def build_blog_photo_box(
         page.update()
 
     def _on_open_folder_click(_):
-        summary = get_blog_photo_summary(app.user_data_dir)
+        summary = summary_fn(app.user_data_dir)
         open_folder_in_explorer(summary["root_dir"])
 
     container = ft.Container(
@@ -768,7 +818,7 @@ def build_blog_photo_box(
             [
                 ft.Row(
                     [
-                        ft.Text("📷 간편 사진함", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_900),
+                        ft.Text(box_title, size=14, weight=ft.FontWeight.BOLD, color=title_color),
                         badge_box,
                     ],
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -778,17 +828,17 @@ def build_blog_photo_box(
                 ft.Row(
                     [
                         ft.ElevatedButton(
-                            "📷 사진 바로 추가하기",
-                            bgcolor=ft.Colors.BLUE_700,
+                            "📷 사진 추가",
+                            bgcolor=accent_color,
                             color=ft.Colors.WHITE,
                             on_click=_on_add_photos_click,
                         ),
                         ft.OutlinedButton(
-                            "➕ 새 주제 폴더 만들기",
+                            "➕ 주제 폴더",
                             on_click=_on_new_folder_click,
                         ),
                         ft.OutlinedButton(
-                            "📂 사진 폴더 열기",
+                            "📂 폴더 열기",
                             on_click=_on_open_folder_click,
                         ),
                     ],
@@ -799,12 +849,60 @@ def build_blog_photo_box(
             spacing=8,
         ),
         padding=12,
-        bgcolor=ft.Colors.BLUE_50,
+        bgcolor=bg_color,
         border_radius=8,
-        border=ft.border.all(1, ft.Colors.BLUE_200),
+        border=ft.border.all(1, border_color),
     )
 
     return container, refresh
+
+
+def build_blog_photo_box(
+    page: ft.Page,
+    app,
+    on_photos_changed: Optional[Callable] = None,
+) -> Tuple[ft.Container, Callable]:
+    """Create the beginner-friendly photo box inside the Blog Start tab."""
+    return _build_platform_photo_box(
+        page=page,
+        app=app,
+        summary_fn=get_blog_photo_summary,
+        create_folder_fn=create_topic_photo_folder,
+        default_key="default_images_1",
+        default_label="기본 사진함 (default_images_1)",
+        box_title="📷 간편 사진함",
+        helper_text_str="폴더를 직접 찾아 들어갈 필요 없이 아래 버튼으로 바로 사진을 넣으세요.",
+        picker_title="블로그에 사용할 사진을 선택하세요 (여러 장 가능)",
+        accent_color=ft.Colors.BLUE_700,
+        title_color=ft.Colors.BLUE_900,
+        bg_color=ft.Colors.BLUE_50,
+        border_color=ft.Colors.BLUE_200,
+        on_photos_changed=on_photos_changed,
+    )
+
+
+def build_cafe_photo_box(
+    page: ft.Page,
+    app,
+    on_photos_changed: Optional[Callable] = None,
+) -> Tuple[ft.Container, Callable]:
+    """Create the beginner-friendly photo box inside the Cafe tab."""
+    return _build_platform_photo_box(
+        page=page,
+        app=app,
+        summary_fn=get_cafe_photo_summary,
+        create_folder_fn=create_cafe_topic_photo_folder,
+        default_key="카페사진_1",
+        default_label="카페 기본함 (카페사진_1)",
+        box_title="☕ 카페 간편 사진함 (카페사진폴더)",
+        helper_text_str="10장 이하 1개 글, 10장 초과 시 자동 분할 발행됩니다. (주제별 폴더도 자동 매칭)",
+        picker_title="카페에 사용할 사진을 선택하세요 (여러 장 가능)",
+        accent_color=ft.Colors.BROWN_700,
+        title_color=ft.Colors.BROWN_900,
+        bg_color=ft.Colors.BROWN_50,
+        border_color=ft.Colors.BROWN_200,
+        on_photos_changed=on_photos_changed,
+    )
 
 
 def open_onboarding_wizard(

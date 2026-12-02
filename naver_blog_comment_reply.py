@@ -663,7 +663,10 @@ class NaverBlogCommentReply:
             
             # 답글 내용 생성
             if use_ai and self.ai_handler:
-                reply_text = self.ai_handler.generate_reply(original_comment)
+                reply_text = self.ai_handler.generate_reply(
+                    system_prompt="당신은 친근한 블로그 주인입니다. 연도나 날짜를 어색하게 언급하지 말고 1~2문장으로 따뜻하게 답글을 작성하세요.",
+                    user_text=f'댓글: "{original_comment}"\n위 댓글에 대한 짧은 답글을 작성해주세요.',
+                )
             else:
                 reply_text = self._get_default_reply()
             
@@ -944,6 +947,7 @@ class NaverBlogCommentReply:
 - 상대방의 말에 공감하거나 구체적으로 감사 표현
 - 1~2문장(30~50자 내외)으로 사람 냄새 나게 정성스럽게 작성
 - 매번 똑같은 이모지(😊 등) 사용 금지. 이모지는 빼도 좋으니 아주 자연스러울 때만 1개 정도 사용
+- 연도(2026년 등)나 정확한 오늘 날짜(몇 월 며칠)를 어색하게 언급하지 마세요
 - 기계적인 단답형(예: 단순 '감사합니다') 지양
 - 답글만 출력 (설명, 제목, 본문 태그 없이)"""
         

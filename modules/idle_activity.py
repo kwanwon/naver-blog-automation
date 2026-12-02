@@ -4,6 +4,7 @@ import json
 import os
 import threading
 import hashlib
+import unicodedata
 from datetime import datetime
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -34,7 +35,41 @@ class IdleActivity:
         "댓글 감사해요! 자주 소통해요^^", "좋은 말씀 감사합니다~ 힘이 되네요!"
     ]
     
-    # 30개 랜덤 댓글 문구
+    # ⛔ 상업/광고성 및 민감(사건사고/사망/정치) 글 자동 스킵 키워드
+    COMMERCIAL_KEYWORDS = [
+        "담보대출", "의류신용대출", "케시론대출", "사업자대출",
+        "주택담보대출", "자동차담보대출", "대출상품", "대출광고", "금융광고",
+        "수익나는 방법", "월부수입", "재테크", "누리집크", "누리호테크",
+        "한달월세", "임대사업", "수익인증", "손실보전", "보험리유"
+    ]
+
+    SENSITIVE_KEYWORDS = [
+        # 강력범죄·사건사고
+        "칼부림", "살인", "강도", "폭행", "성폭행", "성범죄", "성추행", "습격",
+        "피의자", "구속", "검거", "흉기", "방화", "납치", "감금", "협박",
+        "스토킹", "학대", "사기피해", "보이스피싱", "마약", "도박", "음주운전",
+        "뺑소니", "체포", "징역", "기소", "재판", "고소", "피살", "사건사고",
+        # 사망·재난·부고
+        "자살", "극단적 선택", "사망", "숨진", "변사", "부고", "별세", "발인",
+        "빈소", "장례식", "참사", "추락", "화재", "폭발", "실종", "익사",
+        "중태", "위독", "영정",
+        # 민감 정치
+        "탄핵", "내란", "계엄", "특검", "파면", "정권퇴진",
+    ]
+
+    @classmethod
+    def is_sensitive_or_commercial(cls, title: str, content: str = ""):
+        """Return (should_skip, category, matched_keyword) for sensitive or commercial posts."""
+        combined = unicodedata.normalize(
+            "NFC", f"{title or ''} {content or ''}"
+        )
+        for kw in cls.SENSITIVE_KEYWORDS:
+            if kw in combined:
+                return True, "민감/사건사고", kw
+        for kw in cls.COMMERCIAL_KEYWORDS:
+            if kw in combined:
+                return True, "상업/광고", kw
+        return False, "", ""
     COMMENT_PHRASES = [
         "좋은 글 잘 봤습니다! 공감해요~", "유익한 정보 감사합니다^^", "글 잘 읽었어요! 응원합니다~",
         "좋은 하루 되세요! 좋은 글이네요 ㅎㅎ", "오늘도 좋은 글 감사합니다!", "잘 보고 갑니다~ 힘내세요!",
@@ -243,31 +278,34 @@ class IdleActivity:
                     # 5. 상호작용 수행
                     print(f"\n--- 소통 진행 ({interaction_count+1}/{count}) ---")
                     
-                    # 글 요약 추출
+                    # 글 요약 추출 (제목 + 본문 미리보기 분리 수집)
                     post_title = "제목 없음"
                     post_content = ""
                     try:
-                        text_elem = target_item.find_element(By.CSS_SELECTOR, ".text, a.desc_inner")
-                        post_title = text_elem.text[:100]
-                        post_content = text_elem.text
-                    except:
+                        try:
+                            title_el = target_item.find_element(By.CSS_SELECTOR, "a.desc_inner, .title_post, strong.title")
+                            if title_el and title_el.text.strip():
+                                post_title = title_el.text.strip()[:120]
+                        except Exception:
+                            pass
+                        try:
+                            text_el = target_item.find_element(By.CSS_SELECTOR, "a.text, .text")
+                            if text_el and text_el.text.strip():
+                                post_content = text_el.text.strip()
+                        except Exception:
+                            pass
+                        if post_title == "제목 없음" and post_content:
+                            post_title = post_content[:100]
+                    except Exception:
                         pass
                     print(f"  📄 글: {post_title[:40]}...")
                     
-                    # ⛔ 상업/광고성 글 필터링 (제목+내용에 해당 단어 포함 시 스킵)
-                    COMMERCIAL_KEYWORDS = [
-                        "담보대출", "의류신용대출", "케시론대출", "사업자대출",
-                        "주택담보대출", "자동차담보대출", "대출상품", "대출광고", "금융광고",
-                        "수익나는 방법", "월부수입", "재테크", "누리집크", "누리호테크",
-                        "한달월세", "임대사업", "수익인증", "손실보전", "보험리유"
-                    ]
-                    combined_text = post_title + " " + post_content
-                    is_commercial = any(kw in combined_text for kw in COMMERCIAL_KEYWORDS)
+                    # ⛔ 민감(사건사고/사망/정치) 및 상업/광고성 글 자동 스킵
+                    should_skip, skip_cat, skip_kw = self.is_sensitive_or_commercial(post_title, post_content)
                     
-                    if is_commercial:
-                        print(f"  ⛔ 상업/광고성 글 스킵 (좋아요/댓글 없이 넘어감): {post_title[:30]}")
-                        # processed_posts에 이미 추가됐으므로 다음 글로 넘어갈 수 있음
-                        # interaction_count를 올리지 않고 그냥 다음 반복으로
+                    if should_skip:
+                        print(f"[Step 1] [IdleActivity] {skip_cat} 글 자동 스킵 (키워드: '{skip_kw}', 제목: '{post_title[:35]}') (상태: 스킵)")
+                        # visited_posts에 이미 기록됐으므로 다음 반복에서 건너뜀 (interaction_count 미증가)
                     else:
                         # [좋아요]
                         if do_like:
