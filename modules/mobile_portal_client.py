@@ -451,18 +451,49 @@ class MobilePortalClient:
 
         raise ValueError(f"지원하지 않는 명령입니다: {cmd_type}")
 
-    def _run_blog_now(self, topic: str = "", target_folder: Optional[str] = None, is_detection_mode: bool = False) -> str:
+    def _cleanup_extra_browser_tabs(self, driver) -> None:
+        """Close unintended extra browser tabs and return focus to main tab."""
+        if not driver:
+            return
+        try:
+            driver.switch_to.default_content()
+        except Exception:
+            pass
+        try:
+            handles = list(driver.window_handles)
+            if len(handles) <= 1:
+                return
+            keep = handles[0]
+            for h in handles[1:]:
+                try:
+                    driver.switch_to.window(h)
+                    driver.close()
+                except Exception:
+                    pass
+            driver.switch_to.window(keep)
+        except Exception:
+            pass
+
+    def _run_blog_now(
+        self,
+        topic: str = "",
+        target_folder: Optional[str] = None,
+        is_detection_mode: bool = False,
+        task_type: Optional[str] = None,
+    ) -> str:
         from modules.onboarding_helper import _is_naver_driver_alive
 
         if not _is_naver_driver_alive(self.app):
             raise RuntimeError("PC에서 네이버 로그인이 먼저 필요합니다.")
 
         chosen_topic = topic or self.app.select_sequential_topic("blog") or "체육관 수업 이야기"
-        task_type = self.app._get_time_based_task_type() if hasattr(self.app, "_get_time_based_task_type") else "regular"
+        resolved_task_type = task_type or (
+            self.app._get_time_based_task_type() if hasattr(self.app, "_get_time_based_task_type") else "regular"
+        )
         result = self.app.ai_handler.generate_platform_content(
             chosen_topic,
             platform="blog",
-            task_type=task_type,
+            task_type=resolved_task_type,
             target_time=None,
         )
         if not result or not result.get("content"):
@@ -486,58 +517,84 @@ class MobilePortalClient:
 
     def _run_instant_photo_post(self, platforms: List[str], memo: str, photo_paths: List[str]) -> str:
         temp_dir = tempfile.mkdtemp(prefix="portal_photos_")
-        results_summary: List[str] = []
+        successes: List[str] = []
+        failures: List[str] = []
+        ordered_platforms = [p for p in ("blog", "band", "cafe") if p in platforms]
+        if not ordered_platforms:
+            ordered_platforms = ["blog"]
+
         try:
             local_files = self._download_and_purge_photos(photo_paths, temp_dir)
             topic = memo or "오늘 체육관 현장 소식"
 
-            for plat in platforms:
-                if plat == "blog":
-                    msg = self._run_blog_now(topic=topic, target_folder=temp_dir, is_detection_mode=bool(local_files))
-                    results_summary.append(msg)
+            for plat in ordered_platforms:
+                try:
+                    if plat == "blog":
+                        msg = self._run_blog_now(
+                            topic=topic,
+                            target_folder=temp_dir,
+                            is_detection_mode=bool(local_files),
+                            task_type="detection",
+                        )
+                        successes.append(f"블로그 ✅ ({msg})")
 
-                elif plat == "band":
-                    from naver_band_auto import NaverBandAutomation
-                    band_url = self.app.settings.get("band_url", "")
-                    if not band_url:
-                        raise RuntimeError("PC 앱에 밴드 URL이 설정되지 않았습니다.")
-                    band_res = self.app.ai_handler.generate_platform_content(topic, platform="band", target_time=None)
-                    if not band_res or not band_res.get("content"):
-                        raise RuntimeError("AI 밴드 글 생성 실패")
-                    driver = self.app.get_or_create_driver()
-                    ok = NaverBandAutomation(driver).post_to_band(
-                        band_url,
-                        band_res["content"],
-                        image_paths=local_files,
-                        reservation_time=None,
-                    )
-                    if not ok:
-                        raise RuntimeError("밴드 발행 실패")
-                    results_summary.append(f"밴드 발행 완료 ({len(local_files)}장)")
+                    elif plat == "band":
+                        from naver_band_auto import NaverBandAutomation
+                        band_url = self.app.settings.get("band_url", "")
+                        if not band_url:
+                            raise RuntimeError("PC 앱에 밴드 URL이 설정되지 않았습니다.")
+                        band_res = self.app.ai_handler.generate_platform_content(
+                            topic, platform="band", task_type="detection", target_time=None
+                        )
+                        if not band_res or not band_res.get("content"):
+                            raise RuntimeError("AI 밴드 글 생성 실패")
+                        driver = self.app.get_or_create_driver()
+                        ok = NaverBandAutomation(driver).post_to_band(
+                            band_url,
+                            band_res["content"],
+                            image_paths=local_files,
+                            reservation_time=None,
+                        )
+                        if not ok:
+                            raise RuntimeError("밴드 발행 실패")
+                        successes.append(f"밴드 ✅ ({len(local_files)}장)")
 
-                elif plat == "cafe":
-                    from naver_cafe_auto import NaverCafeAutomation
-                    cafe_url = self.app.settings.get("cafe_url", "")
-                    menu_id = self.app.settings.get("cafe_menu_id", "")
-                    if not cafe_url or not menu_id:
-                        raise RuntimeError("PC 앱에 카페 URL/메뉴 ID가 설정되지 않았습니다.")
-                    cafe_res = self.app.ai_handler.generate_platform_content(topic, platform="cafe", target_time=None)
-                    if not cafe_res or not cafe_res.get("content"):
-                        raise RuntimeError("AI 카페 글 생성 실패")
-                    driver = self.app.get_or_create_driver()
-                    cafe_title = cafe_res.get("title") or topic[:40]
-                    ok = NaverCafeAutomation(driver).post_to_cafe(
-                        cafe_url,
-                        menu_id,
-                        cafe_title,
-                        cafe_res["content"],
-                        image_paths=local_files,
-                    )
-                    if not ok:
-                        raise RuntimeError("카페 발행 실패")
-                    results_summary.append(f"카페 발행 완료 ({len(local_files)}장)")
+                    elif plat == "cafe":
+                        from naver_cafe_auto import NaverCafeAutomation
+                        cafe_url = self.app.settings.get("cafe_url", "")
+                        menu_id = self.app.settings.get("cafe_menu_id", "")
+                        if not cafe_url or not menu_id:
+                            raise RuntimeError("PC 앱에 카페 URL/메뉴 ID가 설정되지 않았습니다.")
+                        cafe_res = self.app.ai_handler.generate_platform_content(
+                            topic, platform="cafe", task_type="detection", target_time=None
+                        )
+                        if not cafe_res or not cafe_res.get("content"):
+                            raise RuntimeError("AI 카페 글 생성 실패")
+                        driver = self.app.get_or_create_driver()
+                        cafe_title = cafe_res.get("title") or topic[:40]
+                        ok = NaverCafeAutomation(driver).post_to_cafe(
+                            cafe_url,
+                            menu_id,
+                            cafe_title,
+                            cafe_res["content"],
+                            image_paths=local_files,
+                        )
+                        if not ok:
+                            raise RuntimeError("카페 발행 실패")
+                        successes.append(f"카페 ✅ ({len(local_files)}장)")
+                except Exception as plat_err:
+                    print(f"[Step 2] [MobilePortal] {plat} 발행 오류 (다음 플랫폼 계속 진행): {plat_err}")
+                    failures.append(f"{plat} ❌ ({plat_err})")
+                finally:
+                    try:
+                        self._cleanup_extra_browser_tabs(getattr(self.app, "browser_driver", None))
+                    except Exception:
+                        pass
 
-            return " / ".join(results_summary) if results_summary else "처리 완료"
+            summary = " / ".join(successes + failures)
+            if not successes and failures:
+                raise RuntimeError(summary)
+            return summary if summary else "처리 완료"
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 

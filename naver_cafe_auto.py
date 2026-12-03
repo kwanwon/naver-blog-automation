@@ -215,6 +215,41 @@ class NaverCafeAutomation:
         except Exception as e:
             print(f"⚠️ 커서 맨 끝 이동 중 오류: {e}")
 
+    def _is_valid_submit_candidate(self, el) -> bool:
+        """Accept only visible exact '등록' submit controls (reject temp save or target='_blank' external links)."""
+        try:
+            if not el.is_displayed():
+                return False
+            btn_text = " ".join((el.text or "").split()).strip()
+            if btn_text != "등록":
+                return False
+            target = (el.get_attribute("target") or "").strip().lower()
+            if target == "_blank":
+                return False
+            href = (el.get_attribute("href") or "").strip().lower()
+            if href and href not in ("#", "") and not href.startswith("javascript"):
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _close_stray_tabs(self, keep_handle: str):
+        """Close any unintended tabs opened during submit clicking and restore focus."""
+        try:
+            handles = list(self.driver.window_handles)
+            if len(handles) <= 1 or keep_handle not in handles:
+                return
+            for h in handles:
+                if h != keep_handle:
+                    try:
+                        self.driver.switch_to.window(h)
+                        self.driver.close()
+                    except Exception:
+                        pass
+            self.driver.switch_to.window(keep_handle)
+        except Exception:
+            pass
+
     def post_to_cafe(self, cafe_url: str, menu_id: str, title: str, content: str, image_paths: list = None):
         """
         네이버 카페에 글을 게시합니다. (이미지가 10장 초과 시 자동 분할 포스팅 지원)
@@ -519,31 +554,44 @@ class NaverCafeAutomation:
             
             # 4. 등록 버튼 클릭 및 검증 루프 (최대 5회 시도)
             print("🚀 등록 버튼 클릭 시도...")
+            write_window_handle = None
+            try:
+                write_window_handle = self.driver.current_window_handle
+            except Exception:
+                pass
+
             success_post = False
             for attempt in range(5):
                 submit_btn = None
                 try:
-                    # 상단/하단 등록 버튼 모두 검색
+                    # 1순위: 에디터 상단/도구 영역의 정확한 '등록' 버튼 (하위 span 텍스트 포함)
                     xpath_candidates = [
-                        "//a[contains(@class, 'BaseButton--skinGreen') and contains(text(), '등록')]",
-                        "//button[contains(@class, 'BaseButton--skinGreen') and contains(text(), '등록')]",
-                        "//a[contains(text(), '등록')]",
-                        "//button[contains(text(), '등록')]"
+                        "//div[contains(@class, 'WritingHeader') or contains(@class, 'ArticleWritingHeader') or contains(@class, 'tool_area')]//a[contains(@class, 'BaseButton--skinGreen') and normalize-space(.)='등록']",
+                        "//div[contains(@class, 'WritingHeader') or contains(@class, 'ArticleWritingHeader') or contains(@class, 'tool_area')]//button[contains(@class, 'BaseButton--skinGreen') and normalize-space(.)='등록']",
+                        "//a[contains(@class, 'BaseButton--skinGreen') and normalize-space(.)='등록']",
+                        "//button[contains(@class, 'BaseButton--skinGreen') and normalize-space(.)='등록']",
+                        "//button[normalize-space(.)='등록']",
+                        "//a[normalize-space(.)='등록']",
                     ]
                     for xpath in xpath_candidates:
                         try:
                             btns = self.driver.find_elements(By.XPATH, xpath)
                             for btn in btns:
-                                btn_text = btn.text.strip()
-                                if btn.is_displayed() and "임시" not in btn_text:
+                                if self._is_valid_submit_candidate(btn):
                                     submit_btn = btn
                                     break
-                        except: pass
-                        if submit_btn: break
-                except: pass
+                        except Exception:
+                            pass
+                        if submit_btn:
+                            break
+                except Exception:
+                    pass
                 
                 if submit_btn:
                     try:
+                        tag_name = getattr(submit_btn, "tag_name", "")
+                        cls_name = submit_btn.get_attribute("class") or ""
+                        print(f"[Step 4] [NaverCafe] 등록 버튼 매칭: <{tag_name} class='{cls_name[:60]}'> (시도 {attempt+1}/5)")
                         self.driver.execute_script("""
                             arguments[0].removeAttribute('disabled');
                             arguments[0].removeAttribute('aria-disabled');
@@ -566,25 +614,36 @@ class NaverCafeAutomation:
                         # Fallback click
                         submit_btn.click()
                         print(f"🚀 등록 버튼 클릭 완료 (시도 {attempt+1}/5)")
-                    except Exception as e:
+                    except Exception:
                         pass
                 else:
-                    print(f"⚠️ 요소를 찾지 못했습니다. JS 강제 클릭 (시도 {attempt+1}/5)")
+                    print(f"⚠️ 정확한 등록 버튼을 XPath로 찾지 못해 엄격한 JS 탐색 실행 (시도 {attempt+1}/5)")
                     try:
-                        self.driver.execute_script("""
-                            const btns = Array.from(document.querySelectorAll('button, a'));
-                            const target = btns.find(b => 
-                                (b.innerText && b.innerText.includes('등록') && !b.innerText.includes('임시')) || 
-                                b.classList.contains('BaseButton--skinGreen')
-                            );
-                            if(target) {
-                                target.removeAttribute('disabled');
-                                target.removeAttribute('aria-disabled');
-                                target.classList.remove('disabled');
-                                target.click();
-                            }
+                        clicked_info = self.driver.execute_script("""
+                            const isStrictSubmit = (el) => {
+                                if (!el || el.offsetParent === null) return false;
+                                const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                                if (txt !== '등록') return false;
+                                if ((el.getAttribute('target') || '').toLowerCase() === '_blank') return false;
+                                const href = (el.getAttribute('href') || '').trim().toLowerCase();
+                                if (href && href !== '#' && !href.startsWith('javascript')) return false;
+                                return true;
+                            };
+                            const all = Array.from(document.querySelectorAll('a, button')).filter(isStrictSubmit);
+                            const headerMatch = all.find(el => el.closest('.WritingHeader, .ArticleWritingHeader, .tool_area, header'));
+                            const greenMatch = all.find(el => el.classList.contains('BaseButton--skinGreen'));
+                            const target = headerMatch || greenMatch || all[0];
+                            if (!target) return null;
+                            target.removeAttribute('disabled');
+                            target.removeAttribute('aria-disabled');
+                            target.classList.remove('disabled');
+                            target.scrollIntoView({block: 'center'});
+                            target.click();
+                            return target.tagName + ':' + (target.className || '');
                         """)
-                    except: pass
+                        print(f"ℹ️ 엄격 JS 클릭 결과: {clicked_info}")
+                    except Exception:
+                        pass
                 
                 time.sleep(4)
                 
@@ -594,7 +653,11 @@ class NaverCafeAutomation:
                     print(f"⚠️ 등록 중 알림 발생: {alert.text}")
                     alert.accept()
                     time.sleep(2)
-                except: pass
+                except Exception:
+                    pass
+
+                if write_window_handle:
+                    self._close_stray_tabs(write_window_handle)
                 
                 # 완료 후 게시글 페이지로 이동했는지 확인
                 if "write" not in self.driver.current_url:
