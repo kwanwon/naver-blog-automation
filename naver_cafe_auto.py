@@ -178,6 +178,158 @@ class NaverCafeAutomation:
         except Exception as e:
             print(f"⚠️ 가운데 정렬 적용 중 오류: {e}")
 
+    def _apply_font_size(self, size: int = 19) -> bool:
+        """Apply font size (e.g. 19px / fs19) via SmartEditor ONE toolbar dropdown."""
+        size_token = f"fs{size}"
+        size_str = str(size)
+        try:
+            print(f"[Step 1] [NaverCafeAuto] 글자 크기 {size}px 툴바 드롭다운 열기 (상태: 시도)")
+            dropdown_opened = False
+            dropdown_selectors = [
+                "button.se-font-size-code-toolbar-button",
+                "button[data-name='font-size']",
+                "button[data-type='label-select'][data-name='font-size']",
+                "button.se-toolbar-button[title*='글자 크기']",
+                "button[aria-label*='글자 크기']",
+            ]
+            for selector in dropdown_selectors:
+                try:
+                    for el in self.driver.find_elements(By.CSS_SELECTOR, selector):
+                        if el.is_displayed():
+                            el.click()
+                            dropdown_opened = True
+                            print(f"[Step 1] [NaverCafeAuto] 글자 크기 드롭다운 클릭 (상태: 성공 - {selector})")
+                            break
+                    if dropdown_opened:
+                        break
+                except Exception:
+                    continue
+
+            if not dropdown_opened:
+                dropdown_opened = bool(self.driver.execute_script("""
+                    const toolbar = document.querySelector('.se-toolbar') || document;
+                    const btns = toolbar.querySelectorAll('button');
+                    for (const btn of btns) {
+                        const rect = btn.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) continue;
+                        const name = btn.getAttribute('data-name') || '';
+                        const cls = btn.className || '';
+                        const title = btn.title || '';
+                        const aria = btn.getAttribute('aria-label') || '';
+                        const text = (btn.innerText || '').trim();
+                        if (name === 'font-size' || cls.includes('font-size') ||
+                            title.includes('글자 크기') || aria.includes('글자 크기') || text.includes('글자 크기')) {
+                            btn.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                """))
+                if dropdown_opened:
+                    print("[Step 1] [NaverCafeAuto] 글자 크기 드롭다운 JS 클릭 (상태: 성공)")
+
+            if not dropdown_opened:
+                print("[Step 1] [NaverCafeAuto] 글자 크기 드롭다운 버튼 탐색 (상태: 실패)")
+                return False
+
+            time.sleep(0.3)
+
+            print(f"[Step 2] [NaverCafeAuto] 글자 크기 {size}px({size_token}) 옵션 선택 (상태: 시도)")
+            option_clicked = False
+            option_selectors = [
+                f"button.se-toolbar-option-font-size-code-{size_token}-button",
+                f"button[data-value='{size_token}']",
+                f"button[data-value='{size_str}']",
+                ".se-toolbar-option-font-size-code-button",
+                "ul[class*='font-size'] button",
+                ".se-toolbar-option-text-button",
+            ]
+            for selector in option_selectors:
+                try:
+                    for el in self.driver.find_elements(By.CSS_SELECTOR, selector):
+                        if not el.is_displayed():
+                            continue
+                        val = (el.get_attribute("data-value") or "").strip().lower()
+                        cls = (el.get_attribute("class") or "").lower()
+                        txt = (el.text or "").strip().lower()
+                        is_match = (
+                            val in (size_token, size_str)
+                            or size_token in cls
+                            or txt in (size_str, f"{size_str}px")
+                        )
+                        if is_match:
+                            el.click()
+                            option_clicked = True
+                            print(f"[Step 2] [NaverCafeAuto] {size}px 옵션 클릭 (상태: 성공 - {selector})")
+                            break
+                    if option_clicked:
+                        break
+                except Exception:
+                    continue
+
+            if not option_clicked:
+                option_clicked = bool(self.driver.execute_script("""
+                    const targetToken = arguments[0];
+                    const targetStr = arguments[1];
+                    const btns = document.querySelectorAll('button');
+                    for (const btn of btns) {
+                        const rect = btn.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) continue;
+                        const val = (btn.getAttribute('data-value') || '').trim().toLowerCase();
+                        const cls = (btn.className || '').toLowerCase();
+                        const txt = (btn.innerText || '').trim().toLowerCase();
+                        if (val === targetToken || val === targetStr || cls.includes(targetToken) ||
+                            txt === targetStr || txt === targetStr + 'px') {
+                            btn.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                """, size_token, size_str))
+                if option_clicked:
+                    print(f"[Step 2] [NaverCafeAuto] {size}px 옵션 JS 클릭 (상태: 성공)")
+
+            if not option_clicked:
+                print(f"[Step 2] [NaverCafeAuto] {size}px 옵션 선택 (상태: 실패)")
+                return False
+
+            time.sleep(0.2)
+            return True
+        except Exception as e:
+            print(f"[Step 2] [NaverCafeAuto] 글자 크기 {size}px 적용 예외 (상태: 실패) - {e}")
+            return False
+
+    def _select_all_editor_paragraphs(self) -> bool:
+        """Select all editor body paragraphs safely via DOM Range without touching the title field."""
+        try:
+            print("[Step 3] [NaverCafeAuto] 본문 문단 DOM Range 전체 선택 (상태: 시도)")
+            selected = bool(self.driver.execute_script("""
+                const editor = document.querySelector('.se-main-container, .se-content, [contenteditable="true"]');
+                if (!editor) return false;
+                const paragraphs = editor.querySelectorAll('.se-text-paragraph, p');
+                if (!paragraphs || paragraphs.length === 0) return false;
+                const firstP = paragraphs[0];
+                const lastP = paragraphs[paragraphs.length - 1];
+                const range = document.createRange();
+                range.setStart(firstP, 0);
+                range.setEnd(lastP, lastP.childNodes ? lastP.childNodes.length : 0);
+                const sel = window.getSelection();
+                sel.removeAllRanges();
+                sel.addRange(range);
+                editor.focus();
+                document.dispatchEvent(new Event('selectionchange'));
+                return true;
+            """))
+            if selected:
+                time.sleep(0.2)
+                print("[Step 3] [NaverCafeAuto] 본문 문단 DOM Range 전체 선택 (상태: 성공)")
+            else:
+                print("[Step 3] [NaverCafeAuto] 본문 문단 DOM Range 전체 선택 (상태: 실패)")
+            return selected
+        except Exception as e:
+            print(f"[Step 3] [NaverCafeAuto] 본문 문단 전체 선택 예외 (상태: 실패) - {e}")
+            return False
+
     def _move_cursor_to_end_of_editor(self):
         """에디터 본문의 맨 마지막으로 커서를 이동하여 이미지가 글 맨 밑에 들어가도록 보장"""
         try:
@@ -362,8 +514,9 @@ class NaverCafeAutomation:
             ActionChains(self.driver).key_down(modifier).send_keys('a').key_up(modifier).send_keys(Keys.BACKSPACE).perform()
             time.sleep(0.3)
             
-            # 글 작성 전 미리 가운데 정렬 적용
+            # 글 작성 전 미리 가운데 정렬 및 글자 크기 19px 적용
             self._apply_center_alignment()
+            self._apply_font_size(19)
             time.sleep(0.3)
             
             # === send_keys 분할 본문 전체 입력 ===
@@ -407,6 +560,10 @@ class NaverCafeAutomation:
             if not insert_success:
                 print("❌ 내용 입력 실패 - 포스팅 중단")
                 return False
+
+            # 🌟 본문 전체 문단 선택 후 스마트에디터 19px 일괄 확정 (줄바꿈 초기화 방어)
+            if self._select_all_editor_paragraphs():
+                self._apply_font_size(19)
             
             # 🌟 [핵심] 전체 선택(Cmd+A)을 하지 않고 DOM 단에서 모든 문단에 가운데 정렬 클래스/스타일 적용
             self.driver.execute_script("""

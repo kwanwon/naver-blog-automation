@@ -64,9 +64,10 @@ class CafeExpert(BaseAIExpert):
                 lines.append("")
                 continue
             
-            sentences = re.split(r'\.\s+', para)
+            protected_para = re.sub(r'^(\d+)\.\s+', r'\1__NUMDOT__ ', para.strip())
+            sentences = re.split(r'\.\s+', protected_para)
             for i, sent in enumerate(sentences):
-                sent_str = sent.strip()
+                sent_str = sent.replace('__NUMDOT__', '.').strip()
                 if not sent_str:
                     continue
                 if i < len(sentences) - 1 or sent.endswith('.'):
