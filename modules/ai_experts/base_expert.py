@@ -390,6 +390,135 @@ class BaseAIExpert:
             logger.error(f"지침 파일 {filename} 로드 실패: {e}")
             return ""
 
+    def _resolve_user_sport(self) -> str:
+        """Resolve configured gym sport from user_settings (fallback self.settings)."""
+        sport = ""
+        try:
+            u_settings = self._load_user_settings() or {}
+            sport = str(u_settings.get("gym_sport", "") or "").strip()
+        except Exception:
+            pass
+        if not sport:
+            try:
+                sport = str((self.settings or {}).get("gym_sport", "") or "").strip()
+            except Exception:
+                pass
+        return sport
+
+    def _get_sport_terminology_rules(self, sport: str = None) -> str:
+        """Build sport-specific terminology constraints so unrelated martial arts terms are never mixed."""
+        s = (sport if sport is not None else self._resolve_user_sport()).strip()
+        if not s:
+            return ""
+
+        header = f"\n\n[종목별 전문 용어 엄수 규칙 (설정 종목: {s}) ⭐⭐⭐⭐⭐]"
+        if "합기도" in s and "태권도" not in s:
+            return (
+                f"{header}\n"
+                "- 이 도장은 '합기도' 전문 교육관입니다. 합기도에 존재하지 않는 타 종목 용어를 절대로 섞어 쓰지 마세요.\n"
+                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '태권도'\n"
+                "- [올바른 정식 용어]: '기본 동작'(또는 '형'), '대련', '낙법', '호신술', '술기'"
+            )
+        if "태권도" in s and "합기도" not in s:
+            return (
+                f"{header}\n"
+                "- 이 도장은 '태권도' 전문 교육관입니다. 태권도 정식 용어를 정확히 사용하고 타 종목 용어를 혼용하지 마세요.\n"
+                "- [절대 금지어]: '합기도', '유도', '주짓수', '술기', '대련'(태권도는 '겨루기')\n"
+                "- [올바른 정식 용어]: '품새', '겨루기', '격파', '발차기'"
+            )
+        if "유도" in s or "주짓수" in s:
+            return (
+                f"{header}\n"
+                f"- 이 도장은 '{s}' 전문 교육관입니다. 타 무도 용어를 절대로 혼용하지 마세요.\n"
+                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '태권도', '합기도'\n"
+                "- [올바른 정식 용어]: '스파링'(자유연습), '낙법', '메치기/굳히기', '기본 동작'"
+            )
+        if any(k in s for k in ("복싱", "킥복싱", "무에타이")):
+            return (
+                f"{header}\n"
+                f"- 이 체육관은 '{s}' 전문 교육관입니다. 타 종목 용어를 절대로 혼용하지 마세요.\n"
+                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '낙법', '태권도', '합기도'\n"
+                "- [올바른 정식 용어]: '스파링', '미트 훈련', '샌드백', '쉐도우 복싱'"
+            )
+        if "검도" in s:
+            return (
+                f"{header}\n"
+                "- 이 도장은 '검도' 전문 교육관입니다. 타 종목 용어를 절대로 혼용하지 마세요.\n"
+                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '태권도', '합기도'\n"
+                "- [올바른 정식 용어]: '본(검도형)', '대련', '연격', '머리/손목/허리치기'"
+            )
+        return (
+            f"{header}\n"
+            f"- 이 교육관은 '{s}' 전문 교육관입니다. 오직 '{s}' 정식 용어만 사용하고 '품새', '겨루기' 등 타 종목 전용 용어를 혼용하지 마세요."
+        )
+
+    def _apply_sport_terminology_filter(self, text: str, sport: str = None) -> str:
+        """Deterministically replace forbidden rival-sport terms according to configured gym_sport."""
+        if not text:
+            return text
+        import re
+
+        s = (sport if sport is not None else self._resolve_user_sport()).strip()
+        if not s:
+            return text
+        # 태권도 전용(합기도 미포함)이면 품새/겨루기를 그대로 유지
+        if "태권도" in s and "합기도" not in s:
+            return text
+
+        result = text
+        if "합기도" in s and "태권도" not in s:
+            replacements = [
+                (r'기본\s*품새', '기본 동작'),
+                (r'품새\s*동작', '기본 동작'),
+                (r'품새', '기본 동작'),
+                (r'겨루기', '대련'),
+            ]
+        elif any(k in s for k in ("유도", "주짓수", "복싱", "킥복싱", "무에타이")):
+            replacements = [
+                (r'기본\s*품새', '기본 동작'),
+                (r'품새\s*동작', '기본 동작'),
+                (r'품새', '기본 동작'),
+                (r'겨루기', '스파링'),
+            ]
+        elif "검도" in s:
+            replacements = [
+                (r'기본\s*품새', '검도형'),
+                (r'품새\s*동작', '검도형'),
+                (r'품새', '검도형'),
+                (r'겨루기', '대련'),
+            ]
+        else:
+            replacements = [
+                (r'기본\s*품새', '기본 동작'),
+                (r'품새\s*동작', '기본 동작'),
+                (r'품새', '기본 동작'),
+                (r'겨루기', '대련'),
+            ]
+
+        josa_map = {
+            "와": "과",
+            "를": "을",
+            "가": "이",
+            "는": "은",
+            "랑": "이랑",
+            "로": "으로",
+        }
+
+        for pattern, repl in replacements:
+            repl_batchim = self._has_batchim(repl[-1])
+            def _sub_fn(match, _repl=repl, _has_b=repl_batchim):
+                josa = match.group(1) or ""
+                if _has_b and josa in josa_map:
+                    # 'ㄹ' 받침일 때는 '로' 유지, 그 외 받침은 '으로'
+                    if josa == "로" and ((ord(_repl[-1]) - 0xAC00) % 28 == 8):
+                        return _repl + "로"
+                    return _repl + josa_map[josa]
+                return _repl + josa
+
+            result = re.sub(rf"{pattern}(와|를|가|는|랑|로)?(?=\s|[.,!?~\)\]]|$)", _sub_fn, result)
+            result = re.sub(pattern, repl, result)
+        return result
+
     def _get_common_system_rules(self, platform='blog'):
         common_rules = self._read_rule_file('rules_common.txt')
         if not common_rules:
@@ -414,6 +543,10 @@ class BaseAIExpert:
         combined_rules = f"{common_rules}\n\n{platform_rules}"
         if platform == 'idle':
             combined_rules += "\n\n[소통 전용 지침]\n1. 상대방 본문 키워드 언급 필수.\n2. '안녕하세요', '반갑습니다', '반갑네요' 등 상투적인 첫인사 절대 금지. 바로 본문 내용에 대한 감상으로 시작하세요.\n3. 날씨 언급 절대 금지.\n4. 홍보 멘트 절대 금지."
+        else:
+            sport_rules = self._get_sport_terminology_rules()
+            if sport_rules:
+                combined_rules += sport_rules
         return combined_rules
 
     def _load_custom_prompt(self):
@@ -634,6 +767,10 @@ class BaseAIExpert:
             # 본문 중간의 단어 제거
             word = pat.replace(r"[,\s]*", "").replace(r"[~,\s]*", "")
             filtered_text = filtered_text.replace(word, "").strip()
+
+        # [추가] 종목별 전문 용어 안전 필터 (이웃 소통 제외 — 블로그/밴드/카페에서 타 종목 용어 치환)
+        if platform != 'idle':
+            filtered_text = self._apply_sport_terminology_filter(filtered_text)
 
         # [추가] 블로그 전용: 말투 교정 (해요체 모드일 때만 ~다. -> ~요. 교정; 격식체/반반 모드는 원문 보존)
         if platform == 'blog' and style_mode == 'haeyo':

@@ -37,7 +37,7 @@ class BandExpert(BaseAIExpert):
         else:
             gym_info = f"{gym_sport} 전문 교육관"
             
-        return f"\n\n[당신의 정체성]\n- 당신은 {gym_info}의 관장입니다. 본인이 지도하는 종목({gym_info})의 전문성을 최우선으로 하되, 타 종목(예: 태권도 등)과의 비교가 필요한 경우 본 종목의 장점을 부각하기 위한 대조 목적으로는 언급이 가능합니다."
+        return f"\n\n[당신의 정체성]\n- 당신은 {gym_info}의 관장입니다. 오직 본인이 지도하는 종목({gym_info})의 정식 전문 용어만 사용하고 타 종목명이나 타 종목 용어를 혼용하지 마세요."
 
     def _band_build_weather_hook_message(self, location, is_forecast, target_hour=None, delta_days=0):
         """밴드 전용 날씨 훅 (로컬 캐시 데이터 최우선 활용)"""
