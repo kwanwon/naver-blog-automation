@@ -1711,25 +1711,27 @@ class BlogWriterApp:
                     print(f"⚠️ 임시 브라우저 드라이버 종료 중 오류: {e}")
             
             # 플랫폼별 프로세스 종료 (전체 크롬 브라우저가 아닌 네이버 자동화 전용 크롬/드라이버만 종료)
+            try:
+                from manual_session_helper import cleanup_zombie_automation_chrome
+                cleanup_zombie_automation_chrome(os.path.expanduser("~/naver_automation_profile"))
+            except Exception as cleanup_err:
+                print(f"⚠️ 자동화 프로필 정리 중 오류 (무시): {cleanup_err}")
+
             if self.is_windows:
-                # Windows: chromedriver.exe 및 naver_automation_profile을 사용하는 크롬 프로세스만 타겟 종료
                 try:
-                    subprocess.run(["taskkill", "/f", "/im", "chromedriver.exe"], 
-                                 capture_output=True, timeout=10)
-                    # 전체 chrome.exe 무차별 종료 제거 (주식 프로그램/개인 크롬 보호)
-                    # naver_automation_profile을 포함하는 명령줄 프로세스만 정밀 종료
-                    subprocess.run(["wmic", "process", "where", "CommandLine like '%naver_automation_profile%'", "call", "terminate"],
-                                 capture_output=True, timeout=10)
+                    subprocess.run(
+                        ["taskkill", "/f", "/im", "chromedriver.exe"],
+                        capture_output=True,
+                        timeout=10,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                    )
                     print("✅ Windows 네이버 자동화 관련 프로세스 정밀 종료 완료")
                 except Exception as e:
                     print(f"⚠️ Windows 프로세스 종료 중 오류: {e}")
                     
             elif self.is_macos or self.is_linux:
-                # macOS/Linux: chromedriver 및 naver_automation_profile 프로필 크롬만 정밀 종료 (주식 프로그램 보호)
                 try:
-                    subprocess.run(["pkill", "-f", "chromedriver"], 
-                                 capture_output=True, timeout=10)
-                    subprocess.run(["pkill", "-f", "naver_automation_profile"], 
+                    subprocess.run(["pkill", "-f", "/.wdm/drivers/chromedriver"],
                                  capture_output=True, timeout=10)
                     print("✅ macOS/Linux 네이버 자동화 관련 프로세스 정밀 종료 완료")
                 except Exception as e:
@@ -3862,28 +3864,32 @@ class BlogWriterApp:
             options.add_argument(f"--user-data-dir={user_data_dir}")
             options.add_argument("--profile-directory=Default")
             
-            # Use ChromeDriverManager to install/manage driver
-            service = Service(ChromeDriverManager().install())
+            # Use ChromeDriverManager to install/manage driver (with cross-platform cleanup & path safety)
+            from manual_session_helper import _resolve_wdm_driver_path, cleanup_zombie_automation_chrome
+            cleanup_zombie_automation_chrome(user_data_dir)
+            driver_path = _resolve_wdm_driver_path(ChromeDriverManager().install())
+            service = Service(driver_path)
             try:
                 self.browser_driver = webdriver.Chrome(service=service, options=options)
                 return self.browser_driver
             except Exception as e:
                 print(f"⚠️ Driver Creation Failed (1st attempt): {e}")
                 print("🔄 고정 프로필을 점유하고 있는 좀비 크롬 프로세스 강제 종료 후 재시도합니다...")
+                cleanup_zombie_automation_chrome(user_data_dir)
                 import subprocess, time, platform
-                
                 try:
                     if platform.system() == "Windows":
-                        subprocess.run(["taskkill", "/f", "/im", "chromedriver.exe"], capture_output=True)
-                        subprocess.run(["wmic", "process", "where", "CommandLine like '%naver_automation_profile%'", "call", "terminate"], capture_output=True)
+                        subprocess.run(
+                            ["taskkill", "/f", "/im", "chromedriver.exe"],
+                            capture_output=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                        )
                     else:
-                        subprocess.run(["pkill", "-f", "chromedriver"], capture_output=True)
-                        # 네이버 자동화 전용 프로필 크롬만 정밀 강제 종료 (주식 프로그램/개인 크롬 보호)
-                        subprocess.run(["pkill", "-f", "naver_automation_profile"], capture_output=True)
+                        subprocess.run(["pkill", "-f", "/.wdm/drivers/chromedriver"], capture_output=True)
                 except Exception as kill_err:
                     print(f"⚠️ 프로세스 종료 중 오류 (무시): {kill_err}")
                 
-                time.sleep(2)
+                time.sleep(1.5)
                 
                 try:
                     self.browser_driver = webdriver.Chrome(service=service, options=options)

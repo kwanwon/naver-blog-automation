@@ -9,15 +9,112 @@
 """
 
 import os
+import sys
 import time
 import json
 import pickle
+import platform
+import subprocess
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from webdriver_manager.chrome import ChromeDriverManager
 from utils.path_utils import get_config_dir, get_data_dir
+
+
+def _resolve_wdm_driver_path(driver_path: str) -> str:
+    """Fix webdriver_manager returning notice/non-executable files on Mac & Windows."""
+    if not driver_path:
+        return driver_path
+    exe_name = "chromedriver.exe" if sys.platform == "win32" else "chromedriver"
+    base_name = os.path.basename(driver_path)
+    if base_name != exe_name or not os.path.isfile(driver_path):
+        sibling = os.path.join(os.path.dirname(driver_path), exe_name)
+        if os.path.isfile(sibling):
+            print(f"✅ 올바른 ChromeDriver 파일 사용: {sibling}")
+            return sibling
+    return driver_path
+
+
+def cleanup_zombie_automation_chrome(user_data_dir: str) -> int:
+    """Terminate ONLY orphaned Chrome processes locking naver_automation_profile and remove stale locks.
+
+    Never touches personal Chrome or unrelated Selenium profiles.
+    """
+    print("[Step 1] [ChromeCleanup] 자동화 전용 프로필 점유 프로세스 정리 (상태: 시도)")
+    killed_pids = []
+    profile_marker = "naver_automation_profile"
+
+    # 1. Precision termination via psutil (cross-platform, never kills unrelated Chrome)
+    try:
+        import psutil
+
+        matched_procs = []
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                cmdline_list = proc.info.get("cmdline") or []
+                cmdline = " ".join(str(x) for x in cmdline_list)
+                if profile_marker in cmdline.lower():
+                    matched_procs.append(proc)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+
+        for proc in matched_procs:
+            try:
+                proc.terminate()
+                killed_pids.append(proc.pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        if matched_procs:
+            _, alive = psutil.wait_procs(matched_procs, timeout=1.5)
+            for proc in alive:
+                try:
+                    proc.kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+    except Exception as ex:
+        print(f"⚠️ psutil 정리 중 오류 (OS 폴백 진행): {ex}")
+
+    # 2. OS fallback for processes that spawn asynchronously or require CIM/pkill
+    try:
+        if sys.platform == "win32":
+            ps_script = (
+                "Get-CimInstance Win32_Process | "
+                "Where-Object { $_.CommandLine -like '*naver_automation_profile*' } | "
+                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                capture_output=True,
+                timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+        else:
+            subprocess.run(
+                ["pkill", "-f", profile_marker],
+                capture_output=True,
+                timeout=5,
+            )
+    except Exception as fb_err:
+        print(f"⚠️ OS 폴백 정리 중 오류(무시): {fb_err}")
+
+    if killed_pids:
+        time.sleep(0.8)
+
+    # 3. Clean stale Chromium singleton lock files inside automation profile only
+    if user_data_dir and os.path.isdir(user_data_dir):
+        for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"):
+            lock_path = os.path.join(user_data_dir, lock_name)
+            try:
+                if os.path.lexists(lock_path):
+                    os.unlink(lock_path)
+            except Exception as lock_err:
+                print(f"⚠️ 잠금 파일 제거 실패 ({lock_name}): {lock_err}")
+
+    print(f"[Step 1] [ChromeCleanup] 정리 완료 (종료: {len(killed_pids)}개) (상태: 성공)")
+    return len(killed_pids)
 
 class ManualSessionHelper:
     def __init__(self):
@@ -99,30 +196,21 @@ class ManualSessionHelper:
             service = Service(executable_path=chromedriver_path)
         else:
             print("⚠️ 프로젝트 ChromeDriver 없음. WebDriverManager 사용...")
-            driver_path = ChromeDriverManager().install()
-            
-            # WebDriverManager가 잘못된 파일을 반환하는 경우 수정
-            if driver_path.endswith('THIRD_PARTY_NOTICES.chromedriver'):
-                actual_chromedriver = os.path.dirname(driver_path) + '/chromedriver'
-                if os.path.exists(actual_chromedriver):
-                    print(f"✅ 올바른 ChromeDriver 파일 사용: {actual_chromedriver}")
-                    driver_path = actual_chromedriver
-            
+            driver_path = _resolve_wdm_driver_path(ChromeDriverManager().install())
             self._fix_permissions(driver_path)
             service = Service(executable_path=driver_path)
 
-        # 드라이버 실행 시도 + 실패 시 캐시 삭제 후 재설치
+        # 이전 실행/업데이트에서 남은 자동화 전용 좀비 Chrome 및 잠금 파일 사전 정리
+        cleanup_zombie_automation_chrome(user_data_dir)
+
+        # 드라이버 실행 시도 + 실패 시 프로필 잠금 정리 + 캐시 삭제 후 재설치
         try:
             self.driver = webdriver.Chrome(service=service, options=chrome_options)
         except Exception as first_err:
-            print(f"⚠️ ChromeDriver 실행 1차 실패: {first_err} → 캐시 삭제 후 재설치 시도")
+            print(f"⚠️ ChromeDriver 실행 1차 실패: {first_err} → 프로필 잠금 정리 및 캐시 재설치 시도")
+            cleanup_zombie_automation_chrome(user_data_dir)
             self._purge_wdm_cache()
-            driver_path = ChromeDriverManager().install()
-            if driver_path.endswith('THIRD_PARTY_NOTICES.chromedriver'):
-                actual_chromedriver = os.path.dirname(driver_path) + '/chromedriver'
-                if os.path.exists(actual_chromedriver):
-                    print(f"✅ 올바른 ChromeDriver 파일 사용: {actual_chromedriver}")
-                    driver_path = actual_chromedriver
+            driver_path = _resolve_wdm_driver_path(ChromeDriverManager().install())
             self._fix_permissions(driver_path)
             service = Service(executable_path=driver_path)
             self.driver = webdriver.Chrome(service=service, options=chrome_options)
