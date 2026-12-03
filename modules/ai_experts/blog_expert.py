@@ -202,8 +202,8 @@ class BlogExpert(BaseAIExpert):
 - [강조 후보 항목 리스트]:
 {theme_items_list}"""
 
-        # [④ 홈케어 팁 독립 체크박스 및 자연스러운 브릿지] (기자 모드에서는 홈케어 팁 비활성화 및 순번 보존)
-        is_hometip_enabled = bool(ai_settings.get('blog_hometip', False)) and task_type != 'reporter'
+        # [④ 홈케어 팁 독립 체크박스 및 자연스러운 브릿지] (기자/현장사진 모드에서는 홈케어 팁 비활성화)
+        is_hometip_enabled = bool(ai_settings.get('blog_hometip', False)) and task_type not in ('reporter', 'detection')
         if is_hometip_enabled:
             home_tips = [
                 {"name": "데드버그 훈련 (협응 및 코어 강화)", "desc": "누워서 양손과 양발을 교차하여 움직이며 복부 코어와 신체 협응력을 기르는 효과적인 동작"},
@@ -438,15 +438,16 @@ class BlogExpert(BaseAIExpert):
    - 본문 글을 작성할 때는 원래 구글 시트의 [주제: {topic}]와 1단계에서 확정한 [제목]을 동시에 정밀 참조하여 서사적 일관성을 확보하세요.
    - 제목에서 강조한 핵심 톤앤매너와 키워드가 본문 내용 속에 어색함 없이 깊이 있고 유기적으로 스며들도록 구성하여, 제목과 본문이 100% 동기화되게 하십시오. 겉도는 가짜 내용 작성을 전면 금지합니다."""
             system_message += detection_instructions
-        # 실시간 정보 주입
-        search_results = self._search_brave(topic)
-        if search_results:
-            system_message += f"\n\n[System: 실시간 검색 결과]\n{search_results}"
+        # 실시간 정보·날씨 훅 주입 (일반 정보 칼럼 전용 — 기자/현장사진 모드는 제외)
+        if task_type not in ('reporter', 'detection'):
+            search_results = self._search_brave(topic)
+            if search_results:
+                system_message += f"\n\n[System: 실시간 검색 결과]\n{search_results}"
 
-        # 지능형 훅 (위에서 사전 빌드 완료)
-        if weather_loc:
-            weather_hook = self._build_weather_hook_message(weather_loc, is_forecast, 'blog', target_time=target_time, delta_days=delta_days)
-            if weather_hook: system_message += weather_hook
+            # 지능형 훅 (위에서 사전 빌드 완료)
+            if weather_loc:
+                weather_hook = self._build_weather_hook_message(weather_loc, is_forecast, 'blog', target_time=target_time, delta_days=delta_days)
+                if weather_hook: system_message += weather_hook
 
         # [마무리 인사 차별화] - task_type별로 완전 분리 처리
         if task_type == 'detection':
@@ -497,6 +498,52 @@ class BlogExpert(BaseAIExpert):
                 event_type=event_type,
                 event_stage=event_stage,
             )
+        elif task_type == 'detection':
+            sport_rules = self._get_sport_terminology_rules()
+            system_message = f"""당신은 체육관의 생생한 현장 모습과 지도자·시설·프로그램 이야기를 진정성 있고 깔끔하게 소개하는 [현장 기록 전문 에디터]입니다.
+[오늘 정보] {current_dt_info}
+
+[사용자 현장 메모 원문 — 최우선 팩트 기준]
+{topic}
+
+[핵심 작성 원칙 — 현장 메모 100% 충실 반영 ⭐⭐⭐⭐⭐]
+1. **메모 원문 절대 보존**: 사용자가 위 메모에 직접 작성한 **체육관/도장 이름, 프로그램/종목, 지도진(관장·사범 등) 성함과 직책, 공간·수업·행사 내용**을 절대로 검열하거나 삭제·추상화하지 말고 제목과 본문에 자연스럽고 충실하게 모두 담아내세요.
+2. **구체적·현장감 있는 제목 (20~38자)**:
+   - 메모 속 핵심 키워드(체육관명, 프로그램/종목, 현장 특징 등)가 바로 드러나는 구체적인 제목을 작성하세요.
+   - 뻔한 교과서형 추상 제목(예: "성장기 아이들의 신체 균형과 정서적 안정감을 높이는 체계적인 활동의 가치", "~~가 필요한 이유")은 절대 금지합니다.
+3. **말투 & 가독성 & 분량 (공백 포함 900자 ~ 1,200자)**:
+   - 말투: {smart_style_prompt}
+   - 현장의 사진들과 조화를 이루도록 **공백 포함 900자 ~ 1,200자** 분량으로 충실히 작성하세요.
+   - 글 흐름에 맞춰 순수 텍스트 번호 소제목 1~2개(`1. ...`, `2. ...`)를 넣어 읽기 쉽게 구성하되, `##`, `**`, 이모지는 절대 쓰지 마세요.
+   - 모든 문단은 2~3문장으로 짧게 구성하고, 문단 사이는 빈 줄(`\\n\\n`)로 구분하세요.
+4. **엄격한 금지 사항**:
+   - 뜬금없는 날씨 브리핑 인사말, 1분 홈케어 팁을 절대로 넣지 마세요.
+   - 메모에 없는 수상 결과, 점수, 가상의 대회/심사 일정이나 사설을 지어내지 마세요.
+   - "결론적으로", "요약하자면", "놀라운 변화", "기적 같은", "최선을 다하겠습니다" 같은 AI 번역투·과장·상투적 다짐 문구와 임의 슬로건 창작을 금지합니다.{sport_rules}
+
+[출력 형식]
+[제목]
+메모의 핵심이 살아있는 구체적인 제목 1줄
+
+[본문]
+(메모의 체육관명·종목·지도진·현장 내용을 충실히 풀어낸 900~1,200자 본문)
+
+[태그]
+#태그1 #태그2 ... (본문 및 메모와 관련된 해시태그 15개)"""
+
+            base_prompt = f"""[사용자 현장 메모 원문]
+{topic}
+
+위 메모 내용을 바탕으로 네이버 블로그 현장 포스팅을 작성하세요.
+- 일반론 칼럼으로 돌리지 말고, 메모에 적힌 실제 이름·종목·시설·분위기가 제목과 본문에 명확히 살아 있어야 합니다.
+- 본문 분량은 공백 포함 900자 ~ 1,200자로 작성하세요.
+- 모든 설명을 자연스럽게 마친 뒤, 본문의 가장 마지막 줄에는 아래 안내 문구를 토씨 하나 바꾸지 말고 그대로 덧붙여 마무리하세요:
+"{_detection_closing_text}"
+
+[출력 섹션]
+[제목]
+[본문]
+[태그] (해시태그 15개: #키워드1 #키워드2 ...)"""
 
         selected_model_ids = []
         if post_type_config and post_type_config.get("selected_models"):
