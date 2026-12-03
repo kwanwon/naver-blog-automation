@@ -233,6 +233,77 @@
       color: var(--primary-dark);
     }
 
+    .reporter-card {
+      background: #f8fafc;
+      border: 1.5px solid var(--border);
+      border-radius: 14px;
+      padding: 12px 14px;
+      transition: all 0.15s ease;
+    }
+    .reporter-card.on {
+      background: #fff7ed;
+      border-color: #fb923c;
+    }
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+    }
+    .toggle-pill {
+      width: 46px;
+      height: 26px;
+      border-radius: 999px;
+      background: #cbd5e1;
+      position: relative;
+      flex-shrink: 0;
+      transition: background 0.15s ease;
+    }
+    .toggle-pill::after {
+      content: "";
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+      transition: transform 0.15s ease;
+    }
+    .reporter-card.on .toggle-pill {
+      background: #ea580c;
+    }
+    .reporter-card.on .toggle-pill::after {
+      transform: translateX(20px);
+    }
+    .subchip-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .subchip-grid.cols-3 {
+      grid-template-columns: repeat(3, 1fr);
+    }
+    .subchip {
+      border: 1.5px solid #fed7aa;
+      background: #ffffff;
+      border-radius: 10px;
+      padding: 8px 6px;
+      font-size: 12px;
+      font-weight: 700;
+      text-align: center;
+      cursor: pointer;
+      color: #7c2d12;
+    }
+    .subchip.active {
+      background: #ea580c;
+      border-color: #c2410c;
+      color: #ffffff;
+    }
+
     .helper-note {
       font-size: 12px;
       color: var(--muted);
@@ -523,7 +594,42 @@
         </div>
 
         <div class="card">
-          <div class="card-title">2. 무슨 내용인가요? (한 줄 메모)</div>
+          <div class="card-title">
+            <span>2. 현장 기사 / 메모 작성</span>
+            <span class="pill pill-warn" id="reporterModeBadge">일반 현장형</span>
+          </div>
+
+          <div id="reporterCard" class="reporter-card" style="margin-bottom:12px;">
+            <div class="switch-row" onclick="toggleReporterMode()">
+              <div>
+                <div style="font-size:14px;font-weight:800;color:#0f172a;">🎙️ GYM뉴스 기자 모드</div>
+                <div style="font-size:11px;color:var(--muted);margin-top:2px;">대회·심사·캠프 날 현장 취재 기사 스타일로 작성</div>
+              </div>
+              <div class="toggle-pill"></div>
+            </div>
+
+            <div id="reporterOptions" class="hidden" style="margin-top:12px;padding-top:10px;border-top:1px dashed #fdba74;">
+              <div class="stat-label" style="color:#9a3412;">행사 종류 선택</div>
+              <div class="subchip-grid" id="eventTypeChips">
+                <div class="subchip" data-value="🏆 대회 현장" onclick="selectEventType(this)">🏆 대회 현장</div>
+                <div class="subchip" data-value="🥋 공개 승급심사" onclick="selectEventType(this)">🥋 공개 승급심사</div>
+                <div class="subchip" data-value="⛺ 캠프·체험" onclick="selectEventType(this)">⛺ 캠프·체험</div>
+                <div class="subchip" data-value="📢 도장 행사" onclick="selectEventType(this)">📢 도장 행사</div>
+              </div>
+
+              <div class="stat-label" style="color:#9a3412;margin-top:10px;">현재 진행 시점</div>
+              <div class="subchip-grid cols-3" id="eventStageChips">
+                <div class="subchip" data-value="🟢 시작·진행 중" onclick="selectEventStage(this)">🟢 시작·진행 중</div>
+                <div class="subchip" data-value="🔥 본선·절정" onclick="selectEventStage(this)">🔥 본선·절정</div>
+                <div class="subchip" data-value="✅ 마무리 완료" onclick="selectEventStage(this)">✅ 마무리 완료</div>
+              </div>
+
+              <div class="helper-note" style="color:#9a3412;margin-top:8px;">
+                💡 적어주신 팩트(예: 첫째 날 예선, 유치부 완료 등)만 보도하며, 메달/인원 등 없는 사실은 지어내지 않습니다.
+              </div>
+            </div>
+          </div>
+
           <textarea id="memoInput" placeholder="예: 오늘 초등부 승급심사! 아이들 모두 씩씩하게 잘 해냈습니다 👍 (비워두면 다음 순서 주제로 작성)"></textarea>
         </div>
 
@@ -585,6 +691,9 @@
       supaKey: "",
       activeTab: "remote",
       platforms: new Set(["blog"]),
+      reporterMode: false,
+      eventType: "",
+      eventStage: "",
       files: [], // { file, previewUrl }
       pollTimer: null,
       isUploading: false
@@ -746,7 +855,8 @@
       if (cmdType === "instant_photo_post") {
         const plats = (payload && payload.platforms) ? payload.platforms.join(", ") : "블로그";
         const cnt = (payload && payload.photo_count) ? `${payload.photo_count}장` : "";
-        return `📷 현장 사진 발행 (${plats}${cnt ? " · " + cnt : ""})`;
+        const prefix = (payload && payload.reporter_mode) ? "🎙️ 기자 보도" : "📷 현장 사진 발행";
+        return `${prefix} (${plats}${cnt ? " · " + cnt : ""})`;
       }
       return cmdType;
     }
@@ -891,6 +1001,49 @@
         chipEl.classList.add("active");
       }
       document.getElementById("cafeLimitHint").classList.toggle("hidden", !state.platforms.has("cafe"));
+    }
+
+    function toggleReporterMode() {
+      state.reporterMode = !state.reporterMode;
+      const card = document.getElementById("reporterCard");
+      const opts = document.getElementById("reporterOptions");
+      const badge = document.getElementById("reporterModeBadge");
+      const memo = document.getElementById("memoInput");
+      card.classList.toggle("on", state.reporterMode);
+      opts.classList.toggle("hidden", !state.reporterMode);
+      if (state.reporterMode) {
+        badge.textContent = "🎙️ 기자 모드 ON";
+        badge.className = "pill pill-blue";
+        memo.placeholder = "취재 소스 입력 예: 전국합기도대회 첫째 날 예선전, 대련·호신술·낙법 출전, 아이들 긴장했지만 파이팅 넘침";
+      } else {
+        badge.textContent = "일반 현장형";
+        badge.className = "pill pill-warn";
+        memo.placeholder = "예: 오늘 초등부 승급심사! 아이들 모두 씩씩하게 잘 해냈습니다 👍 (비워두면 다음 순서 주제로 작성)";
+      }
+    }
+
+    function selectEventType(el) {
+      const val = el.dataset.value || "";
+      const wasActive = el.classList.contains("active");
+      document.querySelectorAll("#eventTypeChips .subchip").forEach(c => c.classList.remove("active"));
+      if (wasActive) {
+        state.eventType = "";
+      } else {
+        el.classList.add("active");
+        state.eventType = val;
+      }
+    }
+
+    function selectEventStage(el) {
+      const val = el.dataset.value || "";
+      const wasActive = el.classList.contains("active");
+      document.querySelectorAll("#eventStageChips .subchip").forEach(c => c.classList.remove("active"));
+      if (wasActive) {
+        state.eventStage = "";
+      } else {
+        el.classList.add("active");
+        state.eventStage = val;
+      }
     }
 
     function onFilesSelected(event) {
@@ -1076,7 +1229,10 @@
             platforms,
             memo,
             photo_paths: uploadedPaths,
-            photo_count: total
+            photo_count: total,
+            reporter_mode: state.reporterMode,
+            event_type: state.reporterMode ? state.eventType : "",
+            event_stage: state.reporterMode ? state.eventStage : ""
           }
         });
 

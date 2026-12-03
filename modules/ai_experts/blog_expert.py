@@ -27,7 +27,7 @@ class BlogExpert(BaseAIExpert):
     def __init__(self, use_dummy=False):
         super().__init__(use_dummy)
 
-    def generate_blog_content(self, topic, post_order=1, post_type_config=None, task_type='regular', target_time=None, delta_days=0):
+    def generate_blog_content(self, topic, post_order=1, post_type_config=None, task_type='regular', target_time=None, delta_days=0, event_type='', event_stage=''):
         """블로그 전용 콘텐츠 생성 (최적화 및 안정화 버전)"""
         # 🔄 [상태 격리] 포스팅 시작 전 최신 설정을 실시간 재로드하여 쳇바퀴 증상(타 플랫폼 설정 오염) 완벽 차단
         self._reload_all_settings()
@@ -202,8 +202,8 @@ class BlogExpert(BaseAIExpert):
 - [강조 후보 항목 리스트]:
 {theme_items_list}"""
 
-        # [④ 홈케어 팁 독립 체크박스 및 자연스러운 브릿지]
-        is_hometip_enabled = ai_settings.get('blog_hometip', False)
+        # [④ 홈케어 팁 독립 체크박스 및 자연스러운 브릿지] (기자 모드에서는 홈케어 팁 비활성화 및 순번 보존)
+        is_hometip_enabled = bool(ai_settings.get('blog_hometip', False)) and task_type != 'reporter'
         if is_hometip_enabled:
             home_tips = [
                 {"name": "데드버그 훈련 (협응 및 코어 강화)", "desc": "누워서 양손과 양발을 교차하여 움직이며 복부 코어와 신체 협응력을 기르는 효과적인 동작"},
@@ -489,6 +489,15 @@ class BlogExpert(BaseAIExpert):
 """
 
         # 🔄 사용자가 설정창에서 체크(선택)한 모델 리스트 동적 로드 (관장님 최종 피드백 반영 ⭐⭐⭐)
+        if task_type == 'reporter':
+            blog_style_mode = 'formal'
+            system_message, base_prompt = self.build_reporter_prompt(
+                platform='blog',
+                topic=topic,
+                event_type=event_type,
+                event_stage=event_stage,
+            )
+
         selected_model_ids = []
         if post_type_config and post_type_config.get("selected_models"):
             selected_model_ids = post_type_config.get("selected_models")

@@ -95,7 +95,7 @@ class CafeExpert(BaseAIExpert):
                 
         return "\n".join(lines)
 
-    def generate_cafe_content(self, topic, task_type='regular', target_time=None, delta_days=0):
+    def generate_cafe_content(self, topic, task_type='regular', target_time=None, delta_days=0, event_type='', event_stage=''):
         """카페 게시판 전용 콘텐츠 생성"""
         # 🔄 [상태 격리] 포스팅 시작 전 최신 설정을 실시간 재로드하여 쳇바퀴 증상 완벽 차단
         self._reload_all_settings()
@@ -238,7 +238,7 @@ class CafeExpert(BaseAIExpert):
             except:
                 pass
         # 지능형 훅 (날씨 및 뉴스 - 일반 포스팅에만 적용)
-        if task_type != 'detection':
+        if task_type not in ('detection', 'reporter'):
             is_forecast = self._check_is_forecast(target_time)
             user_settings = self._load_user_settings()
             weather_loc = settings.get('weather_location', '').strip()
@@ -260,7 +260,14 @@ class CafeExpert(BaseAIExpert):
             news_hook = self._build_news_hook_message('cafe')
             if news_hook: system_message += news_hook
 
-        if task_type == 'detection':
+        if task_type == 'reporter':
+            system_message, base_prompt = self.build_reporter_prompt(
+                platform='cafe',
+                topic=topic,
+                event_type=event_type,
+                event_stage=event_stage,
+            )
+        elif task_type == 'detection':
             base_prompt = f"""[주제(활동내용): {topic}]
 위 현장 스케치 지침에 따라 자연스럽고 담백한 카페 포스팅을 작성해 주세요.
 

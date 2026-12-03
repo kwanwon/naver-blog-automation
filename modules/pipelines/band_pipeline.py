@@ -87,15 +87,20 @@ class BandPipeline:
         content = re.sub(r'\n\s*(#[\w가-힣]+\s*)+', '\n', content).strip()
         content = re.sub(r'(#[\w가-힣]+\s*){3,}', '', content).strip()
 
-        # 2. 첫문장(인사말) 가져오기
+        # 2. 첫문장(인사말) 가져오기 (기자 모드는 기자 오프닝 원형 보존)
+        is_reporter_mode = (mode == 'reporter')
         band_intro = user_settings.get('band_first_sentence', '').strip()
-        content = BandPipeline._clean_intro_overlap(band_intro, content)
+        if not is_reporter_mode:
+            content = BandPipeline._clean_intro_overlap(band_intro, content)
 
         # 3. 유형별 포스팅 최종 물리적 조립
         assembled_content = ""
         is_type_1 = (mode == 'band')
 
-        if is_type_1:
+        if is_reporter_mode:
+            # 🎙️ [GYM뉴스 기자 모드] 기자 오프닝·보도 문체 그대로 유지 (인사/OO부/슬로건 미부착)
+            assembled_content = content.strip()
+        elif is_type_1:
             # 📌 [유형 1] 정보 지식 공유형 포스팅
             # 순서: 첫문장 -> AI 본문 -> 마지막 슬로건
             assembled_content = ""

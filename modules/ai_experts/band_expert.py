@@ -16,8 +16,62 @@ class BandExpert(BaseAIExpert):
     - 그룹B (C안 5:5 톤, 수련 내용 중심): platform='band'
     """
 
+    FIELD_PATTERNS = [
+        {
+            "name": "동작·훈련 포인트형",
+            "focus": "오늘 수련 항목의 기본 자세, 밸런스, 움직임 감각 등 실제 훈련 포인트가 드러나게 씁니다.",
+            "example": "오늘 4시부에서는 미션구보로 몸을 푼 뒤 스쿼트셋트와 대련전술 동작을 집중해 익혔습니다. 중심을 잡고 스텝을 맞추며 기본 자세를 차분히 다지는 시간이었습니다.",
+        },
+        {
+            "name": "연결·심화 관찰형",
+            "focus": "준비 운동이나 기초 체력 훈련이 이어지는 본 수련 동작으로 자연스럽게 연결된 흐름을 씁니다.",
+            "example": "미션구보와 스쿼트셋트로 하체 힘을 먼저 기른 뒤 대련전술과 구기 활동으로 이어갔습니다. 앞서 다진 탄탄한 움직임이 실전 감각으로 자연스럽게 이어진 4시부였습니다.",
+        },
+        {
+            "name": "호흡·협동 분위기형",
+            "focus": "아이들이 서로 짝을 맞추고 구령에 호흡을 맞추며 활기차게 땀 흘린 현장 분위기를 담백하게 씁니다.",
+            "example": "미션구보와 스쿼트셋트부터 대련전술, 구기 시간까지 아이들이 짝과 호흡을 맞추며 힘차게 움직였습니다. 서로 규칙을 지키며 즐겁게 땀 흘리는 현장 분위기가 돋보였습니다.",
+        },
+        {
+            "name": "일상·가정 연계형",
+            "focus": "오늘 수련 항목을 통해 익힌 움직임과 집중력이 평소 바른 자세나 생활 활력에도 보탬이 된다는 점을 가볍게 전합니다.",
+            "example": "오늘 4시부는 미션구보, 스쿼트셋트와 함께 대련전술, 구기 프로그램을 진행했습니다. 꾸준히 반복한 기초 체력과 집중력이 아이들의 활기찬 일상 리듬으로도 잘 이어지길 바랍니다.",
+        },
+        {
+            "name": "간결 현장 브리핑형",
+            "focus": "오늘 진행된 수련 순서와 핵심 활동을 군더더기 없는 담백한 브리핑 어조로 팩트 위주 전달합니다.",
+            "example": "금일 4시부는 미션구보, 스쿼트셋트로 워밍업을 마친 후 대련전술과 구기 수련을 진행했습니다. 아이들 모두 정해진 순서에 맞춰 성실히 땀 흘리며 오늘 일정을 마무리했습니다.",
+        },
+    ]
+
     def __init__(self, use_dummy=False):
         super().__init__(use_dummy)
+
+    def _next_field_pattern(self) -> dict:
+        """Rotate persistently across the 5 concise field-mode patterns."""
+        import json
+        import os
+        from utils.path_utils import get_config_dir
+
+        state_path = os.path.join(get_config_dir(), "band_pattern_state.json")
+        idx = 0
+        try:
+            if os.path.exists(state_path):
+                with open(state_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    idx = int(data.get("last_index", -1)) + 1
+        except Exception:
+            idx = 0
+
+        idx = idx % len(self.FIELD_PATTERNS)
+        pattern = self.FIELD_PATTERNS[idx]
+        try:
+            os.makedirs(os.path.dirname(state_path), exist_ok=True)
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump({"last_index": idx, "pattern_name": pattern["name"]}, f, ensure_ascii=False)
+        except Exception:
+            pass
+        return pattern
 
     def _get_gym_identity(self, user_settings):
         """밴드 전용 종목 인식 및 정체성 부여 (UI 설정 우선)"""
@@ -229,27 +283,41 @@ class BandExpert(BaseAIExpert):
         identity_rules = self._get_gym_identity(user_settings)
         external_rules = self._get_common_system_rules(platform=platform)
         
-        if is_group_a:
-            # 📌 [유형 2] 담백하고 훈훈한 2문장형 수련 현장 기록 (스타일 A, 공백 포함 80~120자)
-            max_tokens = 300
-            
-            system_message = f"""당신은 아이들의 수련 현장을 애정 어린 시선으로 지켜보고 학부모님께 보고하는 [다정하고 든든한 지도자]입니다.
+        is_reporter_mode = (task_type == 'reporter')
+
+        if is_reporter_mode:
+            max_tokens = 1000
+            system_message, base_prompt = self.build_reporter_prompt(
+                platform='band',
+                topic=topic,
+                event_type=kwargs.get('event_type', ''),
+                event_stage=kwargs.get('event_stage', ''),
+            )
+        elif is_group_a:
+            # 📌 [유형 2] 수련계획표 기반 5패턴 로테이션 담백한 현장 기록 (공백 포함 100~140자, 2~3문장)
+            max_tokens = 360
+            clean_topic = ", ".join(
+                [line.strip() for line in display_topic.splitlines() if line.strip()]
+            ) or "오늘의 수련"
+            pattern = self._next_field_pattern()
+
+            system_message = f"""당신은 아이들의 수련 현장을 학부모님께 담백하고 정확하게 전하는 [든든한 체육관 지도자]입니다.
 {identity_rules}
 
-[작성 목적: 유형 2 - 수련 현장 담백한 2문장 기록 (사진/영상 중심)]
-- 포스팅의 핵심이 사진과 동영상이므로, 본문 글이 너무 길거나 가식적이지 않게 **담백하고 훈훈한 딱 2문장(공백 포함 80~120자 내외)**으로 간결하게 작성합니다.
-- 거창한 훈계나 사설(인성, 존중, 배려 등 장황한 미사여구) 및 기계적인 상투어를 절대 쓰지 마세요.
-- 아이들이 오늘 집중해서 땀 흘린 모습과, 서로 격려하며 끝까지 최선을 다한 대견한 모습을 자연스럽고 다정하게 2문장으로 담아내세요.
+[작성 목적: 유형 2 - 수련계획표 기반 5패턴 현장 기록 (사진/영상 중심)]
+- 사진과 영상 감상에 방해되지 않도록 본문은 **공백 포함 100~140자(2~3문장)**으로 간결하게 작성합니다.
+- 오늘 적용할 관점 패턴: **[{pattern['name']}]**
+- 패턴 지침: {pattern['focus']}
+- 참고 톤 예시: "{pattern['example']}"
 
-[표현 지침 - 스타일 A (담백·훈훈)]
-- (문장 1): 오늘 아이들과 함께 기본기를 다지며 활기차게 땀 흘려 수련한 현장 모습 서술.
-- (문장 2): 끝까지 집중하며 서로 격려하는 모습이 참 대견하고 멋진 시간이었다는 칭찬 서술.
-- 문장 톤: 부모님께 말씀드리듯 편안하고 훈훈한 어조(~했습니다, ~했답니다).
-- 작성 예시: "오늘 강원도대표대련선수부 아이들과 함께 기본기를 다지며 땀 흘려 수련했습니다. 끝까지 집중하며 서로 격려하는 모습이 참 대견하고 멋진 시간이었습니다."
+[엄격한 사실 기반 & 과장 금지 원칙]
+- **반드시 전달된 수련 내용(`{clean_topic}`)에 실제로 포함된 활동명만 언급**하세요. 지시되지 않은 기술, 행사, 심사, 대회 내용을 임의로 지어내지 마세요.
+- 과장된 극찬이나 뻔한 상투어("최고의 감동", "놀라운 성장", "눈부신 발전", "인성·배려의 결실" 등) 및 거창한 훈계조를 절대 쓰지 마세요.
+- 문장 톤: 학부모님께 차분하고 다정하게 전하는 서술형 어조(~했습니다, ~이었으며, ~바랍니다).
 - 🚨 스스로를 지칭할 때 '관장', '사범', '선생님' 등 특정 직급이나 호칭을 절대 사용하지 마세요.
 
 [출력 형식 제한]
-- **AI는 오직 [본문]의 알맹이 본문 내용(딱 2문장)만 작성합니다.**
+- **AI는 오직 [본문]의 알맹이 본문 내용(2~3문장, 100~140자)만 작성합니다.**
 - 해시태그, 첫문장(인사말), OO부 수련 완료 멘트, 사진 화질 양해 문구 등은 파이프라인에서 자동으로 조합하므로 **본문 내용에 절대 포함하지 마세요.**
 - 🚨 [슬로건/표어 임의 창작 절대 금지 ⭐⭐⭐⭐⭐]: AI가 스스로 체육관이나 단체의 슬로건, 표어를 창작하여 덧붙이는 행위를 100% 엄격히 금지합니다.
 - 🚨 [이모지 사용 절대 금지 ⭐⭐⭐⭐⭐]: 본문에는 어떠한 이모지(😊, 🙏 등)도 절대로 넣지 마세요. 오직 깔끔한 텍스트로만 작성하세요.
@@ -257,16 +325,19 @@ class BandExpert(BaseAIExpert):
 [공통 시스템 규칙]
 {external_rules}
 """
-            base_prompt = f"""[주제(수련내용): {display_topic}]
-위 수련 내용을 바탕으로 학부모님께 보고하는 담백한 스타일 A (딱 2문장, 80~120자) 본문을 작성하세요.
+            base_prompt = f"""[대상 부서/구분: {display_category}]
+[오늘의 실제 수련 내용: {clean_topic}]
+[선택된 표현 패턴: {pattern['name']} — {pattern['focus']}]
+
+위 실제 수련 내용만을 바탕으로, 학부모님께 사진/영상과 함께 전하는 담백한 본문을 작성하세요.
 
 [필수 작성 지침]
-- 장황하거나 가식적인 긴 글은 절대 금지합니다.
-- 사진과 영상이 돋보일 수 있도록 **딱 2문장(공백 포함 80~120자 내외)**으로 완성하세요.
-- [문장 1: 기본기/수련에 집중해 땀 흘린 모습] + [문장 2: 끝까지 집중하며 서로 격려한 대견한 모습 칭찬]
+- 본문 길이는 **공백 포함 100~140자 (2~3문장)**을 엄수하세요. (너무 짧거나 160자를 넘기지 마세요.)
+- 전달된 수련 내용(`{clean_topic}`)에 없는 활동은 절대 추가하지 마세요.
+- 과장·미사여구·이모지·직급 호칭을 빼고, 선택된 패턴({pattern['name']})의 시선으로 자연스럽게 변주하세요.
 
 [출력 형식]
-본문: 담백하고 훈훈한 딱 2문장 (공백 포함 80~120자 내외, 완전한 서술형 문장으로 끝맺음).
+본문: 공백 포함 100~140자 내외의 담백한 2~3문장 (완전한 서술형 문장으로 끝맺음).
 태그: 본문 내용과 관련된 키워드 5개 (예: 키워드1, 키워드2, 키워드3, 키워드4, 키워드5)
 """
 
@@ -483,7 +554,10 @@ class BandExpert(BaseAIExpert):
                     body = self._apply_stability_filter(body, platform)
                     
                     # 수동/실시간 감지(유형 2) 정제
-                    if is_group_a:
+                    if is_reporter_mode:
+                        # 기자 모드: 첫 문장/보도 어조 원형 보존 + 모바일 가독성 정돈만 적용
+                        body = self._band_readability_filter(body)
+                    elif is_group_a:
                         # 대괄호 패턴 제거: [선수부], [[선수부]] 등
                         body = re.sub(r'^\[+.*?\]+\s*', '', body).strip()
                         body = re.sub(r'^(?:본문|수련내용|내용|주제|카테고리|폴더명)[:\s]*', '', body, flags=re.IGNORECASE)
@@ -513,8 +587,11 @@ class BandExpert(BaseAIExpert):
                 continue
 
         # 모든 모델 실패 시의 Fallback 알맹이 구성
-        if is_group_a:
-            fallback_body = f"오늘 {display_topic} 동작을 차분하게 수련해 보았습니다. 진지하게 최선을 다하는 눈빛이 보기 좋았습니다. 건강하게 성장할 아이들을 응원합니다."
+        if is_reporter_mode:
+            ident = self._build_reporter_identity()
+            fallback_body = f"{ident['reporter_intro']}\n\n현재 {display_topic} 현장을 전해드립니다. 참여자 모두가 집중하며 활기차게 일정을 이어가고 있습니다.\n\n{ident['reporter_closing']}"
+        elif is_group_a:
+            fallback_body = f"오늘 {clean_topic} 프로그램을 차분하게 수련했습니다. 기본 자세와 호흡을 맞추며 성실히 땀 흘리는 의미 있는 시간이었습니다."
         else:
             fallback_body = f"건강한 신체에 건강한 정신이 깃든다는 말처럼, 우리 아이들은 매일 땀 흘리며 마음의 근육을 키워가고 있습니다. 성장을 향한 소중한 여정에 따뜻한 격려를 보내주세요."
 

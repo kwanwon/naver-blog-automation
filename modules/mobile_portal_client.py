@@ -447,7 +447,17 @@ class MobilePortalClient:
             platforms = payload.get("platforms") or ["blog"]
             memo = str(payload.get("memo", "") or "").strip()
             photo_paths = list(payload.get("photo_paths") or [])
-            return self._run_instant_photo_post(platforms, memo, photo_paths)
+            reporter_mode = bool(payload.get("reporter_mode", False))
+            event_type = str(payload.get("event_type", "") or "").strip()
+            event_stage = str(payload.get("event_stage", "") or "").strip()
+            return self._run_instant_photo_post(
+                platforms,
+                memo,
+                photo_paths,
+                reporter_mode=reporter_mode,
+                event_type=event_type,
+                event_stage=event_stage,
+            )
 
         raise ValueError(f"지원하지 않는 명령입니다: {cmd_type}")
 
@@ -480,6 +490,8 @@ class MobilePortalClient:
         target_folder: Optional[str] = None,
         is_detection_mode: bool = False,
         task_type: Optional[str] = None,
+        event_type: str = "",
+        event_stage: str = "",
     ) -> str:
         from modules.onboarding_helper import _is_naver_driver_alive
 
@@ -495,6 +507,8 @@ class MobilePortalClient:
             platform="blog",
             task_type=resolved_task_type,
             target_time=None,
+            event_type=event_type,
+            event_stage=event_stage,
         )
         if not result or not result.get("content"):
             raise RuntimeError("AI 블로그 글 생성에 실패했습니다.")
@@ -515,17 +529,41 @@ class MobilePortalClient:
             raise RuntimeError("블로그 발행에 실패했습니다.")
         return f"블로그 발행 완료: {title[:30]}"
 
-    def _run_instant_photo_post(self, platforms: List[str], memo: str, photo_paths: List[str]) -> str:
+    def _resolve_today_band_curriculum(self) -> str:
+        """Fetch today's curriculum text from band_sheet_url using xlsx mode."""
+        sheet_url = (self.app.settings.get("band_sheet_url") or "").strip()
+        if not sheet_url:
+            return ""
+        try:
+            from modules.sheets_reader import GoogleSheetsReader
+
+            reader = GoogleSheetsReader(sheet_url, read_mode="xlsx")
+            content = reader.get_today_content()
+            return (content or "").strip()
+        except Exception as e:
+            print(f"⚠️ [MobilePortal] 수련계획표 조회 실패 (무시하고 진행): {e}")
+            return ""
+
+    def _run_instant_photo_post(
+        self,
+        platforms: List[str],
+        memo: str,
+        photo_paths: List[str],
+        reporter_mode: bool = False,
+        event_type: str = "",
+        event_stage: str = "",
+    ) -> str:
         temp_dir = tempfile.mkdtemp(prefix="portal_photos_")
         successes: List[str] = []
         failures: List[str] = []
         ordered_platforms = [p for p in ("blog", "band", "cafe") if p in platforms]
         if not ordered_platforms:
             ordered_platforms = ["blog"]
+        target_task_type = "reporter" if reporter_mode else "detection"
 
         try:
             local_files = self._download_and_purge_photos(photo_paths, temp_dir)
-            topic = memo or "오늘 체육관 현장 소식"
+            topic = memo or ("오늘 체육관 행사 현장" if reporter_mode else "오늘 체육관 현장 소식")
 
             for plat in ordered_platforms:
                 try:
@@ -534,17 +572,49 @@ class MobilePortalClient:
                             topic=topic,
                             target_folder=temp_dir,
                             is_detection_mode=bool(local_files),
-                            task_type="detection",
+                            task_type=target_task_type,
+                            event_type=event_type,
+                            event_stage=event_stage,
                         )
                         successes.append(f"블로그 ✅ ({msg})")
 
                     elif plat == "band":
                         from naver_band_auto import NaverBandAutomation
+                        import re
                         band_url = self.app.settings.get("band_url", "")
                         if not band_url:
                             raise RuntimeError("PC 앱에 밴드 URL이 설정되지 않았습니다.")
+
+                        if reporter_mode:
+                            band_topic = topic
+                            band_platform = "band"
+                            band_task_type = "reporter"
+                        else:
+                            # Everyday field mode: use drive_auto 5-pattern concise flow + enrich with today's sheet curriculum when memo is empty or class-time only
+                            raw_memo = (memo or "").strip()
+                            curriculum = self._resolve_today_band_curriculum()
+                            if not raw_memo:
+                                band_topic = f"수련내용: {curriculum}" if curriculum else topic
+                            elif re.match(r'^[\w가-힣]{1,6}부$', raw_memo):
+                                band_topic = (
+                                    f"[{raw_memo}] 오늘의 수련\n수련내용: {curriculum}"
+                                    if curriculum else f"[{raw_memo}] 오늘의 수련"
+                                )
+                            else:
+                                band_topic = (
+                                    f"{raw_memo}\n수련내용: {curriculum}"
+                                    if curriculum and curriculum not in raw_memo else raw_memo
+                                )
+                            band_platform = "drive_auto"
+                            band_task_type = "detection"
+
                         band_res = self.app.ai_handler.generate_platform_content(
-                            topic, platform="band", task_type="detection", target_time=None
+                            band_topic,
+                            platform=band_platform,
+                            task_type=band_task_type,
+                            target_time=None,
+                            event_type=event_type,
+                            event_stage=event_stage,
                         )
                         if not band_res or not band_res.get("content"):
                             raise RuntimeError("AI 밴드 글 생성 실패")
@@ -566,7 +636,12 @@ class MobilePortalClient:
                         if not cafe_url or not menu_id:
                             raise RuntimeError("PC 앱에 카페 URL/메뉴 ID가 설정되지 않았습니다.")
                         cafe_res = self.app.ai_handler.generate_platform_content(
-                            topic, platform="cafe", task_type="detection", target_time=None
+                            topic,
+                            platform="cafe",
+                            task_type=target_task_type,
+                            target_time=None,
+                            event_type=event_type,
+                            event_stage=event_stage,
                         )
                         if not cafe_res or not cafe_res.get("content"):
                             raise RuntimeError("AI 카페 글 생성 실패")

@@ -93,7 +93,7 @@ class AIHandler:
             # 기본값은 블로그 전문가에게 위임
             return self.blog_expert.generate_blog_content(topic, post_order, post_type_config, task_type, target_time, delta_days)
 
-    def generate_platform_content(self, topic, platform='blog', task_type='regular', target_time=None, news_pool=None, previous_news=None, delta_days=0, post_type_config=None, post_order=1):
+    def generate_platform_content(self, topic, platform='blog', task_type='regular', target_time=None, news_pool=None, previous_news=None, delta_days=0, post_type_config=None, post_order=1, event_type='', event_stage=''):
         """Routing content generation requests for each platform with post_order support for cycling tips."""
         if platform == 'blog':
             return self.blog_expert.generate_blog_content(
@@ -102,10 +102,21 @@ class AIHandler:
                 post_type_config=post_type_config,
                 task_type=task_type, 
                 target_time=target_time, 
-                delta_days=delta_days
+                delta_days=delta_days,
+                event_type=event_type,
+                event_stage=event_stage,
             )
         elif platform in ['band', 'drive_auto', 'manual_topic']:
-            result = self.band_expert.generate_band_content(topic, platform, task_type, target_time, delta_days, news_pool=news_pool)
+            result = self.band_expert.generate_band_content(
+                topic,
+                platform,
+                task_type,
+                target_time,
+                delta_days,
+                news_pool=news_pool,
+                event_type=event_type,
+                event_stage=event_stage,
+            )
             if result and result.get('content'):
                 import os
                 import re
@@ -125,19 +136,27 @@ class AIHandler:
                         folder_name = match.group(1).strip()
                     else:
                         folder_name = topic.strip()
-                
+
+                pipeline_mode = 'reporter' if task_type == 'reporter' else ('band' if platform == 'band' else 'drive_auto')
                 assembled_content, final_tags = BandPipeline.process(
                     content=result.get('content', ''),
                     ai_tags=result.get('tags', []),
                     app_data_dir=app_data_dir,
-                    mode='band' if platform == 'band' else 'drive_auto',
+                    mode=pipeline_mode,
                     folder_name=folder_name
                 )
                 result['content'] = assembled_content
                 result['tags'] = ", ".join(final_tags)
             return result
         elif platform == 'cafe':
-            return self.cafe_expert.generate_cafe_content(topic, task_type, target_time, delta_days)
+            return self.cafe_expert.generate_cafe_content(
+                topic,
+                task_type,
+                target_time,
+                delta_days,
+                event_type=event_type,
+                event_stage=event_stage,
+            )
         elif platform == 'idle':
             return self.social_expert.generate_social_content(topic)
         else:

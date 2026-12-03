@@ -390,6 +390,158 @@ class BaseAIExpert:
             logger.error(f"지침 파일 {filename} 로드 실패: {e}")
             return ""
 
+    @staticmethod
+    def _extract_short_region(address: str, weather_loc: str = "") -> str:
+        """Extract compact province+city/county label from gym address (universal across gyms)."""
+        raw = " ".join((address or "").split()).strip()
+        if not raw:
+            return (weather_loc or "").strip()
+
+        prov_map = {
+            "강원특별자치도": "강원도",
+            "전북특별자치도": "전북",
+            "전라북도": "전북",
+            "전라남도": "전남",
+            "경상북도": "경북",
+            "경상남도": "경남",
+            "충청북도": "충북",
+            "충청남도": "충남",
+            "경기도": "경기",
+            "제주특별자치도": "제주",
+            "서울특별시": "서울",
+            "부산광역시": "부산",
+            "대구광역시": "대구",
+            "인천광역시": "인천",
+            "광주광역시": "광주",
+            "대전광역시": "대전",
+            "울산광역시": "울산",
+            "세종특별자치시": "세종",
+        }
+        parts = raw.split()
+        first = prov_map.get(parts[0], parts[0])
+        if len(parts) >= 2 and parts[1].endswith(("시", "군", "구")):
+            return f"{first} {parts[1]}"
+        return first
+
+    def _build_reporter_identity(self) -> dict:
+        """Build localized GYM News AI reporter intro/closing dynamically from user settings."""
+        u_settings = {}
+        settings = {}
+        try:
+            u_settings = self._load_user_settings() or {}
+        except Exception:
+            pass
+        try:
+            settings = self._load_settings() or {}
+        except Exception:
+            pass
+
+        region = self._extract_short_region(
+            str(u_settings.get("address", "") or ""),
+            str(settings.get("weather_location", "") or ""),
+        )
+        dojang_name = (
+            str(u_settings.get("dojang_name") or u_settings.get("gym_name") or "").strip()
+            or "체육관"
+        )
+        prefix = f"{region} " if region else ""
+        return {
+            "region": region,
+            "dojang_name": dojang_name,
+            "reporter_intro": f"안녕하세요, {prefix}GYM뉴스 {dojang_name} AI 현장 기자입니다.",
+            "reporter_closing": f"이상 {prefix}GYM뉴스 {dojang_name} AI 기자였습니다.",
+        }
+
+    def build_reporter_prompt(
+        self,
+        platform: str,
+        topic: str,
+        event_type: str = "",
+        event_stage: str = "",
+    ) -> tuple:
+        """Build system_message and base_prompt for GYM News AI Reporter Mode."""
+        ident = self._build_reporter_identity()
+        sport_rules = self._get_sport_terminology_rules()
+        intro = ident["reporter_intro"]
+        closing = ident["reporter_closing"]
+
+        fact_lines = [f"- 현장 메모/주제: {topic or '체육관 행사 현장'}"]
+        if event_type:
+            fact_lines.append(f"- 행사 구분: {event_type}")
+        if event_stage:
+            fact_lines.append(f"- 현재 진행 시점: {event_stage}")
+        facts_block = "\n".join(fact_lines)
+
+        common_journalism_rules = f"""당신은 체육관 현장 소식을 생생하게 전하는 전담 리포터입니다.
+아래 현장 취재 팩트만 기반으로 신뢰감 있는 현장 보도 기사를 작성하세요.
+
+[전달받은 현장 취재 소스 (오직 이 팩트만 근거로 작성)]
+{facts_block}
+
+[기자 모드 절대 수칙 ⭐⭐⭐⭐⭐]
+1. [첫 문장 고정]: 기사 본문의 첫 문장은 반드시 "{intro}" 로 시작하세요.
+2. [허위 사실·지어내기 100% 절대 금지]: 전달받은 취재 소스에 없는 수상 결과(금메달/은메달/입상), 점수, 인원수, 특정 학부모·원생 이름, 예선/결선 여부를 임의로 추측하거나 창작하지 마세요. 확실한 내용만 보도하고 남은 일정은 현장 분위기와 기대감으로 자연스럽게 이어가세요.
+3. [정통 리포터 어조]: 교과서 칼럼 말투, 가정용 홈케어 팁, 상투적 광고 멘트("센터로 오세요", "최선을 다하겠습니다")를 일절 배제하고, 실제 방송·신문 현장 기자처럼 깔끔한 보도 문체(~습니다, ~입니다, ~고 있습니다)를 유지하세요.
+4. [표기 규칙]: 이모지(😊, 🔥 등)와 마크다운 기호(##, **)를 절대 넣지 마세요.
+{sport_rules}"""
+
+        if platform == "band":
+            sys_msg = (
+                f"{common_journalism_rules}\n\n"
+                "[밴드 현장 속보 분량 및 구성]\n"
+                "- 분량: 사진·영상을 보기에 부담 없는 **공백 포함 300자 ~ 450자**의 간결한 현장 리포트\n"
+                "- 구성: 첫 문장 인사/소속 -> 현재 진행 상황 핵심 전달 -> 현장 분위기 1문단 -> 다음 소식 예고 또는 현장 멘트\n"
+                "- 번호 소제목(1., 2.) 없이 3~4개의 짧은 문단으로 자연스럽게 작성하세요."
+            )
+            user_msg = (
+                "위 취재 소스를 바탕으로 밴드 학부모님께 전하는 생생한 현장 속보 기사를 작성하세요.\n\n"
+                "[출력 형식]\n"
+                "본문: (첫 문장부터 시작하는 300~450자 기사 본문)\n"
+                "태그: 본문과 관련된 키워드 5개 (쉼표 구분)"
+            )
+            return sys_msg, user_msg
+
+        if platform == "cafe":
+            sys_msg = (
+                f"{common_journalism_rules}\n\n"
+                "[카페 현장 취재 기사 분량 및 구성]\n"
+                "- 분량: **공백 포함 1,000자 ~ 1,300자**의 충실한 현장 취재 기사\n"
+                "- 구성:\n"
+                f"  1) 도입부: {intro} + 오늘 행사의 핵심 개요 (2~3문장)\n"
+                "  2) 1. 현재 진행 상황 (소제목은 순수 텍스트 '1. ...' 형식)\n"
+                "  3) 2. 현장 분위기와 의미 (소제목 '2. ...')\n"
+                f"  4) 마무리: 다음 순서/응원 안내 + 마지막 줄 '{closing}'"
+            )
+            user_msg = (
+                "위 취재 소스를 바탕으로 네이버 카페에 올릴 현장 취재 기사를 작성하세요.\n\n"
+                "[출력 형식]\n"
+                "- 첫 번째 줄: 제목: [현장 취재] 기사 제목 (20~35자)\n"
+                "- 두 번째 줄부터: 1,000~1,300자 기사 본문 (제목: 다음 줄부터 바로 첫 문장 시작)"
+            )
+            return sys_msg, user_msg
+
+        # platform == 'blog'
+        sys_msg = (
+            f"{common_journalism_rules}\n\n"
+            "[블로그 현장 취재 기사 분량 및 구성]\n"
+            "- 분량: **공백 포함 1,000자 ~ 1,300자**의 생생한 현장 보도 기사\n"
+            "- 구성:\n"
+            f"  1) 리드 문단: {intro} + 오늘 현장의 핵심 개요\n"
+            "  2) 1. 현재 진행 상황 (순수 텍스트 소제목 '1. ...' 사용, ## 금지)\n"
+            "  3) 2. 현장 분위기와 참가자들의 모습 (순수 텍스트 소제목 '2. ...' 사용)\n"
+            f"  4) 클로징: 다음 현장 소식 예고 + 마지막 문장 '{closing}'"
+        )
+        user_msg = (
+            "위 취재 소스를 바탕으로 블로그 현장 취재 기사를 작성하세요.\n\n"
+            "[출력 형식]\n"
+            "[제목] 현장감이 느껴지는 뉴스 헤드라인 1줄 (예: [현장 취재] ...)\n"
+            "[본문]\n"
+            "(1,000~1,300자 현장 기사 본문 — 첫 문장 고정 준수)\n"
+            "[태그]\n"
+            "#태그1 #태그2 ... (관련 해시태그 15개)"
+        )
+        return sys_msg, user_msg
+
     def _resolve_user_sport(self) -> str:
         """Resolve configured gym sport from user_settings (fallback self.settings)."""
         sport = ""
