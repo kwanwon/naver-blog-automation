@@ -20,6 +20,7 @@ class NaverBlogCommentReply:
         self.ai_handler = ai_handler
         self.stop_flag = False  # 중지 플래그
         self.default_reply_index = 0  # 기본 답글 순차 인덱스
+        self._last_replied_count = 0
         
         # 🆕 내 블로그 아이디 설정 (URL에서 내 글인지 판단용)
         self.my_blog_id = my_blog_id or self._load_my_blog_id()
@@ -483,6 +484,7 @@ class NaverBlogCommentReply:
         """
         original_window = self.driver.current_window_handle
         success = False
+        self._last_replied_count = 0
         
         # 🆕 URL에서 블로그 주인 확인
         blog_owner = self.extract_blog_owner_from_url(url)
@@ -909,6 +911,7 @@ class NaverBlogCommentReply:
                     break
             
             # 모든 댓글 처리 완료
+            self._last_replied_count = replied_count
             if replied_count > 0:
                 print(f"  🎯 이 게시글에서 {replied_count}개 댓글에 답글 완료")
                 return True
@@ -1131,9 +1134,10 @@ class NaverBlogCommentReply:
             # 🆕 URL에서 내 블로그인지 확인 후 답글 처리
             # (reply_to_comment_in_new_window 내부에서 판단)
             result = self.reply_to_comment_in_new_window(url, use_ai)
-            if result:
-                success_count += 1
-            elif result is False and not self.is_my_blog(url):
+            actual_replied = int(getattr(self, '_last_replied_count', 0) or 0)
+            if result and actual_replied > 0:
+                success_count += actual_replied
+            else:
                 skip_count += 1
             
             time.sleep(random.uniform(2, 4))

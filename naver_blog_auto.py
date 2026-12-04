@@ -1521,13 +1521,13 @@ class NaverBlogAutomation:
 
             # iframe 전환
             try:
-                iframe = WebDriverWait(self.driver, 3).until(
+                iframe = WebDriverWait(self.driver, 12).until(
                     EC.presence_of_element_located((By.ID, "mainFrame"))
                 )
                 self.driver.switch_to.frame(iframe)
                 print("iframe 전환 성공")
             except Exception as e:
-                print(f"iframe 전환 실패: {str(e)}")
+                print(f"iframe 전환 실패 (현재 URL: {getattr(self.driver, 'current_url', '')}): {str(e)}")
                 return False
             
             # 이전 글 확인 팝업 처리

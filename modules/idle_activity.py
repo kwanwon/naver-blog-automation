@@ -4,6 +4,7 @@ import json
 import os
 import threading
 import hashlib
+import re
 import unicodedata
 from datetime import datetime
 from selenium.webdriver.common.by import By
@@ -40,7 +41,10 @@ class IdleActivity:
         "담보대출", "의류신용대출", "케시론대출", "사업자대출",
         "주택담보대출", "자동차담보대출", "대출상품", "대출광고", "금융광고",
         "수익나는 방법", "월부수입", "재테크", "누리집크", "누리호테크",
-        "한달월세", "임대사업", "수익인증", "손실보전", "보험리유"
+        "한달월세", "임대사업", "수익인증", "손실보전", "보험리유",
+        "로또", "예상번호", "복권", "토토", "배팅",
+        "전문업체", "입주청소", "이사청소", "아이폰수리", "액정파손", "액정수리",
+        "맞춤 제작", "맞춤제작", "시공업체", "철거업체", "출장수리", "무료견적", "최저가 시공"
     ]
 
     SENSITIVE_KEYWORDS = [
@@ -168,6 +172,7 @@ class IdleActivity:
 4. 전체 길이는 반드시 1~2문장 (공백 포함 100자 이내)으로 아주 짧게 작성하세요.
 5. "도움이 되셨길 바랍니다", "기대하겠습니다", "놀라울 따름입니다" 같은 번역기스러운(AI 특유의) 문구는 100% 금지합니다.
 6. 일상적인 소통처럼 이모티콘(~, ㅎㅎ, ^^, ㅠ 등)을 자연스럽게 1~2개 섞어 쓰세요.
+7. 단어에 대괄호([단어])나 불필요한 따옴표를 붙이지 마세요.
 
 📌 예시:
 "대청봉 10시간 코스라니 진짜 대단하시네요! 사진만 봐도 너무 멋지고 부럽습니다 ㅎㅎ 안전 산행하세요~"
@@ -176,7 +181,8 @@ class IdleActivity:
                 topic=prompt,
                 platform='idle'
             )
-            comment = result.get('content', '')
+            comment = (result.get('content', '') or '').strip()
+            comment = re.sub(r'\[([^\[\]]{1,25})\]', r'\1', comment).strip()
             
             # 너무 길어지지 않도록 안전장치 (100자 이내)
             if len(comment) > 120:
@@ -338,6 +344,7 @@ class IdleActivity:
 
                     
                         # 댓글 링크 찾기 (copen=1 포함)
+                        base_handles = list(self.driver.window_handles)
                         try:
                             comment_link = target_item.find_element(By.CSS_SELECTOR, "a[href*='copen=1']")
                             link_url = comment_link.get_attribute("href")
@@ -352,15 +359,23 @@ class IdleActivity:
                             # 댓글 작성
                             if self._write_comment_internal(comment_text):
                                 print(f"  💬 댓글 완료: {comment_text[:30]}...")
-                            
-                            # 탭 닫고 원래 탭으로
-                            if len(self.driver.window_handles) > 1:
-                                self.driver.close()
-                            self.driver.switch_to.window(self.driver.window_handles[0])
-                            time.sleep(1)
-                            
                         except Exception as e:
                             print(f"  ⚠️ 댓글 링크 없음 또는 실패: {e}")
+                        finally:
+                            try:
+                                main_handle = base_handles[0] if base_handles else self.driver.window_handles[0]
+                                for h in list(self.driver.window_handles):
+                                    if h != main_handle:
+                                        try:
+                                            self.driver.switch_to.window(h)
+                                            self.driver.close()
+                                        except Exception:
+                                            pass
+                                self.driver.switch_to.window(main_handle)
+                                self.driver.switch_to.default_content()
+                            except Exception:
+                                pass
+                            time.sleep(1)
                         
                         interaction_count += 1
                         

@@ -1474,51 +1474,62 @@ class BlogWriterApp:
         self.last_activity_time = time.time()
     
     def _refresh_naver_session(self):
-        """네이버 홈 방문하여 세션 갱신"""
+        """네이버·밴드 로그인 세션 상태 검증, 쿠키 백업 및 24시간 유지"""
         try:
             # 락이 있으면 건너뛰기 (다른 작업 중)
             if self.is_browser_busy:
                 print("ℹ️ 다른 작업 중 - 세션 갱신 건너뛰기")
                 return
-            
+
             # 드라이버 확인
             if not self.browser_driver or not self.is_driver_alive(self.browser_driver):
                 print("ℹ️ 브라우저가 없음 - 세션 갱신 건너뛰기")
                 return
-            
+
             # 락 획득 (짧은 작업이므로 빠르게)
             self.browser_lock.acquire()
             self.is_browser_busy = True
-            
+
             try:
-                # 현재 URL 저장
-                current_url = self.browser_driver.current_url
-                
-                # 네이버 홈 방문
-                self.browser_driver.get("https://www.naver.com")
-                time.sleep(2)
-                
-                # 로그인 상태 확인 (간단한 체크)
-                page_source = self.browser_driver.page_source
-                if "로그인" in page_source and "로그아웃" not in page_source:
-                    print("⚠️ 로그인 세션 만료됨!")
+                cycle = getattr(self, "_session_refresh_count", 0) + 1
+                self._session_refresh_count = cycle
+
+                print("[Step 1] [SessionKeepAlive] 네이버 로그인 세션 상태 확인 (상태: 시도)")
+                is_authed = self._is_naver_session_authenticated(self.browser_driver)
+                if not is_authed:
+                    print("[Step 2] [SessionKeepAlive] 세션 만료 감지 → 저장 쿠키 자동 복원 (상태: 시도)")
+                    restored = self._restore_driver_cookies(self.browser_driver)
+                    is_authed = restored and self._is_naver_session_authenticated(self.browser_driver)
+                    status_lbl = "성공" if is_authed else "실패"
+                    print(f"[Step 2] [SessionKeepAlive] 저장 쿠키 세션 복구 (상태: {status_lbl})")
                 else:
-                    print("✅ 네이버 세션 유효 확인됨")
-                
+                    self._save_driver_cookies(self.browser_driver)
+                    print("[Step 1] [SessionKeepAlive] 네이버 인증 쿠키 확인 및 백업 완료 (상태: 성공)")
+
+                # 3주기(약 45분)마다 밴드 세션도 함께 유지
+                if cycle % 3 == 0:
+                    try:
+                        band_url = (self.settings or {}).get("band_url") or "https://www.band.us/"
+                        self.browser_driver.get(band_url)
+                        time.sleep(1.5)
+                        print("[Step 3] [SessionKeepAlive] 밴드 세션 킵얼라이브 방문 (상태: 성공)")
+                    except Exception as band_err:
+                        print(f"[Step 3] [SessionKeepAlive] 밴드 방문 중 오류 (상태: 실패) - {band_err}")
+
                 # 원래 페이지로 복귀 (블로그 홈으로)
                 self.browser_driver.get("https://section.blog.naver.com/")
                 time.sleep(1)
-                
+
             finally:
                 self.is_browser_busy = False
                 self.browser_lock.release()
-                
+
         except Exception as e:
             print(f"⚠️ 세션 갱신 중 오류: {e}")
             self.is_browser_busy = False
             try:
                 self.browser_lock.release()
-            except:
+            except Exception:
                 pass
 
     def start_comment_monitoring(self):
@@ -3080,31 +3091,19 @@ class BlogWriterApp:
                         else:
                             blog_auto.image_inserter = None
                         
-                        # 블로그 에디터 URL로 이동
-                        naver_id = self.settings.get('naver_id', '')
-                        
-                        if not naver_id:
-                            # 설정에 없으면 현재 블로그에서 추출
-                            try:
-                                driver.get('https://blog.naver.com/MyBlog.naver')
-                                time.sleep(2)
-                                current_url = driver.current_url
-                                if 'blog.naver.com/' in current_url:
-                                    parts = current_url.split('blog.naver.com/')
-                                    if len(parts) > 1:
-                                        naver_id = parts[1].split('?')[0].split('/')[0]
-                                        print(f"    📌 블로그 ID 자동 감지: {naver_id}")
-                            except:
-                                pass
-                        
-                        if not naver_id:
+                        # 블로그 에디터 URL용 네이버 ID 안전 추출
+                        naver_id = self._resolve_naver_blog_id(driver)
+                        if naver_id:
+                            print(f"    📌 블로그 ID 확인: {naver_id}")
+                        else:
                             print(f"    ❌ 네이버 블로그 ID를 찾을 수 없습니다.")
                             continue
                         
                         # 제목, 본문, 태그 준비
                         title = result.get('title', topic)
                         content = result.get('content', '')
-                        
+                        publish_success = False
+                        reservation_success = False
 
                         # [리팩토링] 통합 파이프라인 호출
                         # 예약 모드: res_time 을 reservation_time 파라미터로 전달
@@ -3267,20 +3266,8 @@ class BlogWriterApp:
                         else:
                             blog_auto.image_inserter = None
                         
-                        # 네이버 ID 확인
-                        naver_id = self.settings.get('naver_id', '')
-                        if not naver_id:
-                            try:
-                                driver.get('https://blog.naver.com/MyBlog.naver')
-                                time.sleep(2)
-                                current_url = driver.current_url
-                                if 'blog.naver.com/' in current_url:
-                                    parts = current_url.split('blog.naver.com/')
-                                    if len(parts) > 1:
-                                        naver_id = parts[1].split('?')[0].split('/')[0]
-                            except:
-                                pass
-                        
+                        # 네이버 ID 안전 확인
+                        naver_id = self._resolve_naver_blog_id(driver)
                         if not naver_id:
                             print(f"    ❌ 네이버 블로그 ID를 찾을 수 없습니다.")
                             task.last_status = 'failed'
@@ -3836,6 +3823,132 @@ class BlogWriterApp:
             print(f"⏳ 다음 작업 전 60초 대기...")
             time.sleep(60)
 
+    def _resolve_naver_blog_id(self, driver=None) -> str:
+        """Resolve real Naver blog ID safely without falling back to 'MyBlog.naver' or login URLs."""
+        import re
+        def _clean_candidate(val: str) -> str:
+            s = str(val or "").strip()
+            if not s:
+                return ""
+            if "blog.naver.com/" in s:
+                m = re.search(r"blog\.naver\.com/([^/?#]+)", s)
+                s = m.group(1) if m else ""
+            lower = s.lower()
+            if not s or "myblog.naver" in lower or "nidlogin" in lower or "nid.naver" in lower:
+                return ""
+            return s
+
+        cid = _clean_candidate((self.settings or {}).get("naver_id", ""))
+        if cid:
+            return cid
+
+        if driver:
+            try:
+                driver.get("https://blog.naver.com/MyBlog.naver")
+                time.sleep(2)
+                cid = _clean_candidate(driver.current_url)
+                if cid:
+                    return cid
+            except Exception:
+                pass
+
+        try:
+            u_path = get_user_settings_path()
+            if os.path.exists(u_path):
+                with open(u_path, "r", encoding="utf-8") as f:
+                    u_data = json.load(f)
+                for k in ("naver_id", "blog_url"):
+                    cid = _clean_candidate(u_data.get(k, ""))
+                    if cid:
+                        return cid
+        except Exception:
+            pass
+        return _clean_candidate((self.settings or {}).get("blog_url", ""))
+
+    def _save_driver_cookies(self, driver) -> bool:
+        """Persist naver_cookies.json only when real auth cookies (NID_AUT/NID_SES) exist."""
+        if not driver:
+            return False
+        try:
+            cookies = driver.get_cookies() or []
+            has_auth = any(
+                c.get("name") in ("NID_AUT", "NID_SES") and c.get("value")
+                for c in cookies
+            )
+            if not has_auth:
+                return False
+            cookies_path = os.path.join(get_config_dir(), "naver_cookies.json")
+            os.makedirs(os.path.dirname(cookies_path), exist_ok=True)
+            with open(cookies_path, "w", encoding="utf-8") as f:
+                json.dump(cookies, f, ensure_ascii=False, indent=2)
+            return True
+        except Exception:
+            return False
+
+    def _restore_driver_cookies(self, driver) -> bool:
+        """Restore saved naver_cookies.json onto https://www.naver.com and refresh session."""
+        if not driver:
+            return False
+        try:
+            cookies_path = os.path.join(get_config_dir(), "naver_cookies.json")
+            if not os.path.exists(cookies_path):
+                return False
+            with open(cookies_path, "r", encoding="utf-8") as f:
+                cookies = json.load(f) or []
+            if not isinstance(cookies, list) or not cookies:
+                return False
+
+            driver.get("https://www.naver.com")
+            time.sleep(1.0)
+            added = 0
+            allowed_keys = ("name", "value", "domain", "path", "secure", "httpOnly", "expiry")
+            for c in cookies:
+                if not isinstance(c, dict):
+                    continue
+                domain = str(c.get("domain", "") or "")
+                if domain and "naver.com" not in domain:
+                    continue
+                payload = {k: c[k] for k in allowed_keys if k in c and c[k] is not None}
+                if "expiry" in payload:
+                    try:
+                        payload["expiry"] = int(payload["expiry"])
+                    except Exception:
+                        payload.pop("expiry", None)
+                if not payload.get("name") or payload.get("value") is None:
+                    continue
+                try:
+                    driver.add_cookie(payload)
+                    added += 1
+                except Exception:
+                    continue
+            if added == 0:
+                return False
+            driver.refresh()
+            time.sleep(1.5)
+            return True
+        except Exception:
+            return False
+
+    def _is_naver_session_authenticated(self, driver) -> bool:
+        """Verify Naver login using real auth cookies and MyBlog redirect URL."""
+        if not driver:
+            return False
+        try:
+            cookies = driver.get_cookies() or []
+            if any(c.get("name") in ("NID_AUT", "NID_SES") and c.get("value") for c in cookies):
+                return True
+        except Exception:
+            pass
+        try:
+            driver.get("https://blog.naver.com/MyBlog.naver")
+            time.sleep(1.5)
+            cur_url = str(getattr(driver, "current_url", "") or "").lower()
+            if "blog.naver.com" in cur_url and "nidlogin" not in cur_url and "nid.naver.com" not in cur_url:
+                return "myblog.naver" not in cur_url
+        except Exception:
+            pass
+        return False
+
     def get_or_create_driver(self):
         """브라우저 드라이버를 가져오거나 새로 생성"""
         if self.browser_driver and self.is_driver_alive(self.browser_driver):
@@ -3853,6 +3966,10 @@ class BlogWriterApp:
                 options.add_argument('--headless=new')
             options.add_argument("--no-sandbox")
             options.add_argument("--disable-dev-shm-usage")
+            options.add_argument("--no-first-run")
+            options.add_argument("--no-default-browser-check")
+            options.add_argument("--disable-search-engine-choice-screen")
+            options.add_argument("--disable-blink-features=AutomationControlled")
             
             # 🆕 네이버 자동화 전용 고유 데이터 디렉토리 설정 (주식 봇 등 타 크롬 셀레니움과도 완전 격리)
             import platform
@@ -3871,7 +3988,6 @@ class BlogWriterApp:
             service = Service(driver_path)
             try:
                 self.browser_driver = webdriver.Chrome(service=service, options=options)
-                return self.browser_driver
             except Exception as e:
                 print(f"⚠️ Driver Creation Failed (1st attempt): {e}")
                 print("🔄 고정 프로필을 점유하고 있는 좀비 크롬 프로세스 강제 종료 후 재시도합니다...")
@@ -3894,19 +4010,44 @@ class BlogWriterApp:
                 try:
                     self.browser_driver = webdriver.Chrome(service=service, options=options)
                     print("✅ 브라우저 드라이버 복구(재시도) 성공!")
-                    return self.browser_driver
                 except Exception as e2:
                     print(f"❌ Driver Creation Failed (2nd attempt): {e2}")
                     return None
+
+            if self.browser_driver and not self._is_naver_session_authenticated(self.browser_driver):
+                print("[Step 1] [DriverInit] 새 드라이버 세션 미인증 감지 → 저장 쿠키 복원 (상태: 시도)")
+                ok = self._restore_driver_cookies(self.browser_driver)
+                print(f"[Step 1] [DriverInit] 저장 쿠키 복원 (상태: {'성공' if ok else '실패'})")
+            return self.browser_driver
         except Exception as outer_e:
             print(f"❌ Driver Setup Error: {outer_e}")
             return None
 
     def is_driver_alive(self, driver):
+        """Check driver health and attempt alert/tab/default_content recovery before marking dead."""
+        if not driver:
+            return False
         try:
-            driver.title
+            _ = driver.title
             return True
-        except:
+        except Exception:
+            pass
+        try:
+            handles = list(driver.window_handles)
+            if not handles:
+                return False
+            try:
+                driver.switch_to.alert.dismiss()
+            except Exception:
+                pass
+            driver.switch_to.window(handles[0])
+            try:
+                driver.switch_to.default_content()
+            except Exception:
+                pass
+            _ = driver.title
+            return True
+        except Exception:
             return False
 
     def generate_content(self, topic, platform, task_type='regular', return_title=False, target_time=None):
