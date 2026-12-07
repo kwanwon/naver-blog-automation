@@ -79,6 +79,8 @@ class SmartScheduler:
         self.paused = False  # 일시정지 상태
         self.thread: Optional[threading.Thread] = None
         self.on_task_executed: Optional[Callable[[ScheduledTask], None]] = None
+        self.on_playlist_started: Optional[Callable[[], None]] = None
+        self.on_playlist_completed: Optional[Callable[[], None]] = None
         
         # 현재 실행 위치 (플레이리스트 인덱스)
         self.current_index = 0
@@ -195,6 +197,11 @@ class SmartScheduler:
             self.thread = threading.Thread(target=self._run_playlist, daemon=True)
             self.thread.start()
             print("▶️ 플레이리스트 스케줄러 시작됨")
+        if self.on_playlist_started:
+            try:
+                self.on_playlist_started()
+            except Exception as e:
+                print(f"⚠️ [SmartScheduler] 시작 UI 콜백 오류: {e}")
 
     def pause(self):
         """⏸️ 일시정지 (현재 작업 완료 후 대기)"""
@@ -366,10 +373,22 @@ class SmartScheduler:
                 print(f"⏳ 다음 작업 준비 중...")
                 time.sleep(5)  # 5초 대기
         
-        # 플레이리스트 완료
+        # 플레이리스트 완료 — 중지 버튼과 동일하게 대기 상태로 자동 초기화 (다음 지시/타이머 대기)
         if self.current_index >= len(self.tasks):
             print(f"\n🎉 플레이리스트 완료! 총 {len(self.tasks)}개 작업 처리됨")
-            self.running = False
+            with self._state_lock:
+                self.running = False
+                self.paused = False
+                self.current_index = 0
+                for task in self.tasks:
+                    task.reset_for_today()
+                self.save_tasks()
+            print("[Step 1] [SmartScheduler] 모든 작업 완료 — 대기 상태로 자동 초기화 (상태: 성공)")
+            if self.on_playlist_completed:
+                try:
+                    self.on_playlist_completed()
+                except Exception as e:
+                    print(f"⚠️ [SmartScheduler] 완료 UI 콜백 오류: {e}")
 
     def get_status(self) -> Dict[str, Any]:
         """스케줄러 상태 반환"""

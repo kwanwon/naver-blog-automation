@@ -73,23 +73,19 @@ class BandExpert(BaseAIExpert):
             pass
         return pattern
 
-    def _get_gym_identity(self, user_settings):
-        """밴드 전용 종목 인식 및 정체성 부여 (UI 설정 우선)"""
-        # 1. 사용자가 UI에서 설정한 종목이 있는지 먼저 확인 (최우선)
-        gym_sport = user_settings.get('gym_sport', '').strip()
-        
-        if not gym_sport:
-            # 2. 설정이 없는 경우 기존 로직(태그/슬로건 기반 유추) 수행
+    def _get_gym_identity(self, user_settings, topic: str = ""):
+        """밴드 전용 종목 인식 및 정체성 부여 (UI 설정 -> 상호명 -> 태그/슬로건 우선순위)"""
+        resolved_sport = self._resolve_user_sport(topic=topic)
+        if resolved_sport:
+            gym_info = f"{resolved_sport} 전문 교육관"
+        else:
             search_text = f"{user_settings.get('video_tags', '')} {user_settings.get('cafe_first_sentence', '')} {user_settings.get('blog_slogan', '')}"
-            sports_keywords = ['합기도', '태권도', '유도', '검도', '주짓수', '복싱', '킥복싱', '필라테스', '요가', '음악줄넘기', '줄넘기', '크로스핏', '헬스']
-            found_sports = [s for s in sports_keywords if s in search_text]
-            
-            if found_sports:
-                gym_info = " 및 ".join(list(dict.fromkeys(found_sports))[:2]) + " 전문 교육관"
+            inferred = self._extract_sports_from_text(search_text)
+            if inferred:
+                parts = [p.strip() for p in inferred.split(",") if p.strip()][:2]
+                gym_info = " 및 ".join(parts) + " 전문 교육관"
             else:
                 gym_info = "체육 전문 교육관"
-        else:
-            gym_info = f"{gym_sport} 전문 교육관"
             
         return f"\n\n[당신의 정체성]\n- 당신은 {gym_info}의 관장입니다. 오직 본인이 지도하는 종목({gym_info})의 정식 전문 용어만 사용하고 타 종목명이나 타 종목 용어를 혼용하지 마세요."
 
@@ -551,7 +547,7 @@ class BandExpert(BaseAIExpert):
                         continue
                     
                     # [후처리 안정성 필터]
-                    body = self._apply_stability_filter(body, platform)
+                    body = self._apply_stability_filter(body, platform, topic=topic)
                     
                     # 수동/실시간 감지(유형 2) 정제
                     if is_reporter_mode:
@@ -589,7 +585,7 @@ class BandExpert(BaseAIExpert):
         # 모든 모델 실패 시의 Fallback 알맹이 구성
         if is_reporter_mode:
             ident = self._build_reporter_identity()
-            fallback_body = f"{ident['reporter_intro']}\n\n현재 {display_topic} 현장을 전해드립니다. 참여자 모두가 집중하며 활기차게 일정을 이어가고 있습니다.\n\n{ident['reporter_closing']}"
+            fallback_body = f"{ident['band_intro']}\n\n현재 {display_topic} 현장을 전해드립니다. 참여자 모두가 집중하며 활기차게 일정을 이어가고 있습니다.\n\n{ident['band_closing']}"
         elif is_group_a:
             fallback_body = f"오늘 {clean_topic} 프로그램을 차분하게 수련했습니다. 기본 자세와 호흡을 맞추며 성실히 땀 흘리는 의미 있는 시간이었습니다."
         else:

@@ -10,23 +10,19 @@ class CafeExpert(BaseAIExpert):
     def __init__(self, use_dummy=False):
         super().__init__(use_dummy)
 
-    def _get_gym_identity(self, user_settings):
-        """카페 전용 종목 인식 및 정체성 부여 (UI 설정 우선)"""
-        # 1. 사용자가 UI에서 설정한 종목이 있는지 먼저 확인 (최우선)
-        gym_sport = user_settings.get('gym_sport', '').strip()
-        
-        if not gym_sport:
-            # 2. 설정이 없는 경우 기존 로직(태그/슬로건 기반 유추) 수행
+    def _get_gym_identity(self, user_settings, topic: str = ""):
+        """카페 전용 종목 인식 및 정체성 부여 (UI 설정 -> 상호명 -> 태그/슬로건 우선순위)"""
+        resolved_sport = self._resolve_user_sport(topic=topic)
+        if resolved_sport:
+            gym_info = f"{resolved_sport} 전문 교육관"
+        else:
             search_text = f"{user_settings.get('video_tags', '')} {user_settings.get('cafe_first_sentence', '')} {user_settings.get('blog_slogan', '')}"
-            sports_keywords = ['합기도', '태권도', '유도', '검도', '주짓수', '복싱', '킥복싱', '필라테스', '요가', '음악줄넘기', '줄넘기', '크로스핏', '헬스']
-            found_sports = [s for s in sports_keywords if s in search_text]
-            
-            if found_sports:
-                gym_info = " 및 ".join(list(dict.fromkeys(found_sports))[:2]) + " 전문 교육관"
+            inferred = self._extract_sports_from_text(search_text)
+            if inferred:
+                parts = [p.strip() for p in inferred.split(",") if p.strip()][:2]
+                gym_info = " 및 ".join(parts) + " 전문 교육관"
             else:
                 gym_info = "체육 전문 교육관"
-        else:
-            gym_info = f"{gym_sport} 전문 교육관"
             
         return f"\n\n[당신의 정체성]\n- 당신은 {gym_info}의 관장입니다. 오직 본인이 지도하는 종목({gym_info})의 정식 전문 용어만 사용하고 타 종목명이나 타 종목 용어를 혼용하지 마세요."
 
@@ -109,7 +105,7 @@ class CafeExpert(BaseAIExpert):
         current_dt_info = f"현재 날짜: {now_dt.strftime('%Y년 %m월 %d일')}"
         
         user_settings = self._load_user_settings()
-        identity_rules = self._get_gym_identity(user_settings)
+        identity_rules = self._get_gym_identity(user_settings, topic=topic)
         
         # 🟢 1분 홈케어 팁 (블로그와 동일한 40개 순환 로직 도입)
         home_tips = [
@@ -227,7 +223,7 @@ class CafeExpert(BaseAIExpert):
 - **정체성 보호**: 본인이 지도하는 종목 외의 타 무도 종목은 절대 언급하지 마세요.
 
 [공통 시스템 규칙]
-{self._get_common_system_rules('cafe')}
+{self._get_common_system_rules('cafe', topic=topic)}
 """
         # 예약 시각에서 시간(hour) 추출
         target_hour = None
@@ -330,8 +326,8 @@ class CafeExpert(BaseAIExpert):
                             body_content = '\n'.join(lines[i+1:]).strip()
                             break
                     
-                    generated_title = self._apply_sport_terminology_filter(generated_title)
-                    body_content = self._apply_stability_filter(body_content, 'cafe')
+                    generated_title = self._apply_sport_terminology_filter(generated_title, topic=topic)
+                    body_content = self._apply_stability_filter(body_content, 'cafe', topic=topic)
                     body_content = self._cafe_readability_filter(body_content) # 🟢 밴드/카페 전용 가독성 필터 사용
                     self._increment_usage(model_name)
                     self.current_model_index = 0

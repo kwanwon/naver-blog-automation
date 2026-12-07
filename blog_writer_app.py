@@ -6228,7 +6228,7 @@ class BlogWriterApp:
 
 
 
-    def _execute_unified_blog_posting(self, page, topic, content_str, target_folder=None, reservation_time=None, ai_tags=None, title=None, is_detection_mode=False):
+    def _execute_unified_blog_posting(self, page, topic, content_str, target_folder=None, reservation_time=None, ai_tags=None, title=None, is_detection_mode=False, skip_greeting_slogan=False):
         """
         [핵심 통합 파이프라인]
         타이머, 일반, 스케줄 예약, 폴더 감지 4가지 모드가 모두 이 단일 함수를 통해 블로그에 포스팅합니다.
@@ -6264,46 +6264,49 @@ class BlogWriterApp:
 
             content_str = format_content_for_mobile(content_str)
             
-            # --- 2. 첫 문장 및 슬로건 강제 삽입 (통합 파이프라인 단일 처리) ---
-            try:
-                user_settings = self.ai_handler._load_user_settings()
-                if not user_settings:
-                    try:
-                        from utils.path_utils import get_user_settings_path
-                        u_path = get_user_settings_path()
-                        if os.path.exists(u_path):
-                            with open(u_path, 'r', encoding='utf-8') as f:
-                                user_settings = json.load(f)
-                    except Exception:
-                        user_settings = {}
+            # --- 2. 첫 문장 및 슬로건 강제 삽입 (통합 파이프라인 단일 처리 / 기자 모드는 격리 생략) ---
+            if not skip_greeting_slogan:
+                try:
+                    user_settings = self.ai_handler._load_user_settings()
+                    if not user_settings:
+                        try:
+                            from utils.path_utils import get_user_settings_path
+                            u_path = get_user_settings_path()
+                            if os.path.exists(u_path):
+                                with open(u_path, 'r', encoding='utf-8') as f:
+                                    user_settings = json.load(f)
+                        except Exception:
+                            user_settings = {}
 
-                f_sent = user_settings.get('blog_first_sentence', user_settings.get('first_sentence', '')).strip()
-                s_sent = user_settings.get('blog_slogan', user_settings.get('slogan', '')).strip()
-                
-                # 3중 안전 방어: 설정 파일에서 읽지 못한 경우 UI 입력 필드 직접 확인
-                if not f_sent:
-                    f_field = getattr(self, 'blog_first_sentence', None)
-                    if f_field and f_field.value:
-                        f_sent = f_field.value.strip()
-                    else:
-                        f_sent = (self._load_user_setting_individual('blog_first_sentence', '') or '').strip()
-
-                if not s_sent:
-                    s_field = getattr(self, 'blog_slogan', None)
-                    if s_field and s_field.value:
-                        s_sent = s_field.value.strip()
-                    else:
-                        s_sent = (self._load_user_setting_individual('blog_slogan', '') or '').strip()
-
-                if f_sent and f_sent not in content_str:
-                    content_str = f"{f_sent}\n\n{content_str}"
-                    print(f"✅ 블로그 첫 문구 적용 완료: {f_sent[:30]}...")
+                    f_sent = user_settings.get('blog_first_sentence', user_settings.get('first_sentence', '')).strip()
+                    s_sent = user_settings.get('blog_slogan', user_settings.get('slogan', '')).strip()
                     
-                if s_sent and s_sent not in content_str:
-                    content_str = f"{content_str}\n\n{s_sent}"
-                    print(f"✅ 블로그 슬로건 적용 완료: {s_sent[:30]}...")
-            except Exception as e:
-                print(f"⚠️ 첫 문장/슬로건 삽입 중 오류: {e}")
+                    # 3중 안전 방어: 설정 파일에서 읽지 못한 경우 UI 입력 필드 직접 확인
+                    if not f_sent:
+                        f_field = getattr(self, 'blog_first_sentence', None)
+                        if f_field and f_field.value:
+                            f_sent = f_field.value.strip()
+                        else:
+                            f_sent = (self._load_user_setting_individual('blog_first_sentence', '') or '').strip()
+
+                    if not s_sent:
+                        s_field = getattr(self, 'blog_slogan', None)
+                        if s_field and s_field.value:
+                            s_sent = s_field.value.strip()
+                        else:
+                            s_sent = (self._load_user_setting_individual('blog_slogan', '') or '').strip()
+
+                    if f_sent and f_sent not in content_str:
+                        content_str = f"{f_sent}\n\n{content_str}"
+                        print(f"✅ 블로그 첫 문구 적용 완료: {f_sent[:30]}...")
+                        
+                    if s_sent and s_sent not in content_str:
+                        content_str = f"{content_str}\n\n{s_sent}"
+                        print(f"✅ 블로그 슬로건 적용 완료: {s_sent[:30]}...")
+                except Exception as e:
+                    print(f"⚠️ 첫 문장/슬로건 삽입 중 오류: {e}")
+            else:
+                print("[Step 1] [BlogPipeline] 기자 모드 전용 — 일반 첫 문구/슬로건 부착 생략 (상태: 성공)")
             
             final_title = title if title else topic
 
@@ -9914,36 +9917,66 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             disabled=False  # 🆕 항상 활성화
         )
 
+        def _sync_scheduler_running_ui():
+            """플레이리스트 실행 중 UI 상태 동기화 (수동/원격/타이머 시작 공통)"""
+            self.start_session_keep_alive()
+            scheduler_status_text.value = "🎵 플레이리스트 실행 중..."
+            scheduler_status_text.color = ft.Colors.GREEN
+            scheduler_status_bar.visible = True
+            scheduler_status_bar.value = None
+            btn_start.disabled = True
+            btn_start.bgcolor = ft.Colors.GREY_400
+            btn_pause.disabled = False
+            btn_pause.text = "⏸️ 일시정지"
+            btn_pause.bgcolor = ft.Colors.ORANGE_700
+            btn_stop.bgcolor = ft.Colors.RED_700
+            try:
+                update_scheduler_ui()
+                page.update()
+            except Exception as ui_err:
+                print(f"⚠️ [SchedulerUI] 실행 UI 동기화 오류: {ui_err}")
+
+        def _sync_scheduler_completed_ui():
+            """모든 스케줄 완료 시 중지 버튼과 동일하게 대기 상태로 전환 (세션 킵얼라이브 유지)"""
+            if getattr(self.scheduler, 'daily_auto_enabled', False):
+                start_t = getattr(self.scheduler, 'daily_start_time', '07:00')
+                rand_r = getattr(self.scheduler, 'daily_random_range', 15)
+                scheduler_status_text.value = f"✅ 모든 스케줄 완료 — 다음 타이머 대기 중 ({start_t} ±{rand_r}분)"
+            else:
+                scheduler_status_text.value = "✅ 모든 스케줄 완료 — 다음 지시 대기 중"
+            scheduler_status_text.color = ft.Colors.BLUE_700
+            scheduler_status_bar.visible = False
+            scheduler_status_bar.value = 0
+            btn_start.disabled = False
+            btn_start.bgcolor = ft.Colors.GREEN_700
+            btn_pause.disabled = True
+            btn_pause.text = "⏸️ 일시정지"
+            btn_pause.bgcolor = ft.Colors.GREY_400
+            btn_stop.bgcolor = ft.Colors.RED_700
+            try:
+                update_scheduler_ui()
+                page.update()
+            except Exception as ui_err:
+                print(f"⚠️ [SchedulerUI] 완료 UI 동기화 오류: {ui_err}")
+
+        self.scheduler.on_playlist_started = _sync_scheduler_running_ui
+        self.scheduler.on_playlist_completed = _sync_scheduler_completed_ui
+
         # 🎵 플레이리스트 스타일 스케줄러 버튼 함수
         def start_scheduler_click(e):
             """▶️ 플레이리스트 시작 (처음부터)"""
             self.scheduler.start()
+            _sync_scheduler_running_ui()
             
-            # 🔄 세션 유지 시스템도 함께 시작
-            self.start_session_keep_alive()
-            
-            # UI 상태 업데이트
-            scheduler_status_text.value = "🎵 플레이리스트 실행 중..."
-            scheduler_status_text.color = ft.Colors.GREEN
-            scheduler_status_bar.visible = True
-            scheduler_status_bar.value = None  # 애니메이션 프로그레스 바
-            
-            # 버튼 상태 및 색상 업데이트
-            btn_start.disabled = True
-            btn_start.bgcolor = ft.Colors.GREY_400  # 비활성화 색상
-            btn_pause.disabled = False
-            btn_pause.bgcolor = ft.Colors.ORANGE_700  # 활성화 색상
-            # btn_stop은 항상 활성화 유지
-            btn_stop.bgcolor = ft.Colors.RED_700  # 활성화 색상
-            
-            update_scheduler_ui()
-            
-            page.snack_bar = ft.SnackBar(
-                content=ft.Text("▶️ 플레이리스트 시작! 등록된 순서대로 작업을 실행합니다."),
-                bgcolor=ft.Colors.GREEN_700
-            )
-            page.snack_bar.open = True
-            page.update()
+            try:
+                page.snack_bar = ft.SnackBar(
+                    content=ft.Text("▶️ 플레이리스트 시작! 등록된 순서대로 작업을 실행합니다."),
+                    bgcolor=ft.Colors.GREEN_700
+                )
+                page.snack_bar.open = True
+                page.update()
+            except Exception:
+                pass
         
         def pause_scheduler_click(e):
             """⏸️ 일시정지 / ▶️ 재개"""
@@ -9984,7 +10017,10 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 self.scheduler.save_tasks()
                 print("  ✅ 스케줄러 상태 초기화됨")
             
-            self.stop_session_keep_alive()
+            if getattr(self.scheduler, 'daily_auto_enabled', False):
+                print("ℹ️ 매일 자동 시작 활성 중 — 24시간 로그인 세션 유지 계속 가동")
+            else:
+                self.stop_session_keep_alive()
             
             # 🎯 UI 상태 즉시 업데이트
             scheduler_status_text.value = "⏹️ 스케줄러 중지됨 (처음으로 초기화)"
@@ -10495,6 +10531,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             self.scheduler.set_daily_auto_start(enabled, start_time, random_range_val)
             
             if enabled:
+                self.start_session_keep_alive()
                 self.scheduler.start_daily_auto_monitor()
                 daily_status_text.value = f"🟢 활성화됨 (매일 {start_time} ±{random_range_val}분)"
                 daily_status_text.color = ft.Colors.GREEN
@@ -10513,6 +10550,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
         # 앱 재시작 시 저장된 매일 자동 시작 설정 자동 복구
         if saved_daily_enabled:
             try:
+                self.start_session_keep_alive()
                 self.scheduler.set_daily_auto_start(True, saved_daily_time, int(daily_random_range.value))
                 self.scheduler.start_daily_auto_monitor()
             except Exception as ex_daily:

@@ -52,7 +52,7 @@ class BlogExpert(BaseAIExpert):
         
         # 🟢 사용자 맞춤형 페르소나 및 종목 컨텍스트 주입 (범용화 완료)
         dojang_name = user_settings.get('dojang_name', user_settings.get('gym_name', '센터'))
-        user_sports = user_settings.get('gym_sport', '운동')
+        user_sports = self._resolve_user_sport(topic=topic) or '운동'
         
         # 호칭 결정 로직 - 기본적으로 거부감 없는 보편적 전문가/지도자 호칭 부여
         teacher_title = "전문가"
@@ -313,7 +313,7 @@ class BlogExpert(BaseAIExpert):
         # ─────────────────────────────────────────────────────────────────
 
         # 🟢 플랫폼 공통 및 블로그 전용 규칙 로드 (런타임 NameError 방지)
-        external_rules = self._get_common_system_rules('blog')
+        external_rules = self._get_common_system_rules('blog', topic=topic)
         sport_instruction = ""  # 런타임 NameError 방지를 위해 안전하게 정의
         
         # 🟢 [홍보성 vs 정보성 스마트 지침 분기 처리]
@@ -499,7 +499,7 @@ class BlogExpert(BaseAIExpert):
                 event_stage=event_stage,
             )
         elif task_type == 'detection':
-            sport_rules = self._get_sport_terminology_rules()
+            sport_rules = self._get_sport_terminology_rules(topic=topic)
             system_message = f"""당신은 체육관의 생생한 현장 모습과 지도자·시설·프로그램 이야기를 진정성 있고 깔끔하게 소개하는 [현장 기록 전문 에디터]입니다.
 [오늘 정보] {current_dt_info}
 
@@ -612,12 +612,12 @@ class BlogExpert(BaseAIExpert):
 
                 if self._validate_content(content):
                     title, body, tags = self._parse_content(content)
-                    title = self._apply_sport_terminology_filter(title)
+                    title = self._apply_sport_terminology_filter(title, topic=topic)
                     
                     if len(title) > 50:
                         title = title[:47] + "..."
                         
-                    body = self._apply_stability_filter(body, 'blog', style_mode=blog_style_mode)
+                    body = self._apply_stability_filter(body, 'blog', topic=topic, style_mode=blog_style_mode)
                     body = self._apply_blog_readability_filter(body)
                     
                     # ⚠️ [지침 유출 방지 락(Lock)] 지침 대괄호 텍스트 및 맺음말 타이틀 노출 잔재 완전 제거
@@ -628,7 +628,14 @@ class BlogExpert(BaseAIExpert):
                     self._increment_usage(model_name)
                     self.current_model_index = 0
                     
-                    cleaned_tags = [t.strip().replace('#', '') for t in tags if t.strip()]
+                    cleaned_tags = []
+                    for t in tags:
+                        ct = t.strip().replace('#', '')
+                        if not ct:
+                            continue
+                        ct = self._apply_sport_terminology_filter(ct, topic=topic).strip()
+                        if ct and ct not in cleaned_tags:
+                            cleaned_tags.append(ct)
                     
                     return {
                         "title": title,

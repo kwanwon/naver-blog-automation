@@ -424,7 +424,7 @@ class BaseAIExpert:
         return first
 
     def _build_reporter_identity(self) -> dict:
-        """Build localized GYM News AI reporter intro/closing dynamically from user settings."""
+        """Build localized GYM News AI reporter identity and bylines."""
         u_settings = {}
         settings = {}
         try:
@@ -445,11 +445,17 @@ class BaseAIExpert:
             or "체육관"
         )
         prefix = f"{region} " if region else ""
+        reporter_name = "라이온AI 기자"
+        press_label = f"{prefix}GYM뉴스".strip()
         return {
             "region": region,
             "dojang_name": dojang_name,
-            "reporter_intro": f"안녕하세요, {prefix}GYM뉴스 {dojang_name} AI 현장 기자입니다.",
-            "reporter_closing": f"이상 {prefix}GYM뉴스 {dojang_name} AI 기자였습니다.",
+            "reporter_name": reporter_name,
+            "press_label": press_label,
+            "reporter_intro": f"[{press_label} = {reporter_name}]",
+            "band_intro": f"[{press_label} 현장속보 | {reporter_name}]",
+            "reporter_closing": f"이상 {press_label} {reporter_name}였습니다.",
+            "band_closing": f"이상 {reporter_name}였습니다.",
         }
 
     def build_reporter_prompt(
@@ -461,9 +467,13 @@ class BaseAIExpert:
     ) -> tuple:
         """Build system_message and base_prompt for GYM News AI Reporter Mode."""
         ident = self._build_reporter_identity()
-        sport_rules = self._get_sport_terminology_rules()
+        sport_rules = self._get_sport_terminology_rules(topic=topic)
         intro = ident["reporter_intro"]
+        band_intro = ident["band_intro"]
         closing = ident["reporter_closing"]
+        band_closing = ident["band_closing"]
+        press_label = ident["press_label"]
+        reporter_name = ident["reporter_name"]
 
         fact_lines = [f"- 현장 메모/주제: {topic or '체육관 행사 현장'}"]
         if event_type:
@@ -472,31 +482,37 @@ class BaseAIExpert:
             fact_lines.append(f"- 현재 진행 시점: {event_stage}")
         facts_block = "\n".join(fact_lines)
 
-        common_journalism_rules = f"""당신은 체육관 현장 소식을 생생하게 전하는 전담 리포터입니다.
-아래 현장 취재 팩트만 기반으로 신뢰감 있는 현장 보도 기사를 작성하세요.
+        common_journalism_rules = f"""당신은 현장의 핵심 맥락을 꿰뚫고 간결·정확한 문장으로 신뢰를 주는 베테랑 현장 기자 '{reporter_name}'입니다.
+아래 현장 취재 팩트만 기반으로 품격 있는 보도 기사를 작성하세요.
 
 [전달받은 현장 취재 소스 (오직 이 팩트만 근거로 작성)]
 {facts_block}
 
 [기자 모드 절대 수칙 ⭐⭐⭐⭐⭐]
-1. [첫 문장 고정]: 기사 본문의 첫 문장은 반드시 "{intro}" 로 시작하세요.
-2. [허위 사실·지어내기 100% 절대 금지]: 전달받은 취재 소스에 없는 수상 결과(금메달/은메달/입상), 점수, 인원수, 특정 학부모·원생 이름, 예선/결선 여부를 임의로 추측하거나 창작하지 마세요. 확실한 내용만 보도하고 남은 일정은 현장 분위기와 기대감으로 자연스럽게 이어가세요.
-3. [정통 리포터 어조]: 교과서 칼럼 말투, 가정용 홈케어 팁, 상투적 광고 멘트("센터로 오세요", "최선을 다하겠습니다")를 일절 배제하고, 실제 방송·신문 현장 기자처럼 깔끔한 보도 문체(~습니다, ~입니다, ~고 있습니다)를 유지하세요.
-4. [표기 규칙]: 이모지(😊, 🔥 등)와 마크다운 기호(##, **)를 절대 넣지 마세요.
+1. [역피라미드 리드문 원칙]: 상투적인 인사말("안녕하세요... 기자입니다")은 쓰지 마세요. 바이라인 바로 다음 문장부터 육하원칙(누가·언제·어디서·무엇을·왜)에 입각해 오늘 현장의 핵심 뉴스 가치를 2문장 안에 압축 전달하는 힘 있는 리드문으로 시작하세요.
+2. [메모 팩트 완전 반영 및 오타 정제]:
+   - 취재 소스에 포함된 인물(직책·성함), 장소, 단수·규모, 현장 평가·분위기를 빠짐없이 입체적으로 녹여내세요.
+   - 메모 속 명백한 오탈자나 띄어쓰기 오류(예: '심사위워'→'심사위원', '합격예삼'→'합격이 예상되는' 등)는 유능한 기자답게 정확한 표준 한국어로 다듬어 보도하세요.
+   - 단, 메모에 없는 수상 결과(금/은/동메달·우승), 점수, 구체 인원수, 가상의 학부모·지도자 인터뷰 대사는 절대로 창작하지 마세요.
+3. [정통 보도 문체 & 구체적 서술]:
+   - "성공적으로 마무리되었습니다", "뜻깊은 시간이었습니다" 같은 공허한 미사여구 나열과 교과서 칼럼 투, 홈케어 팁, 상업적 홍보 멘트("센터로 오세요", "최선을 다하겠습니다")를 일절 배제하세요.
+   - 육하원칙과 현장 디테일(집중도, 진행 호흡, 심사·훈련의 긴장감 등)이 살아 있는 정통 보도 격식체(~했습니다, ~있습니다, ~전했습니다, ~보였습니다)를 일관되게 유지하세요.
+4. [표기 규칙]: 이모지(😊, 🔥 등)와 마크다운 기호(##, **), 대괄호 말머리 남발을 피하고 깔끔한 기사문 형식을 지키세요.
 {sport_rules}"""
 
         if platform == "band":
             sys_msg = (
                 f"{common_journalism_rules}\n\n"
-                "[밴드 현장 속보 분량 및 구성]\n"
-                "- 분량: 사진·영상을 보기에 부담 없는 **공백 포함 300자 ~ 450자**의 간결한 현장 리포트\n"
-                "- 구성: 첫 문장 인사/소속 -> 현재 진행 상황 핵심 전달 -> 현장 분위기 1문단 -> 다음 소식 예고 또는 현장 멘트\n"
-                "- 번호 소제목(1., 2.) 없이 3~4개의 짧은 문단으로 자연스럽게 작성하세요."
+                "[밴드 현장 속보 규격]\n"
+                f"- 첫 줄 고정 바이라인: {band_intro}\n"
+                "- 분량: 사진·영상을 보기에 부담 없는 **공백 포함 300자 ~ 450자**의 압축 속보\n"
+                "- 구성: 첫 줄 바이라인 -> 핵심 팩트 리드문(1~2문장) -> 현장 분위기·주요 인물/진행 포인트 -> 다음 소식/응원 연결 + 마지막 줄 '{band_closing}'\n"
+                "- 번호 소제목(1., 2.) 없이 3~4개의 짧은 문단으로 군더더기 없이 작성하세요."
             )
             user_msg = (
-                "위 취재 소스를 바탕으로 밴드 학부모님께 전하는 생생한 현장 속보 기사를 작성하세요.\n\n"
+                "위 취재 소스를 바탕으로 밴드 학부모님께 전하는 신뢰감 높은 현장 속보 기사를 작성하세요.\n\n"
                 "[출력 형식]\n"
-                "본문: (첫 문장부터 시작하는 300~450자 기사 본문)\n"
+                f"본문: ({band_intro} 로 시작해 '{band_closing}' 로 끝나는 300~450자 속보 본문)\n"
                 "태그: 본문과 관련된 키워드 5개 (쉼표 구분)"
             )
             return sys_msg, user_msg
@@ -504,133 +520,215 @@ class BaseAIExpert:
         if platform == "cafe":
             sys_msg = (
                 f"{common_journalism_rules}\n\n"
-                "[카페 현장 취재 기사 분량 및 구성]\n"
-                "- 분량: **공백 포함 1,000자 ~ 1,300자**의 충실한 현장 취재 기사\n"
+                "[카페 현장 취재 기사 규격]\n"
+                f"- 첫 줄 고정 바이라인: {intro}\n"
+                "- 분량: **공백 포함 1,000자 ~ 1,300자**의 밀도 높은 현장 취재 기사\n"
                 "- 구성:\n"
-                f"  1) 도입부: {intro} + 오늘 행사의 핵심 개요 (2~3문장)\n"
-                "  2) 1. 현재 진행 상황 (소제목은 순수 텍스트 '1. ...' 형식)\n"
-                "  3) 2. 현장 분위기와 의미 (소제목 '2. ...')\n"
-                f"  4) 마무리: 다음 순서/응원 안내 + 마지막 줄 '{closing}'"
+                f"  1) 리드 문단: {intro} 다음 줄부터 오늘 행사·현장의 핵심 뉴스와 의미를 압축한 2~3문장\n"
+                "  2) 내용 맞춤형 저널리즘 소제목 2~3개: '1. 현재 진행 상황', '2. 현장 분위기와 의미' 같은 뻔한 고정 소제목 대신, 오늘 기사의 실제 핵심 쟁점·현장 포인트를 짚는 생동감 있는 소제목('1. ...', '2. ...' 순수 텍스트)을 직접 달아 서술하세요.\n"
+                f"  3) 클로징: 현장의 여운과 향후 기대감을 간결히 정리한 뒤 마지막 줄에 '{closing}' 작성"
             )
             user_msg = (
-                "위 취재 소스를 바탕으로 네이버 카페에 올릴 현장 취재 기사를 작성하세요.\n\n"
+                "위 취재 소스를 바탕으로 네이버 카페에 게재할 품격 있는 현장 취재 기사를 작성하세요.\n\n"
                 "[출력 형식]\n"
-                "- 첫 번째 줄: 제목: [현장 취재] 기사 제목 (20~35자)\n"
-                "- 두 번째 줄부터: 1,000~1,300자 기사 본문 (제목: 다음 줄부터 바로 첫 문장 시작)"
+                "- 첫 번째 줄: 제목: [현장 취재] 기사 핵심을 살린 뉴스 헤드라인 (20~35자)\n"
+                f"- 두 번째 줄부터: {intro} 로 시작하고 '{closing}' 로 마감하는 1,000~1,300자 본문"
             )
             return sys_msg, user_msg
 
         # platform == 'blog'
         sys_msg = (
             f"{common_journalism_rules}\n\n"
-            "[블로그 현장 취재 기사 분량 및 구성]\n"
-            "- 분량: **공백 포함 1,000자 ~ 1,300자**의 생생한 현장 보도 기사\n"
+            "[블로그 현장 취재 기사 규격]\n"
+            f"- 소속/바이라인: 기사 첫 줄은 반드시 '{intro}' 로 시작하세요.\n"
+            "- 분량: **공백 포함 1,000자 ~ 1,300자**의 깊이 있는 현장 보도 기사\n"
             "- 구성:\n"
-            f"  1) 리드 문단: {intro} + 오늘 현장의 핵심 개요\n"
-            "  2) 1. 현재 진행 상황 (순수 텍스트 소제목 '1. ...' 사용, ## 금지)\n"
-            "  3) 2. 현장 분위기와 참가자들의 모습 (순수 텍스트 소제목 '2. ...' 사용)\n"
-            f"  4) 클로징: 다음 현장 소식 예고 + 마지막 문장 '{closing}'"
+            f"  1) 리드 문단: {intro} 줄바꿈 후 현장의 핵심 육하원칙을 짚는 힘 있는 리드문 2~3문장\n"
+            "  2) 내용 맞춤형 저널리즘 소제목 2~3개: '1. 현재 진행 상황', '2. 현장 분위기와 참가자들의 모습' 같은 기계적 고정 제목은 쓰지 마세요. 오늘 취재 내용의 맥락을 정확히 요약하는 언론 기사 스타일의 소제목('1. ...', '2. ...', ##·** 금지)을 직접 구성하세요.\n"
+            f"  3) 클로징: 현장의 의미·향후 전망을 간결히 짚은 뒤 마지막 문장에 '{closing}' 배치 (일반 블로그 첫인사·슬로건·홈케어 팁 금지)"
         )
         user_msg = (
             "위 취재 소스를 바탕으로 블로그 현장 취재 기사를 작성하세요.\n\n"
             "[출력 형식]\n"
-            "[제목] 현장감이 느껴지는 뉴스 헤드라인 1줄 (예: [현장 취재] ...)\n"
+            "[제목] 현장감과 뉴스 가치가 살아있는 헤드라인 1줄 (예: [현장 취재] ...)\n"
             "[본문]\n"
-            "(1,000~1,300자 현장 기사 본문 — 첫 문장 고정 준수)\n"
+            f"({intro} 로 시작하고 '{closing}' 로 끝나는 1,000~1,300자 현장 기사 본문)\n"
             "[태그]\n"
             "#태그1 #태그2 ... (관련 해시태그 15개)"
         )
         return sys_msg, user_msg
 
-    def _resolve_user_sport(self) -> str:
-        """Resolve configured gym sport from user_settings (fallback self.settings)."""
-        sport = ""
+    _KNOWN_SPORT_KEYWORDS = (
+        "음악줄넘기", "합기도", "태권도", "주짓수", "킥복싱", "무에타이",
+        "크로스핏", "필라테스", "줄넘기", "유도", "검도", "복싱", "요가",
+    )
+
+    def _extract_sports_from_text(self, text: str) -> str:
+        """Extract configured sport names from text (preferring longer names first)."""
+        if not text:
+            return ""
+        found = []
+        for kw in self._KNOWN_SPORT_KEYWORDS:
+            if kw in text:
+                if kw == "줄넘기" and "음악줄넘기" in found:
+                    continue
+                found.append(kw)
+        return ", ".join(found)
+
+    def _resolve_user_sport(self, topic: str = "") -> str:
+        """Resolve gym sport: gym_sport -> gym_profile.sport -> dojang_name/gym_name -> topic (never blog_tags)."""
+        u_settings = {}
         try:
             u_settings = self._load_user_settings() or {}
-            sport = str(u_settings.get("gym_sport", "") or "").strip()
         except Exception:
             pass
-        if not sport:
-            try:
-                sport = str((self.settings or {}).get("gym_sport", "") or "").strip()
-            except Exception:
-                pass
-        return sport
+        app_settings = self.settings or {}
 
-    def _get_sport_terminology_rules(self, sport: str = None) -> str:
+        # 1~2순위: 명시적 gym_sport (user_settings -> settings)
+        for src in (u_settings, app_settings):
+            sport = str(src.get("gym_sport", "") or "").strip()
+            if sport:
+                return sport
+
+        # 3순위: gym_profile.sport (있을 경우)
+        for src in (u_settings, app_settings):
+            gp = src.get("gym_profile")
+            if isinstance(gp, dict):
+                gp_sport = str(gp.get("sport", "") or "").strip()
+                if gp_sport:
+                    return gp_sport
+
+        # 4순위: 도장/체육관 상호명에서 종목 추출 (blog_tags는 타 종목 SEO 태그가 섞일 수 있어 배제)
+        for src in (u_settings, app_settings):
+            name_text = f"{src.get('dojang_name', '')} {src.get('gym_name', '')}".strip()
+            inferred = self._extract_sports_from_text(name_text)
+            if inferred:
+                return inferred
+
+        # 5순위: 상호에도 없을 때만 현재 주제/메모에서 종목 추출
+        if topic:
+            inferred_topic = self._extract_sports_from_text(str(topic))
+            if inferred_topic:
+                return inferred_topic
+
+        return ""
+
+    def _get_sport_terminology_rules(self, sport: str = None, topic: str = "") -> str:
         """Build sport-specific terminology constraints so unrelated martial arts terms are never mixed."""
-        s = (sport if sport is not None else self._resolve_user_sport()).strip()
+        s = (sport if sport is not None else self._resolve_user_sport(topic=topic)).strip()
         if not s:
             return ""
 
-        header = f"\n\n[종목별 전문 용어 엄수 규칙 (설정 종목: {s}) ⭐⭐⭐⭐⭐]"
+        header = f"\n\n[종목별 전문 용어 엄수 규칙 (판별 종목: {s}) ⭐⭐⭐⭐⭐]"
         if "합기도" in s and "태권도" not in s:
             return (
                 f"{header}\n"
-                "- 이 도장은 '합기도' 전문 교육관입니다. 합기도에 존재하지 않는 타 종목 용어를 절대로 섞어 쓰지 마세요.\n"
-                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '태권도'\n"
-                "- [올바른 정식 용어]: '기본 동작'(또는 '형'), '대련', '낙법', '호신술', '술기'"
+                "- 이 도장은 '합기도' 전문 교육관입니다. 타 종목 용어를 절대로 섞어 쓰지 마세요.\n"
+                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '정권지르기', '태권도', '가드', '탑', '서브미션', '롤링', '주짓수', '업어치기', '조르기', '깃뜯기', '유도'\n"
+                "- [올바른 정식 용어]: '낙법'(전방·후방·측방·회전낙법), '권술', '단전호흡', '발차기', '호신술', '대련', '형', '술기', '기계체조', '무기술'(쌍절곤·장봉·단봉 등)"
             )
         if "태권도" in s and "합기도" not in s:
             return (
                 f"{header}\n"
                 "- 이 도장은 '태권도' 전문 교육관입니다. 태권도 정식 용어를 정확히 사용하고 타 종목 용어를 혼용하지 마세요.\n"
-                "- [절대 금지어]: '합기도', '유도', '주짓수', '술기', '대련'(태권도는 '겨루기')\n"
-                "- [올바른 정식 용어]: '품새', '겨루기', '격파', '발차기'"
+                "- [절대 금지어]: '합기도', '단전호흡', '술기', '쌍절곤', '장봉', '대련'(태권도는 '겨루기'), '가드', '탑', '서브미션', '롤링', '주짓수', '업어치기', '조르기', '깃뜯기', '유도'\n"
+                "- [올바른 정식 용어]: '발차기', '품새', '겨루기', '정권지르기', '격파', '기본 동작'"
             )
-        if "유도" in s or "주짓수" in s:
+        if "주짓수" in s and "유도" not in s:
+            return (
+                f"{header}\n"
+                f"- 이 체육관은 '{s}' 전문 교육관입니다. 타 무도 용어를 절대로 혼용하지 마세요.\n"
+                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '정권지르기', '격파', '단전호흡', '쌍절곤', '장봉', '태권도', '합기도', '깃뜯기', '유도'\n"
+                "- [올바른 정식 용어]: '가드', '탑', '패스', '서브미션', '롤링', '스파링', '스윕', '이스케이프'"
+            )
+        if "유도" in s and "주짓수" not in s:
             return (
                 f"{header}\n"
                 f"- 이 도장은 '{s}' 전문 교육관입니다. 타 무도 용어를 절대로 혼용하지 마세요.\n"
-                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '태권도', '합기도'\n"
-                "- [올바른 정식 용어]: '스파링'(자유연습), '낙법', '메치기/굳히기', '기본 동작'"
+                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '정권지르기', '격파', '발차기', '쌍절곤', '태권도', '합기도', '서브미션', '주짓수'\n"
+                "- [올바른 정식 용어]: '업어치기', '조르기', '깃뜯기', '낙법', '메치기', '굳히기', '꺾기', '자유연습'"
+            )
+        if "유도" in s and "주짓수" in s:
+            return (
+                f"{header}\n"
+                f"- 이 교육관은 '{s}' 전문 교육관입니다. 유도와 주짓수의 정식 용어만 사용하고 타 종목 용어를 혼용하지 마세요.\n"
+                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '정권지르기', '격파', '태권도', '합기도'\n"
+                "- [올바른 정식 용어]: '가드', '탑', '서브미션', '롤링', '업어치기', '조르기', '깃뜯기', '낙법', '메치기', '굳히기'"
             )
         if any(k in s for k in ("복싱", "킥복싱", "무에타이")):
             return (
                 f"{header}\n"
                 f"- 이 체육관은 '{s}' 전문 교육관입니다. 타 종목 용어를 절대로 혼용하지 마세요.\n"
-                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '낙법', '태권도', '합기도'\n"
+                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '정권지르기', '낙법', '태권도', '합기도'\n"
                 "- [올바른 정식 용어]: '스파링', '미트 훈련', '샌드백', '쉐도우 복싱'"
             )
         if "검도" in s:
             return (
                 f"{header}\n"
                 "- 이 도장은 '검도' 전문 교육관입니다. 타 종목 용어를 절대로 혼용하지 마세요.\n"
-                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '태권도', '합기도'\n"
+                "- [절대 금지어]: '품새', '기본 품새', '겨루기', '정권지르기', '태권도', '합기도'\n"
                 "- [올바른 정식 용어]: '본(검도형)', '대련', '연격', '머리/손목/허리치기'"
             )
         return (
             f"{header}\n"
-            f"- 이 교육관은 '{s}' 전문 교육관입니다. 오직 '{s}' 정식 용어만 사용하고 '품새', '겨루기' 등 타 종목 전용 용어를 혼용하지 마세요."
+            f"- 이 교육관은 '{s}' 전문 교육관입니다. 오직 '{s}' 정식 용어만 사용하고 '품새', '겨루기', '정권지르기' 등 타 종목 전용 용어를 혼용하지 마세요."
         )
 
-    def _apply_sport_terminology_filter(self, text: str, sport: str = None) -> str:
-        """Deterministically replace forbidden rival-sport terms according to configured gym_sport."""
+    def _apply_sport_terminology_filter(self, text: str, sport: str = None, topic: str = "") -> str:
+        """Deterministically replace forbidden rival-sport terms according to detected gym sport."""
         if not text:
             return text
         import re
 
-        s = (sport if sport is not None else self._resolve_user_sport()).strip()
+        s = (sport if sport is not None else self._resolve_user_sport(topic=topic)).strip()
         if not s:
-            return text
-        # 태권도 전용(합기도 미포함)이면 품새/겨루기를 그대로 유지
-        if "태권도" in s and "합기도" not in s:
             return text
 
         result = text
         if "합기도" in s and "태권도" not in s:
             replacements = [
                 (r'기본\s*품새', '기본 동작'),
-                (r'품새\s*동작', '기본 동작'),
-                (r'품새', '기본 동작'),
+                (r'품새\s*동작', '형 동작'),
+                (r'품새', '형'),
                 (r'겨루기', '대련'),
+                (r'정권\s*지르기', '권술'),
             ]
-        elif any(k in s for k in ("유도", "주짓수", "복싱", "킥복싱", "무에타이")):
+        elif "태권도" in s and "합기도" not in s:
+            replacements = [
+                (r'대련', '겨루기'),
+                (r'술기', '기본 기술'),
+            ]
+        elif "주짓수" in s and "유도" not in s:
+            replacements = [
+                (r'기본\s*품새', '기본 드릴'),
+                (r'품새\s*동작', '기본 드릴'),
+                (r'품새', '기본 드릴'),
+                (r'겨루기', '롤링'),
+                (r'정권\s*지르기', '기본 기술'),
+            ]
+        elif "유도" in s and "주짓수" not in s:
+            replacements = [
+                (r'기본\s*품새', '기본 동작'),
+                (r'품새\s*동작', '본 동작'),
+                (r'품새', '본'),
+                (r'겨루기', '자유연습'),
+                (r'정권\s*지르기', '잡기'),
+            ]
+        elif "유도" in s and "주짓수" in s:
             replacements = [
                 (r'기본\s*품새', '기본 동작'),
                 (r'품새\s*동작', '기본 동작'),
                 (r'품새', '기본 동작'),
                 (r'겨루기', '스파링'),
+                (r'정권\s*지르기', '잡기'),
+            ]
+        elif any(k in s for k in ("복싱", "킥복싱", "무에타이")):
+            replacements = [
+                (r'기본\s*품새', '기본 동작'),
+                (r'품새\s*동작', '기본 동작'),
+                (r'품새', '기본 동작'),
+                (r'겨루기', '스파링'),
+                (r'정권\s*지르기', '스트레이트'),
             ]
         elif "검도" in s:
             replacements = [
@@ -638,6 +736,7 @@ class BaseAIExpert:
                 (r'품새\s*동작', '검도형'),
                 (r'품새', '검도형'),
                 (r'겨루기', '대련'),
+                (r'정권\s*지르기', '찌르기'),
             ]
         else:
             replacements = [
@@ -645,9 +744,10 @@ class BaseAIExpert:
                 (r'품새\s*동작', '기본 동작'),
                 (r'품새', '기본 동작'),
                 (r'겨루기', '대련'),
+                (r'정권\s*지르기', '기본 동작'),
             ]
 
-        josa_map = {
+        josa_to_batchim = {
             "와": "과",
             "를": "을",
             "가": "이",
@@ -655,23 +755,38 @@ class BaseAIExpert:
             "랑": "이랑",
             "로": "으로",
         }
+        josa_to_no_batchim = {v: k for k, v in josa_to_batchim.items()}
 
         for pattern, repl in replacements:
-            repl_batchim = self._has_batchim(repl[-1])
-            def _sub_fn(match, _repl=repl, _has_b=repl_batchim):
+            repl_last = repl[-1]
+            repl_batchim = self._has_batchim(repl_last)
+            is_rieul_batchim = '가' <= repl_last <= '힣' and ((ord(repl_last) - 0xAC00) % 28 == 8)
+
+            def _sub_fn(match, _repl=repl, _has_b=repl_batchim, _is_r=is_rieul_batchim):
                 josa = match.group(1) or ""
-                if _has_b and josa in josa_map:
-                    # 'ㄹ' 받침일 때는 '로' 유지, 그 외 받침은 '으로'
-                    if josa == "로" and ((ord(_repl[-1]) - 0xAC00) % 28 == 8):
+                if not josa:
+                    return _repl
+                if _has_b:
+                    if josa in josa_to_batchim:
+                        if josa == "로" and _is_r:
+                            return _repl + "로"
+                        return _repl + josa_to_batchim[josa]
+                    if josa == "으로" and _is_r:
                         return _repl + "로"
-                    return _repl + josa_map[josa]
+                else:
+                    if josa in josa_to_no_batchim:
+                        return _repl + josa_to_no_batchim[josa]
                 return _repl + josa
 
-            result = re.sub(rf"{pattern}(와|를|가|는|랑|로)?(?=\s|[.,!?~\)\]]|$)", _sub_fn, result)
+            result = re.sub(
+                rf"{pattern}(이랑|으로|와|과|를|을|가|이|는|은|랑|로)?(?=\s|[.,!?~\)\]]|$)",
+                _sub_fn,
+                result,
+            )
             result = re.sub(pattern, repl, result)
         return result
 
-    def _get_common_system_rules(self, platform='blog'):
+    def _get_common_system_rules(self, platform='blog', topic=''):
         common_rules = self._read_rule_file('rules_common.txt')
         if not common_rules:
             common_rules = "[필수 준수 사항]\n1. 결론적으로, 잊지 마세요 등 AI 말투 절대 금지."
@@ -696,7 +811,7 @@ class BaseAIExpert:
         if platform == 'idle':
             combined_rules += "\n\n[소통 전용 지침]\n1. 상대방 본문 키워드 언급 필수.\n2. '안녕하세요', '반갑습니다', '반갑네요' 등 상투적인 첫인사 절대 금지. 바로 본문 내용에 대한 감상으로 시작하세요.\n3. 날씨 언급 절대 금지.\n4. 홍보 멘트 절대 금지."
         else:
-            sport_rules = self._get_sport_terminology_rules()
+            sport_rules = self._get_sport_terminology_rules(topic=topic)
             if sport_rules:
                 combined_rules += sport_rules
         return combined_rules
@@ -922,7 +1037,7 @@ class BaseAIExpert:
 
         # [추가] 종목별 전문 용어 안전 필터 (이웃 소통 제외 — 블로그/밴드/카페에서 타 종목 용어 치환)
         if platform != 'idle':
-            filtered_text = self._apply_sport_terminology_filter(filtered_text)
+            filtered_text = self._apply_sport_terminology_filter(filtered_text, topic=topic)
 
         # [추가] 블로그 전용: 말투 교정 (해요체 모드일 때만 ~다. -> ~요. 교정; 격식체/반반 모드는 원문 보존)
         if platform == 'blog' and style_mode == 'haeyo':
