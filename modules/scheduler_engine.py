@@ -65,6 +65,7 @@ class ScheduledTask:
             "data": self.data,
             "scheduled_time": self.scheduled_time.strftime("%Y-%m-%d %H:%M:%S") if self.scheduled_time else None,
             "is_completed": self.is_completed,
+            "last_run_date": self.last_run_date,
             "last_status": self.last_status
         }
 
@@ -128,6 +129,7 @@ class SmartScheduler:
                         )
                         task.last_status = t.get('last_status', 'ready')
                         task.is_completed = t.get('is_completed', False)
+                        task.last_run_date = t.get('last_run_date')
                         self.tasks.append(task)
             except Exception as e:
                 print(f"Error loading tasks: {e}")
@@ -196,7 +198,11 @@ class SmartScheduler:
                 
             self.thread = threading.Thread(target=self._run_playlist, daemon=True)
             self.thread.start()
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            self._today_started = True
+            self._today_started_date = today_str
             print("▶️ 플레이리스트 스케줄러 시작됨")
+            print(f"[Step 1] [SmartScheduler] 오늘({today_str}) 실행 이력 기록 — 동일 일자 타이머 자동 중복 실행 방지 (상태: 성공)")
         if self.on_playlist_started:
             try:
                 self.on_playlist_started()
@@ -416,6 +422,14 @@ class SmartScheduler:
     # 🆕 매일 자동 초기화 및 시작 기능
     # ============================================
     
+    def _has_run_today(self, today_str: str) -> bool:
+        """오늘 이미 플레이리스트가 1회 실행되었는지 확인 (타이머/수동/포탈 실행 모두 포함)."""
+        if getattr(self, '_today_started', False) and getattr(self, '_today_started_date', None) == today_str:
+            return True
+        if any(getattr(t, 'last_run_date', None) == today_str for t in self.tasks):
+            return True
+        return False
+
     def set_daily_auto_start(self, enabled: bool, start_time: str, random_range: int = 15):
         """매일 자동 시작 설정"""
         self.daily_auto_enabled = enabled
@@ -423,7 +437,7 @@ class SmartScheduler:
         self.daily_random_range = random_range
         
         if enabled:
-            # 🆕 활성화 시점이 이미 시작 시간을 지났다면 오늘분은 건너뛰도록 설정
+            # 🆕 활성화 시점이 이미 시작 시간을 지났거나 오늘 이미 1회 실행했다면 오늘분은 건너뛰도록 설정
             now = datetime.now()
             today_str = now.strftime("%Y-%m-%d")
             
@@ -436,12 +450,14 @@ class SmartScheduler:
                 start_h, start_m = map(int, start_time.split(':'))
                 start_dt = now.replace(hour=start_h, minute=start_m, second=0, microsecond=0)
                 
-                # 만약 지금이 설정된 시간보다 늦다면, 오늘분은 시작한 것으로 간주하여 즉시 실행 방지
-                if now >= start_dt:
+                if now >= start_dt or self._has_run_today(today_str):
                     self._today_started = True
                     self._today_started_date = today_str
                     self._today_random_delay_date = today_str
-                    print(f"   ℹ️ 오늘 시작 시간({start_time})이 이미 지났습니다. 내일부터 정상 작동합니다.")
+                    if self._has_run_today(today_str):
+                        print(f"   ℹ️ 오늘 이미 1회 실행 완료 — 오늘 타이머는 건너뛰고 내일({start_time}) 자동 시작됩니다.")
+                    else:
+                        print(f"   ℹ️ 오늘 시작 시간({start_time})이 이미 지났습니다. 내일부터 정상 작동합니다.")
                 else:
                     self._today_started = False
                     self._today_started_date = None
@@ -483,10 +499,12 @@ class SmartScheduler:
                     print(f"\n🌅 [일일 초기화] 새로운 날짜 감지: {today_str}")
                     self._reset_all_tasks()
                     self._last_reset_date = today_str
+                    self._today_started = False
+                    self._today_started_date = None
                     self.current_index = 0  # 처음부터 다시
                     print(f"✅ [일일 초기화] 모든 작업 초기화 완료")
                 
-                # 2️⃣ 설정된 시간에 자동 시작 (아직 실행 중이 아닐 때만)
+                # 2️⃣ 설정된 시간에 자동 시작 (아직 실행 중이 아니고 오늘 미실행일 때만 1일 1회)
                 if not self.running:
                     # 시작 시간 파싱
                     start_h, start_m = map(int, self.daily_start_time.split(':'))
@@ -501,13 +519,12 @@ class SmartScheduler:
                     
                     actual_start = start_dt + timedelta(minutes=self._today_random_delay)
                     
-                    # 시작 시간이 지났고 오늘 아직 시작 안 했으면 시작
-                    if now >= actual_start:
-                        if not hasattr(self, '_today_started') or self._today_started_date != today_str:
-                            print(f"\n🚀 [일일 자동] 플레이리스트 자동 시작!")
-                            self.start()
-                            self._today_started = True
-                            self._today_started_date = today_str
+                    # 시작 시간이 지났고 오늘 아직 시작 안 했으면 시작 (1일 1회 엄수)
+                    if now >= actual_start and not self._has_run_today(today_str):
+                        print(f"\n🚀 [일일 자동] 플레이리스트 자동 시작!")
+                        self.start()
+                        self._today_started = True
+                        self._today_started_date = today_str
             
             except Exception as e:
                 print(f"⚠️ 일일 자동 시작 감시 오류: {e}")

@@ -1,6 +1,7 @@
 import os
 import requests
 import random
+from datetime import datetime
 from PIL import Image, ImageEnhance
 import urllib.parse
 
@@ -153,6 +154,8 @@ class ImageHandler:
                 valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
                 files = []
                 for f in os.listdir(image_paths):
+                    if f.startswith("."):
+                        continue
                     full_path = os.path.join(image_paths, f)
                     if os.path.isfile(full_path):
                         ext = os.path.splitext(f)[1].lower()
@@ -235,19 +238,21 @@ class ImageHandler:
                 # 1. Open background image
                 bg_im = Image.open(img_path).convert("RGBA")
                 
-                # 2. Make subtle changes (Micro-rotation, slight cropping, contrast boost)
-                # Rotate 1 to 3 degrees randomly
-                angle = random.choice([-2, -1, 1, 2])
+                # 2. Make subtle continuous changes (Micro-rotation, random crop, micro color jitter)
+                angle = random.choice([-1, 1]) * round(random.uniform(0.6, 2.2), 2)
                 bg_im = bg_im.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
                 
-                # Crop slightly to eliminate black background borders from rotation
+                # Crop slightly to eliminate rotation borders and create subtle dimension variance
                 w, h = bg_im.size
-                border = int(min(w, h) * 0.03) # 3% border crop
-                bg_im = bg_im.crop((border, border, w - border, h - border))
+                crop_ratio = random.uniform(0.028, 0.042)
+                border = max(1, int(min(w, h) * crop_ratio))
+                if w > border * 2 and h > border * 2:
+                    bg_im = bg_im.crop((border, border, w - border, h - border))
                 
-                # Subtle brightness/contrast enhancement (randomized 1~3%)
-                contrast = ImageEnhance.Contrast(bg_im)
-                bg_im = contrast.enhance(random.choice([0.98, 1.02, 1.03]))
+                # Subtle continuous contrast / brightness / color adjustment (±3%)
+                bg_im = ImageEnhance.Contrast(bg_im).enhance(round(random.uniform(0.97, 1.03), 3))
+                bg_im = ImageEnhance.Brightness(bg_im).enhance(round(random.uniform(0.97, 1.03), 3))
+                bg_im = ImageEnhance.Color(bg_im).enhance(round(random.uniform(0.97, 1.03), 3))
                 
                 # 3. Apply Watermark Logo (Bottom Right)
                 if logo_im:
@@ -292,72 +297,20 @@ class ImageHandler:
                     bg_im = Image.alpha_composite(bg_im, watermark_layer)
                     print(f"[Step 3] [ImageHandler] 워터마크 {int(watermark_percent*100)}% 동적 리사이징 및 3% 동적 여백 합성 적용 (상태: 성공)")
                 
-                # 4. Save processed image as JPEG to matches blog compatibility
+                # 4. Save processed image as JPEG with randomized quality & native GPS/DateTime EXIF
                 final_im = bg_im.convert("RGB")
                 out_filename = f"processed_{idx}_{random.randint(100,999)}.jpg"
                 out_path = os.path.join(self.processed_dir, out_filename)
                 
-                # 🌟 [GPS 메타데이터(EXIF) 주입 로직 시작] 🌟
-                exif_bytes = b""
                 gym_gps = user_settings.get("gym_gps_coords", "").strip()
-                if gym_gps:
-                    try:
-                        import piexif
-                    except ImportError:
-                        print(f"[Warning] [ImageHandler] 'piexif' 패키지가 없습니다. 자동 설치를 시도합니다...")
-                        try:
-                            import subprocess, sys
-                            if getattr(sys, 'frozen', False):
-                                print("[Warning] 빌드된 앱에서는 pip install을 실행할 수 없습니다. piexif 기능을 건너뜁니다.")
-                                piexif = None
-                            else:
-                                subprocess.check_call([sys.executable, "-m", "pip", "install", "piexif"])
-                                import piexif
-                        except Exception as e:
-                            print(f"[Warning] [ImageHandler] 'piexif' 자동 설치 실패: {e}")
-                            piexif = None
-                    
-                    if piexif is not None:
-                        try:
-                            lat_str, lng_str = gym_gps.replace(" ", "").split(",")
-                            target_lat = float(lat_str)
-                            target_lng = float(lng_str)
-                            
-                            # 위도/경도를 도/분/초 형태로 변환 (piexif 형식)
-                            def to_deg(value, loc):
-                                if value < 0:
-                                    loc_value = loc[0]
-                                    value = -value
-                                else:
-                                    loc_value = loc[1]
-                                d = int(value)
-                                m = int((value - d) * 60)
-                                s = round((value - d - m/60) * 3600 * 100)
-                                return ((d, 1), (m, 1), (s, 100)), loc_value
+                exif_bytes = self._build_exif_bytes(gym_gps)
+                jpeg_quality = random.randint(88, 94)
 
-                            lat_deg, lat_ref = to_deg(target_lat, ["S", "N"])
-                            lng_deg, lng_ref = to_deg(target_lng, ["W", "E"])
-
-                            gps_ifd = {
-                                piexif.GPSIFD.GPSLatitudeRef: lat_ref,
-                                piexif.GPSIFD.GPSLatitude: lat_deg,
-                                piexif.GPSIFD.GPSLongitudeRef: lng_ref,
-                                piexif.GPSIFD.GPSLongitude: lng_deg,
-                                piexif.GPSIFD.GPSAltitudeRef: 0,
-                                piexif.GPSIFD.GPSAltitude: (50, 1) # 임의의 고도 50m
-                            }
-                            
-                            exif_dict = {"GPS": gps_ifd}
-                            exif_bytes = piexif.dump(exif_dict)
-                            print(f"[Step 4] [ImageHandler] 설정된 사용자 GPS 메타데이터({gym_gps}) 생성 성공")
-                        except Exception as e:
-                            print(f"[Warning] [ImageHandler] GPS EXIF 생성 중 오류 발생: {e}")
-
-                # Safe save with quality 90+ and EXIF data if available
+                # Safe save with randomized quality and EXIF metadata
                 if exif_bytes:
-                    final_im.save(out_path, "JPEG", quality=92, exif=exif_bytes)
+                    final_im.save(out_path, "JPEG", quality=jpeg_quality, exif=exif_bytes)
                 else:
-                    final_im.save(out_path, "JPEG", quality=92)
+                    final_im.save(out_path, "JPEG", quality=jpeg_quality)
                     
                 processed_paths.append(out_path)
                 print(f"[Step] [ImageHandler] Processed image saved: {out_filename}")
@@ -374,6 +327,85 @@ class ImageHandler:
                     pass
                     
         return self.processed_dir
+
+    def _build_exif_bytes(self, gym_gps: str = "") -> bytes:
+        """Build JPEG EXIF bytes (DateTime + optional GPS) using piexif if present or native Pillow fallback."""
+        now_str = datetime.now().strftime("%Y:%m:%d %H:%M:%S")
+        target_lat = None
+        target_lng = None
+        if gym_gps:
+            try:
+                lat_str, lng_str = gym_gps.replace(" ", "").split(",")
+                target_lat = float(lat_str)
+                target_lng = float(lng_str)
+            except Exception as e:
+                print(f"[Warning] [ImageHandler] GPS 좌표 파싱 오류({gym_gps}): {e}")
+
+        # 1순위: piexif가 설치된 환경이면 piexif로 직렬화 (빌드 앱에서 pip install 시도 금지)
+        try:
+            import piexif
+        except ImportError:
+            piexif = None
+
+        if piexif is not None:
+            try:
+                exif_dict = {
+                    "0th": {piexif.ImageIFD.DateTime: now_str.encode("ascii")},
+                    "Exif": {piexif.ExifIFD.DateTimeOriginal: now_str.encode("ascii")},
+                }
+                if target_lat is not None and target_lng is not None:
+                    def to_deg(value, loc):
+                        loc_value = loc[0] if value < 0 else loc[1]
+                        value = abs(value)
+                        d = int(value)
+                        m = int((value - d) * 60)
+                        s = round((value - d - m / 60) * 3600 * 100)
+                        return ((d, 1), (m, 1), (s, 100)), loc_value
+
+                    lat_deg, lat_ref = to_deg(target_lat, ["S", "N"])
+                    lng_deg, lng_ref = to_deg(target_lng, ["W", "E"])
+                    exif_dict["GPS"] = {
+                        piexif.GPSIFD.GPSLatitudeRef: lat_ref,
+                        piexif.GPSIFD.GPSLatitude: lat_deg,
+                        piexif.GPSIFD.GPSLongitudeRef: lng_ref,
+                        piexif.GPSIFD.GPSLongitude: lng_deg,
+                        piexif.GPSIFD.GPSAltitudeRef: 0,
+                        piexif.GPSIFD.GPSAltitude: (50, 1),
+                    }
+                    print(f"[Step 4] [ImageHandler] GPS+촬영일시 EXIF 생성 성공 (piexif, {gym_gps})")
+                return piexif.dump(exif_dict)
+            except Exception as e:
+                print(f"[Warning] [ImageHandler] piexif EXIF 생성 오류 — Pillow 네이티브로 전환: {e}")
+
+        # 2순위: Pillow 네이티브 EXIF (piexif 없는 빌드 앱 포함 100% 동작)
+        try:
+            exif = Image.Exif()
+            exif[306] = now_str     # DateTime
+            exif[36867] = now_str   # DateTimeOriginal
+            if target_lat is not None and target_lng is not None:
+                def to_dms_floats(value, loc):
+                    loc_value = loc[0] if value < 0 else loc[1]
+                    value = abs(value)
+                    d = int(value)
+                    m = int((value - d) * 60)
+                    s = round((value - d - m / 60.0) * 3600.0, 2)
+                    return (float(d), float(m), s), loc_value
+
+                lat_deg, lat_ref = to_dms_floats(target_lat, ["S", "N"])
+                lng_deg, lng_ref = to_dms_floats(target_lng, ["W", "E"])
+                exif[0x8825] = {
+                    1: lat_ref,
+                    2: lat_deg,
+                    3: lng_ref,
+                    4: lng_deg,
+                    5: 0,
+                    6: 50.0,
+                }
+                print(f"[Step 4] [ImageHandler] GPS+촬영일시 EXIF 생성 성공 (Pillow 네이티브, {gym_gps})")
+            return exif.tobytes()
+        except Exception as e:
+            print(f"[Warning] [ImageHandler] Pillow 네이티브 EXIF 생성 오류: {e}")
+            return b""
 
     def cleanup(self):
         """
