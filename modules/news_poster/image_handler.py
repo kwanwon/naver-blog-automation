@@ -7,11 +7,23 @@ import urllib.parse
 
 class ImageHandler:
     def __init__(self, pexels_key=None):
-        self.pexels_key = pexels_key
-        # Default directories
+        if isinstance(pexels_key, dict):
+            self.settings = pexels_key
+            self.pexels_key = pexels_key.get("pexels_key")
+        else:
+            self.settings = None
+            self.pexels_key = pexels_key
+
+        # Use writable AppData temp directory so packaged Mac (/Applications) and Windows (Program Files) never fail
         self.base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        self.temp_dir = os.path.join(self.base_dir, "modules", "news_poster", "temp_images")
-        self.processed_dir = os.path.join(self.base_dir, "modules", "news_poster", "processed_images")
+        try:
+            from utils.path_utils import get_app_data_dir
+            app_temp_root = os.path.join(get_app_data_dir(), "temp")
+            self.temp_dir = os.path.join(app_temp_root, "news_poster_temp")
+            self.processed_dir = os.path.join(app_temp_root, "news_poster_processed")
+        except Exception:
+            self.temp_dir = os.path.join(self.base_dir, "modules", "news_poster", "temp_images")
+            self.processed_dir = os.path.join(self.base_dir, "modules", "news_poster", "processed_images")
 
         os.makedirs(self.temp_dir, exist_ok=True)
         os.makedirs(self.processed_dir, exist_ok=True)
@@ -182,45 +194,56 @@ class ImageHandler:
         import sys
         
         user_settings = {}
-        settings_path = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-ide", "config", "user_settings.txt") # Using standard app data path or checking multiple
-        
-        # Determine base dir depending on execution context to find user_settings.txt
+        settings_path = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-ide", "config", "user_settings.txt")
+
         try:
-            from utils.path_utils import get_app_data_dir
-            app_data_dir = get_app_data_dir()
-            settings_path = os.path.join(app_data_dir, 'config', 'user_settings.txt')
-        except:
-            # Fallback path if get_app_data_dir fails
+            from utils.path_utils import get_user_settings_path, get_app_data_dir
+            u_path = get_user_settings_path()
+            settings_path = u_path if os.path.exists(u_path) else os.path.join(get_app_data_dir(), 'config', 'user_settings.txt')
+        except Exception:
             pass
-            
+
         if os.path.exists(settings_path):
             try:
                 with open(settings_path, 'r', encoding='utf-8') as f:
                     user_settings = json.load(f)
-            except:
+            except Exception:
                 pass
-                
+
+        def _resolve_existing_path(raw_path: str):
+            if not raw_path:
+                return None
+            for cand in (raw_path, unicodedata.normalize('NFC', raw_path), unicodedata.normalize('NFD', raw_path)):
+                if cand and os.path.exists(cand):
+                    return cand
+            return None
+
         user_watermark_path = user_settings.get("watermark_path", "")
-        if user_watermark_path and os.path.exists(user_watermark_path):
-            logo_path = unicodedata.normalize('NFC', user_watermark_path)
-        elif logo_path:
-            logo_path = unicodedata.normalize('NFC', logo_path)
-            
-        if not logo_path or not os.path.exists(logo_path):
-            # Check Desktop/체육관엠블럼
-            desktop_logo_dir = os.path.join(os.path.expanduser("~"), "Desktop", "체육관엠블럼")
-            desktop_logo_dir = unicodedata.normalize('NFC', desktop_logo_dir)
-            possible_logos = ["엠블럼.png", "라이온체육관(all).png", "사자만.png"]
-            possible_logos = [unicodedata.normalize('NFC', p) for p in possible_logos]
-            
+        resolved_user_wm = _resolve_existing_path(user_watermark_path)
+        resolved_arg_wm = _resolve_existing_path(logo_path)
+        logo_path = resolved_user_wm or resolved_arg_wm
+
+        if not logo_path:
+            # Check Desktop/엠블럼 first, then legacy Desktop/체육관엠블럼 (NFC/NFD safe)
+            desktop_dirs = [
+                os.path.join(os.path.expanduser("~"), "Desktop", "엠블럼"),
+                os.path.join(os.path.expanduser("~"), "Desktop", "체육관엠블럼"),
+            ]
+            possible_logos = ["라이온 마크.png", "엠블럼.png", "라이온체육관(all).png", "사자만.png"]
+
             resolved_logo = None
-            if os.path.exists(desktop_logo_dir):
+            for d_raw in desktop_dirs:
+                d_path = _resolve_existing_path(d_raw)
+                if not d_path:
+                    continue
                 for p_logo in possible_logos:
-                    check_path = os.path.join(desktop_logo_dir, p_logo)
-                    if os.path.exists(check_path):
-                        resolved_logo = check_path
+                    hit = _resolve_existing_path(os.path.join(d_path, p_logo))
+                    if hit:
+                        resolved_logo = hit
                         break
-            
+                if resolved_logo:
+                    break
+
             logo_path = resolved_logo
             
         processed_paths = []

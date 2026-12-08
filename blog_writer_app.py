@@ -753,7 +753,7 @@ class BlogWriterApp:
                 driver = self.get_or_create_driver()
                 naver_id = self.settings.get('naver_id', '')
                 
-                # [리팩토링] 통합 파이프라인 호출 (격리된 폴더 전달)
+                # [리팩토링] 통합 파이프라인 호출 (격리된 폴더 전달 — 현장 사진 감지 모드)
                 success = self._execute_unified_blog_posting(
                     page=self.page_ref,
                     topic=title,
@@ -762,7 +762,8 @@ class BlogWriterApp:
                     reservation_time=None,
                     ai_tags=result.get('tags', []),
                     title=title,
-                    is_detection_mode=False  # 사용자 요청 반영: 감지 모드에서도 이미지 처리(EXIF 제거, GPS 주입) 수행
+                    is_detection_mode=False,  # 사용자 요청 반영: 감지 모드에서도 이미지 처리(EXIF 제거, GPS 주입) 수행
+                    is_field_post=True,
                 )
                 
                 if success:
@@ -3034,17 +3035,9 @@ class BlogWriterApp:
                         # (통합 파이프라인 _execute_unified_blog_posting에서 포스팅 직전에 기계적으로 일괄 삽입하도록 위임함)
 
                         
-                        # 2. 기존 브라우저 사용 또는 생성
-                        driver = self.get_or_create_driver()
-                        
-                        # 3. NaverBlogAutomation 사용하여 포스트 작성 (단일 포스팅과 동일하게)
-                        from naver_blog_auto import NaverBlogAutomation
-                        from naver_blog_post_finisher import NaverBlogPostFinisher
-                        
                         # --- Phase 2: 이미지 삽입 모드 처리 (스케줄러 전용 - 드라이브 감지와 독립) ---
                         image_mode = self.blog_image_mode_dropdown.value
                         custom_images_folder = None
-                        images_available = False
                         
                         if image_mode == "off":
                             print("    🚫 블로그 예약 이미지 모드: 사용 안함")
@@ -3054,51 +3047,8 @@ class BlogWriterApp:
                                 folder_path = self.get_smart_image_folder(topic)
                                 if folder_path and os.path.exists(folder_path):
                                     custom_images_folder = folder_path
-                                    images_available = True
                             except: pass
 
-                        # 자동화 인스턴스 생성
-                        blog_auto = NaverBlogAutomation(
-                            auto_mode=images_available,
-                            image_insert_mode=self.settings.get('blog_image_position', 'random'),
-                            use_stickers=False,
-                            custom_images_folder=custom_images_folder,
-                            naver_id=self.settings.get('naver_id', ''),
-                            media_position=self.settings.get('blog_media_position', 'middle'),
-                            media_order=self.settings.get('blog_media_order', 'image_first')
-                        )
-                        
-                        # 기본 디렉토리 및 설정
-                        blog_auto.base_dir = self.user_data_dir
-                        blog_auto.settings = blog_auto.load_settings()
-                        blog_auto.driver = driver  # 기존 드라이버 재사용
-                        
-                        # 이미지 삽입 핸들러 수동 초기화
-                        if images_available and blog_auto.driver:
-                            print("    🖼️ 이미지 삽입 핸들러 초기화 중...")
-                            from naver_blog_auto_image import NaverBlogImageInserter
-                            
-                            fallback_folder = custom_images_folder if custom_images_folder else getattr(blog_auto, 'default_images_folder', None)
-                            blog_auto.image_inserter = NaverBlogImageInserter(
-                                driver=blog_auto.driver,
-                                images_folder=getattr(blog_auto, 'images_folder', None),
-                                insert_mode=blog_auto.image_insert_mode,
-                                fallback_folder=fallback_folder
-                            )
-                            blog_auto.image_inserter.media_position = self.settings.get('blog_media_position', 'middle')
-                            blog_auto.image_inserter.media_order = self.settings.get('blog_media_order', 'image_first')
-                            print("    ✅ 이미지 삽입 핸들러 초기화 완료")
-                        else:
-                            blog_auto.image_inserter = None
-                        
-                        # 블로그 에디터 URL용 네이버 ID 안전 추출
-                        naver_id = self._resolve_naver_blog_id(driver)
-                        if naver_id:
-                            print(f"    📌 블로그 ID 확인: {naver_id}")
-                        else:
-                            print(f"    ❌ 네이버 블로그 ID를 찾을 수 없습니다.")
-                            continue
-                        
                         # 제목, 본문, 태그 준비
                         title = result.get('title', topic)
                         content = result.get('content', '')
@@ -3109,7 +3059,7 @@ class BlogWriterApp:
                         # 예약 모드: res_time 을 reservation_time 파라미터로 전달
                         success = self._execute_unified_blog_posting(
                             page=self.page_ref,
-                            topic=title,
+                            topic=topic,
                             content_str=content,
                             target_folder=custom_images_folder,
                             reservation_time=res_time,
@@ -3193,34 +3143,29 @@ class BlogWriterApp:
                 reservation_time = task.data.get('reservation_time') if task.data else None
                 
                 if reservation_time:
-                    # 예약 발행 모드
+                    # 예약 발행 모드 (통합 파이프라인 단일 처리로 예약 시간 주입 및 카테고리 선택 일원화)
                     print(f"📝 [블로그 예약 포스팅] 시작: 예약 시간 {reservation_time}")
-                    
-                    from naver_blog_auto import NaverBlogAutomation
-                    from naver_blog_post_finisher import NaverBlogPostFinisher
-                    
+
                     try:
-                        # 주제 및 내용 생성
                         topic = self.select_sequential_topic('blog') or "일상 이야기"
-                        # 🟢 시간대 자동 판별: 예약 시간 기준
                         blog_task_type = self._get_time_based_task_type(reservation_time)
                         print(f"    📊 시간대 판별: {reservation_time} → {blog_task_type}")
-                        result = self.ai_handler.generate_platform_content(topic, platform='blog', task_type=blog_task_type, target_time=reservation_time)
-                        
+                        result = self.ai_handler.generate_platform_content(
+                            topic,
+                            platform='blog',
+                            task_type=blog_task_type,
+                            target_time=reservation_time,
+                        )
+
                         if not result or not result.get('content'):
                             print(f"    ❌ 내용 생성 실패")
                             task.last_status = 'failed'
                             return
-                            
-                        # [수정] 네이버 블로그 전용 첫 문장 및 슬로건 강제 삽입 로직 제거 (gpt_handler에서 처리)
+
                         content_str = result.get('content', '')
-                        result['content'] = content_str
-                        
-                        driver = self.get_or_create_driver()
-                        
-                        # 이미지 폴더 선택 (스마트 매칭 적용)
+                        title = result.get('title', topic)
+
                         custom_images_folder = None
-                        images_available = False
                         try:
                             folder_path = self.get_smart_image_folder(topic)
                             if folder_path and os.path.exists(folder_path):
@@ -3228,117 +3173,32 @@ class BlogWriterApp:
                                 files = [f for f in os.listdir(folder_path) if os.path.splitext(f)[1].lower() in valid_exts]
                                 if files:
                                     custom_images_folder = folder_path
-                                    images_available = True
                                     print(f"    🖼️ 이미지 폴더 (스마트 매칭): {folder_path}")
                         except Exception as img_err:
                             print(f"    ⚠️ 이미지 폴더 오류: {img_err}")
-                        
-                        # 🆕 네이버 ID 설정 가져오기
-                        naver_id = self.settings.get('naver_id', '')
 
-                        # 블로그 자동화 객체 생성
-                        blog_auto = NaverBlogAutomation(
-                            auto_mode=images_available,
-                            image_insert_mode=self.settings.get('blog_image_position', 'random'),
-                            use_stickers=False,
-                            custom_images_folder=custom_images_folder,
-                            naver_id=naver_id,
-                            media_position=self.settings.get('blog_media_position', 'middle'),
-                            media_order=self.settings.get('blog_media_order', 'image_first')
+                        success = self._execute_unified_blog_posting(
+                            page=self.page_ref,
+                            topic=topic,
+                            content_str=content_str,
+                            target_folder=custom_images_folder,
+                            reservation_time=reservation_time,
+                            ai_tags=result.get('tags', []),
+                            title=title,
                         )
-                        
-                        blog_auto.base_dir = self.user_data_dir
-                        blog_auto.settings = blog_auto.load_settings()
-                        blog_auto.driver = driver
-                        
-                        # 이미지 핸들러 초기화
-                        if images_available:
-                            from naver_blog_auto_image import NaverBlogImageInserter
-                            fallback_folder = custom_images_folder if custom_images_folder else getattr(blog_auto, 'default_images_folder', None)
-                            blog_auto.image_inserter = NaverBlogImageInserter(
-                                driver=blog_auto.driver,
-                                images_folder=getattr(blog_auto, 'images_folder', None),
-                                insert_mode=blog_auto.image_insert_mode,
-                                fallback_folder=fallback_folder
-                            )
-                            blog_auto.image_inserter.media_position = self.settings.get('blog_media_position', 'middle')
-                            blog_auto.image_inserter.media_order = self.settings.get('blog_media_order', 'image_first')
-                        else:
-                            blog_auto.image_inserter = None
-                        
-                        # 네이버 ID 안전 확인
-                        naver_id = self._resolve_naver_blog_id(driver)
-                        if not naver_id:
-                            print(f"    ❌ 네이버 블로그 ID를 찾을 수 없습니다.")
-                            task.last_status = 'failed'
-                            return
-                        
-                        # 제목, 본문, 태그 준비
-                        title = result.get('title', topic)
-                        content = result.get('content', '')
-                        ai_tags = result.get('tags', [])
-                        if isinstance(ai_tags, str):
-                            ai_tags = [t.strip() for t in ai_tags.split(',') if t.strip()]
-                        user_tags = []
-                        try:
-                            user_tags_str = self.settings.get('blog_tags', '')
-                            if user_tags_str:
-                                user_tags = [tag.strip() for tag in user_tags_str.split(',') if tag.strip()]
-                        except:
-                            pass
-                        
-                        seen_tags = set()
-                        merged_tags = []
-                        for t in user_tags[:15]:
-                            if t and t not in seen_tags:
-                                merged_tags.append(t)
-                                seen_tags.add(t)
-                        for t in ai_tags[:15]:
-                            if t and t not in seen_tags and len(merged_tags) < 30:
-                                merged_tags.append(t)
-                                seen_tags.add(t)
-                        tags = merged_tags
-                        
-                        # 글 작성 (write_post가 푸터+태그 처리)
-                        # 예약 모드: 최종 발행 버튼 클릭 스킵 (나중에 예약 설정 후 발행)
-                        blog_auto.skip_final_publish = True  # 예약 모드 플래그 설정
-                        success = blog_auto.write_post(title, content, tags)
-                        if not success:
-                            print(f"    ❌ 글 작성 실패")
-                            task.last_status = 'failed'
-                            return
-                        
-                        print(f"    ✅ 글 작성 완료")
-                        
-                        # 6. 자동 발행 설정 확인 후 즉시 발행 또는 대기
-                        finisher = NaverBlogPostFinisher(driver, self.settings)
-                        auto_publish = self.settings.get('blog_auto_publish', True)
-                        publish_success = False
-                        reservation_success = True
-                        
-                        if auto_publish:
-                            publish_success = finisher.click_final_publish_button(is_reservation=False)
-                            if publish_success:
-                                print(f"    ✅ 블로그 자동 발행 성공")
-                                task.last_status = 'success'
-                            else:
-                                print(f"    ❌ 발행 버튼 클릭 실패")
-                                task.last_status = 'failed'
-                        else:
-                            print("    ⏸️ '자동 발행'이 꺼져 있어 수동 발행을 위해 대기합니다.")
-                            task.last_status = 'success'
-                            publish_success = True
-                        
-                        # 로그 기록
+                        publish_success = bool(success)
+                        reservation_success = bool(success)
+                        task.last_status = 'success' if success else 'failed'
+
                         self.add_model_usage_log(
                             topic=topic,
                             model=result.get('model', 'gpt-4o-mini'),
-                            status="성공" if (reservation_success and publish_success) else "실패",
+                            status="성공" if success else "실패",
                             reason=f"블로그 예약({reservation_time})",
                             target="네이버 블로그",
                             duration_sec=0
                         )
-                        
+
                     except Exception as e:
                         print(f"    ❌ 블로그 예약 중 오류: {e}")
                         import traceback
@@ -3355,7 +3215,9 @@ class BlogWriterApp:
                  start_time = time.time()
                  times = task.data.get('times', [])
                  types = task.data.get('types', ['regular'] * len(times))  # 유형 목록 (기본값: regular)
-                 band_url = self.settings.get('band_url', '') or task.data.get('band_url', '')
+                 # Prefer task-specific band_url so scheduled AI posts stay isolated from app_settings parent Band
+                 band_url = (task.data.get('band_url') or '').strip() or (self.settings.get('band_url') or '').strip()
+                 print(f"[Step 1] [BandScheduler] 대상 밴드 URL 결정 (상태: 성공) -> {band_url}")
                  
                  print(f"📦 [밴드 일괄 예약] 시작: 총 {len(times)}건 ({', '.join(times)})")
                  
@@ -3501,7 +3363,9 @@ class BlogWriterApp:
                 # 밴드 포스팅 (단일)
                 start_time = time.time()
                 band_auto = NaverBandAutomation(self.get_or_create_driver())
-                band_url = self.settings.get('band_url', '') or task.data.get('band_url', '')
+                # Prefer task-specific band_url so scheduled AI posts stay isolated from app_settings parent Band
+                band_url = (task.data.get('band_url') or '').strip() or (self.settings.get('band_url') or '').strip()
+                print(f"[Step 1] [BandScheduler] 단일 밴드 대상 URL 결정 (상태: 성공) -> {band_url}")
                 
                 # 예약 시간 확인 및 delta_days/task_type 계산
                 reservation_time = task.data.get('reservation_time')
@@ -3824,23 +3688,38 @@ class BlogWriterApp:
             time.sleep(60)
 
     def _resolve_naver_blog_id(self, driver=None) -> str:
-        """Resolve real Naver blog ID safely without falling back to 'MyBlog.naver' or login URLs."""
+        """Resolve real Naver blog ID safely without falling back to 'MyBlog.naver', login URLs, or trailing tokens."""
         import re
         def _clean_candidate(val: str) -> str:
             s = str(val or "").strip()
             if not s:
                 return ""
             if "blog.naver.com/" in s:
-                m = re.search(r"blog\.naver\.com/([^/?#]+)", s)
+                m = re.search(r"blog\.naver\.com/([^/?#\s]+)", s)
                 s = m.group(1) if m else ""
+            s = s.split()[0] if s else ""
             lower = s.lower()
             if not s or "myblog.naver" in lower or "nidlogin" in lower or "nid.naver" in lower:
+                return ""
+            if not re.fullmatch(r"[A-Za-z0-9_-]{3,40}", s):
                 return ""
             return s
 
         cid = _clean_candidate((self.settings or {}).get("naver_id", ""))
         if cid:
             return cid
+
+        try:
+            u_path = get_user_settings_path()
+            if os.path.exists(u_path):
+                with open(u_path, "r", encoding="utf-8") as f:
+                    u_data = json.load(f)
+                for k in ("blog_url", "naver_id"):
+                    cid = _clean_candidate(u_data.get(k, ""))
+                    if cid:
+                        return cid
+        except Exception:
+            pass
 
         if driver:
             try:
@@ -3852,17 +3731,6 @@ class BlogWriterApp:
             except Exception:
                 pass
 
-        try:
-            u_path = get_user_settings_path()
-            if os.path.exists(u_path):
-                with open(u_path, "r", encoding="utf-8") as f:
-                    u_data = json.load(f)
-                for k in ("naver_id", "blog_url"):
-                    cid = _clean_candidate(u_data.get(k, ""))
-                    if cid:
-                        return cid
-        except Exception:
-            pass
         return _clean_candidate((self.settings or {}).get("blog_url", ""))
 
     def _save_driver_cookies(self, driver) -> bool:
@@ -6228,7 +6096,7 @@ class BlogWriterApp:
 
 
 
-    def _execute_unified_blog_posting(self, page, topic, content_str, target_folder=None, reservation_time=None, ai_tags=None, title=None, is_detection_mode=False, skip_greeting_slogan=False):
+    def _execute_unified_blog_posting(self, page, topic, content_str, target_folder=None, reservation_time=None, ai_tags=None, title=None, is_detection_mode=False, skip_greeting_slogan=False, event_type="", is_field_post=None, blog_category=None):
         """
         [핵심 통합 파이프라인]
         타이머, 일반, 스케줄 예약, 폴더 감지 4가지 모드가 모두 이 단일 함수를 통해 블로그에 포스팅합니다.
@@ -6377,7 +6245,7 @@ class BlogWriterApp:
 
 
             # --- 5. 블로그 자동화 인스턴스 초기화 ---
-            naver_id = self.settings.get('naver_id', '')
+            naver_id = self._resolve_naver_blog_id(driver)
             media_pos = getattr(self, 'blog_media_position_dropdown', None)
             media_ord = getattr(self, 'blog_media_order_dropdown', None)
             
@@ -6420,7 +6288,7 @@ class BlogWriterApp:
                     seen.add(t)
                     merged_tags.append(t)
             
-            # --- 7. 블로그 포스팅 엔진 실행 (제목/본문/이미지/푸터/장소/태그) ---
+            # --- 7. 블로그 포스팅 엔진 실행 (제목/본문/이미지/푸터/장소/태그/카테고리) ---
             auto_final_cb = getattr(self, 'auto_final_publish_checkbox', None)
             blog_auto.skip_final_publish = not auto_final_cb.value if auto_final_cb else False
             
@@ -6428,8 +6296,26 @@ class BlogWriterApp:
             if reservation_time:
                 blog_auto.skip_final_publish = True
                 print("📌 [예약 모드 감지] 즉시 발행을 스킵하고 예약 패널로 이동합니다.")
-            
-            success = blog_auto.write_post(title=final_title, content=content_str, tags=merged_tags)
+
+            effective_is_field = bool(is_field_post) if is_field_post is not None else bool(
+                is_detection_mode or skip_greeting_slogan or (event_type or "").strip()
+            )
+            cat_input = getattr(self, 'blog_category_input', None)
+            effective_blog_category = (
+                blog_category
+                if blog_category is not None
+                else (cat_input.value if cat_input and cat_input.value else self.settings.get('blog_category', ''))
+            ).strip()
+
+            success = blog_auto.write_post(
+                title=final_title,
+                content=content_str,
+                tags=merged_tags,
+                topic=topic,
+                event_type=event_type or "",
+                is_field_post=effective_is_field,
+                blog_category=effective_blog_category,
+            )
             if not success:
                 print("❌ 통합 파이프라인: 본문/태그 작성 중 오류 발생")
                 return False
@@ -6985,6 +6871,20 @@ class BlogWriterApp:
             size=11, color=ft.Colors.GREY_600, italic=True
         )
 
+        # 🟢 블로그 자동 포스팅 기본 카테고리 선택 (비워두면 자동 분류)
+        self.blog_category_input = ft.TextField(
+            label="블로그 자동 포스팅 기본 카테고리 (선택)",
+            hint_text="비워두면 자동 분류 (고정 시 정확한 카테고리명 입력, 예: 합기도 · 음악줄넘기 소식)",
+            value=self.settings.get('blog_category', ''),
+            text_size=13,
+            dense=True,
+            on_blur=lambda e: save_app_settings(),
+        )
+        blog_category_help_text = ft.Text(
+            "비워두면 일반 글은 메인/외발자전거, 모바일 현장·기자 글은 행사/제목 기준으로 자동 분류됩니다.",
+            size=11, color=ft.Colors.GREY_600, italic=True,
+        )
+
         # 🟢 API 사용 여부 및 자동 업로드 체크박스
         use_api_checkbox = ft.Checkbox(
             label="OpenAI API 사용 여부 (체크 해제 시 더미 데이터 사용)",
@@ -7489,6 +7389,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                     
                     "auto_topic": auto_topic_checkbox.value,
                     "auto_final_publish": auto_final_publish_checkbox.value,
+                    "blog_category": (self.blog_category_input.value or "").strip(),
                     "image_insert_mode": image_insert_mode_value,
                     "band_url": band_url_input.value if 'band_url_input' in locals() else self.settings.get('band_url', ''),
                     "cafe_url": cafe_url_input.value if 'cafe_url_input' in locals() else self.settings.get('cafe_url', ''),
@@ -7541,6 +7442,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
 
                         auto_topic_checkbox.value = app_settings.get('auto_topic', False)
                         auto_final_publish_checkbox.value = app_settings.get('auto_final_publish', True)
+                        self.blog_category_input.value = app_settings.get('blog_category', '')
                         image_insert_mode_value = app_settings.get('image_insert_mode', 'random')
                         
                         if 'idle_visit_count' in locals():
@@ -7705,6 +7607,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                         auto_image_checkbox.value = app_settings.get('auto_image', True)
                         auto_topic_checkbox.value = app_settings.get('auto_topic', False)
                         auto_final_publish_checkbox.value = app_settings.get('auto_final_publish', True)  # 🎯 최종 발행 설정 로드
+                        self.blog_category_input.value = app_settings.get('blog_category', '')
                 
                 # API 키 로드
                 if os.path.exists(os.path.join(self.user_data_dir, '.env')):
@@ -9019,6 +8922,8 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                             ft.Text("💡 새 폴더 생성 시 스캔하여 키워드를 AI에게 자동 학습시킵니다.", size=11, color=ft.Colors.GREY_600)
                         ], spacing=10, run_spacing=6, wrap=True),
                         ft.Divider(height=1, color=ft.Colors.GREY_300),
+                        self.blog_category_input,
+                        blog_category_help_text,
                         auto_final_publish_checkbox, # 🆕 태그 완료 후 자동 발행
                         auto_final_publish_help_text,
                     ], spacing=10),

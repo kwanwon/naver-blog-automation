@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import json
+import re
 import random
 import urllib.parse
 import traceback
@@ -1506,7 +1507,38 @@ class NaverBlogAutomation:
         print(f"계산된 이미지 삽입 위치: {line_positions}")
         return line_positions
 
-    def write_post(self, title, content, tags=None):
+    def _resolve_target_blog_id(self) -> str:
+        """Sanitize naver_id or blog_url into a clean Naver blog ID."""
+        candidates = [
+            self.naver_id,
+            self.settings.get('naver_id', ''),
+            self.settings.get('blog_url', ''),
+        ]
+        for val in candidates:
+            s = str(val or '').strip()
+            if not s:
+                continue
+            if 'blog.naver.com/' in s:
+                m = re.search(r'blog\.naver\.com/([^/?#\s]+)', s)
+                s = m.group(1) if m else ''
+            s = s.split()[0] if s else ''
+            lower = s.lower()
+            if not s or 'myblog.naver' in lower or 'nidlogin' in lower or 'nid.naver' in lower:
+                continue
+            if re.fullmatch(r'[A-Za-z0-9_-]{3,40}', s):
+                return s
+        return "gm2hapkido"
+
+    def write_post(
+        self,
+        title,
+        content,
+        tags=None,
+        topic="",
+        event_type="",
+        is_field_post=False,
+        blog_category="",
+    ):
         """블로그 포스트 작성"""
         try:
             # 이미지 삽입 위치 간단하게 계산
@@ -1514,7 +1546,7 @@ class NaverBlogAutomation:
             print(f"계산된 이미지 위치 정보를 사용합니다: {image_positions}")
             
             # 블로그 글쓰기 페이지로 이동
-            target_id = self.naver_id if self.naver_id else "gm2hapkido"
+            target_id = self._resolve_target_blog_id()
             print(f"📝 글쓰기 페이지로 이동: https://blog.naver.com/{target_id}?Redirect=Write&")
             self.driver.get(f"https://blog.naver.com/{target_id}?Redirect=Write&")
             time.sleep(1)
@@ -1782,10 +1814,18 @@ class NaverBlogAutomation:
             # 예약 모드 여부 확인 (외부에서 설정됨)
             skip_final_publish = getattr(self, 'skip_final_publish', False)
             
-            # 태그 추가
+            # 태그 추가 (제목/주제/이벤트 기반 스마트 카테고리 자동 매칭 포함)
             if tags:
                 print("add_tags 메서드 호출 시작 (사용자 제공 태그)...")
-                tags_result = post_finisher.add_tags(tags, skip_publish=skip_final_publish)
+                tags_result = post_finisher.add_tags(
+                    tags,
+                    skip_publish=skip_final_publish,
+                    post_title=title,
+                    post_topic=topic,
+                    event_type=event_type,
+                    is_field_post=is_field_post,
+                    blog_category=blog_category,
+                )
                 print(f"add_tags 메서드 결과: {tags_result}")
             else:
                 # 설정에서 로드한 태그 사용
@@ -1793,10 +1833,27 @@ class NaverBlogAutomation:
                 load_tags = self.settings.get('tags', [])
                 if load_tags:
                     print(f"설정에서 로드한 태그 수: {len(load_tags)}")
-                    tags_result = post_finisher.add_tags(load_tags, skip_publish=skip_final_publish)
+                    tags_result = post_finisher.add_tags(
+                        load_tags,
+                        skip_publish=skip_final_publish,
+                        post_title=title,
+                        post_topic=topic,
+                        event_type=event_type,
+                        is_field_post=is_field_post,
+                        blog_category=blog_category,
+                    )
                     print(f"add_tags 메서드 결과: {tags_result}")
                 else:
-                    print("설정된 태그가 없습니다. 태그 추가를 건너뜁니다.")
+                    print("설정된 태그가 없습니다. 카테고리 선택 후 진행합니다.")
+                    post_finisher.add_tags(
+                        [],
+                        skip_publish=skip_final_publish,
+                        post_title=title,
+                        post_topic=topic,
+                        event_type=event_type,
+                        is_field_post=is_field_post,
+                        blog_category=blog_category,
+                    )
             
             print("============ 푸터 및 링크 추가 완료 ============\n")
             

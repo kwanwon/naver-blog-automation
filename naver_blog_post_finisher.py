@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import platform
+import re
 import traceback
 
 # 리소스 경로 처리 함수 추가
@@ -21,6 +22,122 @@ def resource_path(relative_path):
         base_path = os.path.abspath(".")
     
     return os.path.join(base_path, relative_path)
+
+_BLOG_CATEGORY_KEYWORDS = {
+    "notice": ("입관", "무료체험", "공지", "안내"),
+    "competition": ("대회", "시범", "승단", "심사"),
+    "unicycle": ("외발자전거",),
+    "camp": ("캠프", "체험활동", "체험"),
+    "special": ("특화", "프로그램"),
+    "main": ("합기도", "음악줄넘기", "소식", "수련"),
+}
+
+
+def classify_blog_category_intent(
+    title: str,
+    content: str = "",
+    tags=None,
+    topic: str = "",
+    event_type: str = "",
+    is_field_post: bool = False,
+) -> str:
+    """Classify a Naver Blog post into a category routing intent using title/topic/event_type."""
+    # Ignore content/tags so fixed footers/slogans never override category classification.
+    title_norm = re.sub(r'\s+', '', (title or '').strip())
+    topic_norm = re.sub(r'\s+', '', (topic or '').strip())
+    event_norm = re.sub(r'\s+', '', (event_type or '').strip())
+    combined = f"{title_norm} {topic_norm}"
+
+    notice_markers = (
+        "[공지]", "[안내]", "[모집]",
+        "입관안내", "무료체험안내", "모집안내",
+        "휴관안내", "차량운행안내", "수련시간표",
+    )
+    if any(marker in combined for marker in notice_markers):
+        return "notice"
+
+    if "외발자전거" in combined or "외발자전거" in event_norm:
+        return "unicycle"
+
+    if is_field_post or event_norm:
+        competition_markers = (
+            "대회", "시범", "승단", "승품", "승급",
+            "심사", "출전", "입상", "결승", "시범단",
+            "금메달", "은메달", "동메달",
+        )
+        camp_markers = (
+            "캠프", "합숙", "야외체험", "체험활동", "체험학습",
+            "운동회", "물놀이", "견학", "소풍", "발표회", "파티", "행사",
+        )
+        special_markers = (
+            "특화프로그램", "AI영어", "유아체육", "키성장프로그램",
+        )
+
+        if any(kw in event_norm for kw in ("대회", "시범", "심사", "승급", "승단", "승품")):
+            return "competition"
+        if any(kw in event_norm for kw in ("캠프", "체험")):
+            return "camp"
+
+        if any(kw in combined for kw in competition_markers):
+            return "competition"
+        if any(kw in combined for kw in camp_markers):
+            return "camp"
+        if any(kw in combined for kw in special_markers):
+            return "special"
+
+        if "행사" in event_norm:
+            return "camp"
+        return "main"
+
+    return "main"
+
+
+def match_available_category(intent: str, available_categories: list[str], explicit_category: str = "") -> str | None:
+    """Select the best matching live blog category name for explicit override or routing intent."""
+    if not available_categories:
+        return None
+
+    explicit = (explicit_category or "").strip()
+    if explicit and explicit.lower() not in ("auto", "자동", "자동분류", "자동 분류"):
+        norm_explicit = re.sub(r'[\s·•/|]+', '', explicit).lower()
+        cleaned_cats = [(c or "").strip() for c in available_categories if (c or "").strip()]
+        for raw in cleaned_cats:
+            if re.sub(r'[\s·•/|]+', '', raw).lower() == norm_explicit:
+                return raw
+        partial_matches = []
+        for raw in cleaned_cats:
+            norm_cat = re.sub(r'[\s·•/|]+', '', raw).lower()
+            if norm_explicit in norm_cat or norm_cat in norm_explicit:
+                partial_matches.append((abs(len(norm_cat) - len(norm_explicit)), raw))
+        if partial_matches:
+            partial_matches.sort(key=lambda item: item[0])
+            return partial_matches[0][1]
+        print(f"[Step 2] [BlogCategory] 지정 카테고리 '{explicit}' 미발견 — 자동 분류('{intent}')로 전환 (상태: 실패)")
+
+    hints = _BLOG_CATEGORY_KEYWORDS.get(intent, ())
+    if not hints:
+        return None
+
+    best_label = None
+    best_score = 0.0
+    for cat in available_categories:
+        raw = (cat or "").strip()
+        if not raw:
+            continue
+        norm_cat = re.sub(r'[\s·•/|]+', '', raw)
+        score = 0.0
+        for idx, kw in enumerate(hints):
+            norm_kw = re.sub(r'\s+', '', kw)
+            if norm_kw and norm_kw in norm_cat:
+                score += (len(hints) - idx) * 10 + len(norm_kw)
+        if score > 0:
+            # Slightly prefer concise exact leaf categories over broad multi-topic names
+            score -= len(norm_cat) * 0.01
+            if score > best_score:
+                best_score = score
+                best_label = raw
+    return best_label
+
 
 class NaverBlogPostFinisher:
     def __init__(self, driver, settings):
@@ -743,7 +860,40 @@ class NaverBlogPostFinisher:
             if not self._switch_to_main_frame_robust():
                 print("  ⚠️ 프레임 진입에 실패했지만 계속 진행을 시도합니다.")
             
-            # 🧹 Step 0: 장소/링크 팝업 잔여물 제거
+            # 패널 감지 선택자
+            panel_detect_selectors = '.publish_layer, .se-publish-layer, #tag-input, .layer_popup__i0QOY, [class*="is_show"], [class*="publish_setting"], [class*="publish_layer"], [class*="setting_layer"]'
+
+            # Step 1: 이미 열려있는지 먼저 확인 (열려 있을 때 ESC로 닫히는 현상 방지)
+            def check_panel_once():
+                try:
+                    panels = self.driver.find_elements(By.CSS_SELECTOR, panel_detect_selectors)
+                    visible_panels = [p for p in panels if p.is_displayed()]
+                    if visible_panels:
+                        print(f"  ✅ 발행 패널 감지됨 (컨텍스트: {'mainFrame' if 'mainFrame' in str(self.driver.current_url) else 'default'})")
+                        return True
+                except: pass
+                return False
+
+            # 먼저 현재 컨텍스트 체크
+            if check_panel_once():
+                return True
+
+            # 다른 컨텍스트 체크 (스왑)
+            print("  🔍 다른 컨텍스트에서 패널 검색 중...")
+            if "mainFrame" in str(self.driver.current_url):
+                self.driver.switch_to.default_content()
+                if check_panel_once():
+                    return True
+                # 못 찾았으면 다시 돌아와서 작업 준비
+                self._switch_to_main_frame_robust()
+            else:
+                if self._switch_to_main_frame_robust():
+                    if check_panel_once():
+                        return True
+                # 못 찾았으면 다시 밖으로
+                self.driver.switch_to.default_content()
+
+            # 🧹 Step 0 (닫혀 있을 때만): 장소/링크 팝업 잔여물 제거
             try:
                 actions = ActionChains(self.driver)
                 actions.send_keys(Keys.ESCAPE).perform()
@@ -753,7 +903,7 @@ class NaverBlogPostFinisher:
                 print("  🧹 ESC 키로 잔여 팝업 정리 완료")
             except:
                 pass
-            
+
             try:
                 self.driver.execute_script("""
                     document.querySelectorAll('.se-popup-dim, .se-popup-dim-transparent, .se-popup-background, .dimmed_layer').forEach(function(el) {
@@ -772,36 +922,6 @@ class NaverBlogPostFinisher:
             # 🛠 [Fix] 절대 switch_to.default_content()를 여기서 함부로 호출하지 않음
             # _switch_to_main_frame_robust에서 이미 최적의 위치를 찾았음
             time.sleep(0.5)
-            
-            # 패널 감지 선택자
-            panel_detect_selectors = '.publish_layer, .se-publish-layer, #tag-input, .layer_popup__i0QOY, [class*="is_show"], [class*="publish_setting"], [class*="publish_layer"], [class*="setting_layer"]'
-            
-            # Step 1: 이미 열려있는지 확인 (다중 컨텍스트 체크)
-            def check_panel_once():
-                try:
-                    panels = self.driver.find_elements(By.CSS_SELECTOR, panel_detect_selectors)
-                    visible_panels = [p for p in panels if p.is_displayed()]
-                    if visible_panels:
-                        print(f"  ✅ 발행 패널 감지됨 (컨텍스트: {'mainFrame' if 'mainFrame' in str(self.driver.current_url) else 'default'})")
-                        return True
-                except: pass
-                return False
-
-            # 먼저 현재 컨텍스트 체크
-            if check_panel_once(): return True
-            
-            # 다른 컨텍스트 체크 (스왑)
-            print("  🔍 다른 컨텍스트에서 패널 검색 중...")
-            if "mainFrame" in str(self.driver.current_url):
-                self.driver.switch_to.default_content()
-                if check_panel_once(): return True
-                # 못 찾았으면 다시 돌아와서 작업 준비
-                self._switch_to_main_frame_robust()
-            else:
-                if self._switch_to_main_frame_robust():
-                    if check_panel_once(): return True
-                # 못 찾았으면 다시 밖으로
-                self.driver.switch_to.default_content()
 
             # Step 2: 발행 버튼 선택자 목록 (확장)
             publish_selectors = [
@@ -940,7 +1060,122 @@ class NaverBlogPostFinisher:
             traceback.print_exc()
             return False
 
-    def add_tags(self, tags=None, skip_publish=False):
+    def select_category_in_publish_panel(
+        self,
+        title: str = "",
+        content: str = "",
+        tags=None,
+        topic: str = "",
+        event_type: str = "",
+        is_field_post: bool = False,
+        explicit_category: str = "",
+    ) -> bool:
+        """Select the best matching category inside the open SmartEditor ONE publish panel."""
+        try:
+            intent = classify_blog_category_intent(
+                title=title,
+                topic=topic,
+                event_type=event_type,
+                is_field_post=is_field_post,
+            )
+            # Mobile/field special event categories take priority over a generic default override
+            effective_explicit = "" if (is_field_post and intent != "main") else (explicit_category or "").strip()
+            print(
+                f"[Step 1] [BlogCategory] Classify post intent -> '{intent}' "
+                f"(field={is_field_post}, event='{event_type}', explicit='{effective_explicit}') (상태: 시도)"
+            )
+
+            trigger_selectors = [
+                'button[data-click-area="tpb*i.category"]',
+                'button[aria-label="카테고리 목록 버튼"]',
+                'div[class*="category"] button[class*="selectbox_button"]',
+            ]
+            trigger_btn = None
+            for selector in trigger_selectors:
+                try:
+                    for el in self.driver.find_elements(By.CSS_SELECTOR, selector):
+                        if el.is_displayed():
+                            trigger_btn = el
+                            break
+                    if trigger_btn:
+                        break
+                except Exception:
+                    continue
+
+            if not trigger_btn:
+                print("[Step 1] [BlogCategory] Category dropdown button not found (상태: 실패)")
+                return False
+
+            try:
+                trigger_btn.click()
+            except Exception:
+                self.driver.execute_script("arguments[0].click();", trigger_btn)
+            time.sleep(0.4)
+
+            option_pairs = []
+            try:
+                items = WebDriverWait(self.driver, 3).until(
+                    lambda d: d.find_elements(
+                        By.CSS_SELECTOR,
+                        'div[role="menu"] ul li, div[class*="option_list_layer"] ul li',
+                    )
+                )
+                for li in items:
+                    text_els = li.find_elements(By.CSS_SELECTOR, 'span[data-testid^="categoryItemText_"], span[class*="text__"]')
+                    label_text = (text_els[0].text if text_els else li.text).strip()
+                    if not label_text:
+                        continue
+                    click_targets = li.find_elements(By.CSS_SELECTOR, 'label[class*="radio_label"], label')
+                    click_target = click_targets[0] if click_targets else li
+                    option_pairs.append((label_text, click_target))
+            except Exception as e:
+                print(f"[Step 2] [BlogCategory] Read category list error: {e} (상태: 실패)")
+                try:
+                    trigger_btn.click()
+                except Exception:
+                    pass
+                return False
+
+            available = [label for label, _ in option_pairs]
+            target_label = match_available_category(intent, available, explicit_category=effective_explicit)
+            if not target_label:
+                print(f"[Step 2] [BlogCategory] No matching category for '{intent}' among {available} (상태: 실패)")
+                try:
+                    trigger_btn.click()
+                except Exception:
+                    pass
+                return False
+
+            for label, click_target in option_pairs:
+                if label == target_label:
+                    try:
+                        click_target.click()
+                    except Exception:
+                        self.driver.execute_script("arguments[0].click();", click_target)
+                    time.sleep(0.3)
+                    print(f"[Step 3] [BlogCategory] Selected '{target_label}' for intent '{intent}' (상태: 성공)")
+                    return True
+
+            try:
+                trigger_btn.click()
+            except Exception:
+                pass
+            return False
+        except Exception as e:
+            print(f"[Step 3] [BlogCategory] Category selection error: {e} (상태: 실패)")
+            return False
+
+    def add_tags(
+        self,
+        tags=None,
+        skip_publish=False,
+        post_title=None,
+        post_content=None,
+        post_topic=None,
+        event_type="",
+        is_field_post=False,
+        blog_category="",
+    ):
         """태그 추가 (고정 태그 15개 + AI 태그 15개 = 최대 30개 보장)"""
         try:
             # 🎯 [Fix] 고정 태그 15개 + 전달받은 태그(AI 태그) 최대 15개 = 30개 병합
@@ -976,7 +1211,8 @@ class NaverBlogPostFinisher:
                         ai_count += 1
                 tags = merged
             
-            if not tags: return True
+            if not tags and not post_title and not post_topic and not event_type and not blog_category:
+                return True
             print(f"태그 입력을 시작합니다... (총 {len(tags)}개: 고정 {min(len(fixed_tags),15)}개 + AI {len(tags)-min(len(fixed_tags),15)}개)")
 
             
@@ -988,55 +1224,65 @@ class NaverBlogPostFinisher:
             if not self._open_publish_panel_robust(): 
                 print("  ❌ 발행 패널을 열지 못해 태그 입력을 중단합니다.")
                 return False
-            
-            from selenium.webdriver.support.ui import WebDriverWait
-            from selenium.webdriver.support import expected_conditions as EC
-            
-            # 태그 입력 필드 찾기 (다양한 선택자)
-            tag_selectors = [
-                'input#tag-input', 
-                'input[id="tag-input"]',
-                'div[class*="tag_input"] input',
-                'input[placeholder*="태그"]',
-                '.se-tag-input'
-            ]
-            
-            tag_input = None
-            for selector in tag_selectors:
-                try:
-                    tag_input = WebDriverWait(self.driver, 5).until(
-                        EC.presence_of_element_located((By.CSS_SELECTOR, selector))
-                    )
-                    if tag_input.is_displayed():
-                        print(f"  ✅ 태그 입력창 발견: {selector}")
-                        # 명시적 클릭으로 포커스
-                        try:
-                            tag_input.click()
-                        except:
-                            self.driver.execute_script("arguments[0].click();", tag_input)
-                        break
-                except: continue
-            
-            if not tag_input:
-                print("  ❌ 태그 입력창을 찾을 수 없습니다. (fallback 시도)")
-                # JS로 강제 포커스 시도
-                try:
-                    self.driver.execute_script("document.querySelector('input#tag-input').focus();")
-                    tag_input = self.driver.switch_to.active_element
-                except: pass
 
-            if tag_input:
-                for tag in tags:
-                    tag = tag.strip()
-                    if not tag: continue
-                    print(f"  ✍️ 태그 입력 중: {tag}")
-                    tag_input.send_keys(tag)
-                    time.sleep(0.3)
-                    # SPACE와 ENTER를 모두 사용하여 태그 등록 보장
-                    tag_input.send_keys(Keys.SPACE)
-                    time.sleep(0.2)
-                    tag_input.send_keys(Keys.ENTER)
-                    time.sleep(0.5)
+            if post_title or post_topic or event_type or blog_category:
+                self.select_category_in_publish_panel(
+                    title=post_title or "",
+                    topic=post_topic or "",
+                    event_type=event_type or "",
+                    is_field_post=bool(is_field_post),
+                    explicit_category=blog_category or "",
+                )
+
+            if tags:
+                from selenium.webdriver.support.ui import WebDriverWait
+                from selenium.webdriver.support import expected_conditions as EC
+
+                # 태그 입력 필드 찾기 (다양한 선택자)
+                tag_selectors = [
+                    'input#tag-input',
+                    'input[id="tag-input"]',
+                    'div[class*="tag_input"] input',
+                    'input[placeholder*="태그"]',
+                    '.se-tag-input'
+                ]
+
+                tag_input = None
+                for selector in tag_selectors:
+                    try:
+                        tag_input = WebDriverWait(self.driver, 5).until(
+                            EC.presence_of_element_located((By.CSS_SELECTOR, selector))
+                        )
+                        if tag_input.is_displayed():
+                            print(f"  ✅ 태그 입력창 발견: {selector}")
+                            try:
+                                tag_input.click()
+                            except Exception:
+                                self.driver.execute_script("arguments[0].click();", tag_input)
+                            break
+                    except Exception:
+                        continue
+
+                if not tag_input:
+                    print("  ❌ 태그 입력창을 찾을 수 없습니다. (fallback 시도)")
+                    try:
+                        self.driver.execute_script("document.querySelector('input#tag-input').focus();")
+                        tag_input = self.driver.switch_to.active_element
+                    except Exception:
+                        pass
+
+                if tag_input:
+                    for tag in tags:
+                        tag = tag.strip()
+                        if not tag:
+                            continue
+                        print(f"  ✍️ 태그 입력 중: {tag}")
+                        tag_input.send_keys(tag)
+                        time.sleep(0.3)
+                        tag_input.send_keys(Keys.SPACE)
+                        time.sleep(0.2)
+                        tag_input.send_keys(Keys.ENTER)
+                        time.sleep(0.5)
             
             if skip_publish: 
                 print("  ⏭️ skip_publish 설정으로 인해 최종 발행을 건너뜁니다.")
@@ -1060,33 +1306,41 @@ class NaverBlogPostFinisher:
             import json
             import os
             import sys
-            
-            # 1. 사용자 데이터 디렉토리에서 먼저 확인 (path_utils.get_app_data_dir 로직)
+
+            # 1순위: 공용 path_utils 경로 (macOS/Windows OneDrive 포함 일관성 보장)
+            try:
+                from utils.path_utils import get_app_settings_path
+                primary_path = get_app_settings_path()
+                if primary_path and os.path.exists(primary_path):
+                    with open(primary_path, 'r', encoding='utf-8') as f:
+                        settings = json.load(f)
+                        return settings.get('auto_final_publish', True)
+            except Exception as path_err:
+                print(f"[Warning] [BlogFinisher] get_app_settings_path 조회 실패: {path_err}")
+
+            # 2순위: 레거시 사용자 데이터 디렉토리
             if sys.platform == "win32":
                 local_app_data = os.environ.get('LOCALAPPDATA', os.path.expanduser('~\\AppData\\Local'))
                 base_path = os.path.join(local_app_data, 'BlogAutomation')
             else:
                 base_path = os.path.join(os.path.expanduser('~'), '.blog_automation')
-            
+
             config_path = os.path.join(base_path, 'config', 'app_settings.json')
-            
             if os.path.exists(config_path):
                 with open(config_path, 'r', encoding='utf-8') as f:
                     settings = json.load(f)
-                    # 기본값은 True (체크됨)
                     return settings.get('auto_final_publish', True)
-            
-            # 2. 레거시 경로 확인 (현재 디렉토리)
+
+            # 3순위: 현재 모듈 기준 레거시 경로
             legacy_path = os.path.join(os.path.dirname(__file__), 'config', 'app_settings.json')
             if os.path.exists(legacy_path):
                 with open(legacy_path, 'r', encoding='utf-8') as f:
                     settings = json.load(f)
                     return settings.get('auto_final_publish', True)
-            
-            # 설정 파일이 없으면 기본값 True
+
             print("⚠️ 앱 설정 파일을 찾을 수 없습니다. 기본값(자동 발행)을 사용합니다.")
             return True
-                
+
         except Exception as e:
             print(f"⚠️ 앱 설정 읽기 중 오류: {str(e)}. 기본값(자동 발행)을 사용합니다.")
             return True

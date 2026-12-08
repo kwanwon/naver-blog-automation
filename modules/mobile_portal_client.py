@@ -549,6 +549,8 @@ class MobilePortalClient:
                 ai_tags=ai_tags,
                 is_detection_mode=is_detection_mode,
                 skip_greeting_slogan=(resolved_task_type == "reporter"),
+                event_type=event_type or "",
+                is_field_post=bool(is_detection_mode or resolved_task_type in ("detection", "reporter") or (event_type or "").strip()),
             )
         if not success:
             raise RuntimeError("블로그 발행에 실패했습니다.")
