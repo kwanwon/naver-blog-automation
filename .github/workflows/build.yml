@@ -74,10 +74,9 @@ jobs:
           copy naver_blog_auto.py dist\BlogAutomation_Windows\
           copy naver_blog_auto_image.py dist\BlogAutomation_Windows\
           copy naver_blog_post_finisher.py dist\BlogAutomation_Windows\
-          if not exist "dist\BlogAutomation_Windows\블로그사진폴더" mkdir "dist\BlogAutomation_Windows\블로그사진폴더"
+          if not exist "dist\BlogAutomation_Windows\자동포스팅용블로그-카페사진폴더" mkdir "dist\BlogAutomation_Windows\자동포스팅용블로그-카페사진폴더"
           if not exist "dist\BlogAutomation_Windows\밴드사진폴더" mkdir "dist\BlogAutomation_Windows\밴드사진폴더"
           if not exist "dist\BlogAutomation_Windows\블로그_카페_수동이미지" mkdir "dist\BlogAutomation_Windows\블로그_카페_수동이미지"
-          if not exist "dist\BlogAutomation_Windows\카페사진폴더" mkdir "dist\BlogAutomation_Windows\카페사진폴더"
           if not exist "dist\BlogAutomation_Windows\밴드_수동이미지" mkdir "dist\BlogAutomation_Windows\밴드_수동이미지"
           if not exist "dist\BlogAutomation_Windows\수동이미지" mkdir "dist\BlogAutomation_Windows\수동이미지"
           if not exist "dist\BlogAutomation_Windows\수동업로드" mkdir "dist\BlogAutomation_Windows\수동업로드"
@@ -89,6 +88,8 @@ jobs:
           del /F dist\BlogAutomation_Windows\config\user_settings.txt 2>nul
           del /F dist\BlogAutomation_Windows\config\usage_stats.json 2>nul
           del /F dist\BlogAutomation_Windows\modules\blog_serial_auth.log 2>nul
+          del /F dist\BlogAutomation_Windows\modules\serial_config.json 2>nul
+          del /F dist\BlogAutomation_Windows\modules\serial_config.json.backup 2>nul
           if exist "dist\BlogAutomation_Windows\modules\graphify-out" rmdir /S /Q "dist\BlogAutomation_Windows\modules\graphify-out"
         shell: cmd
       
@@ -204,10 +205,9 @@ jobs:
           cp naver_blog_auto_image.py "$APP_RESOURCES/"
           cp naver_blog_post_finisher.py "$APP_RESOURCES/"
           # 사진/이미지 폴더 구조만 생성 (gitignore로 실제 사진 파일 없음 → 앱 실행 후 사용자가 채움)
-          mkdir -p "$APP_RESOURCES/블로그사진폴더"
+          mkdir -p "$APP_RESOURCES/자동포스팅용블로그-카페사진폴더"
           mkdir -p "$APP_RESOURCES/밴드사진폴더"
           mkdir -p "$APP_RESOURCES/블로그_카페_수동이미지"
-          mkdir -p "$APP_RESOURCES/카페사진폴더"
           mkdir -p "$APP_RESOURCES/밴드_수동이미지"
           mkdir -p "$APP_RESOURCES/수동이미지"
           mkdir -p "$APP_RESOURCES/수동업로드"
@@ -220,6 +220,8 @@ jobs:
           rm -f "$APP_RESOURCES/config/user_settings.txt"
           rm -f "$APP_RESOURCES/config/usage_stats.json"
           rm -f "$APP_RESOURCES/modules/blog_serial_auth.log"
+          rm -f "$APP_RESOURCES/modules/serial_config.json"
+          rm -f "$APP_RESOURCES/modules/serial_config.json.backup"
           rm -rf "$APP_RESOURCES/modules/graphify-out"
           
           # 서명 갱신 (파일 복사로 인해 깨진 서명 복구) - PyInstaller 바이너리 손상을 유발하므로 제거

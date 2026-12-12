@@ -64,9 +64,12 @@ from datetime import datetime, timedelta
 import json
 from utils.folder_cleanup import FolderCleanup  # 추가
 from utils.path_utils import (
+    LEGACY_BLOG_PHOTO_DIR_NAME,
+    SHARED_BLOG_CAFE_PHOTO_DIR_NAME,
     get_app_data_dir, get_config_dir, get_data_dir, get_log_dir,
     get_app_settings_path, get_ai_settings_path, get_api_key_path,
-    get_user_settings_path, get_custom_prompts_path
+    get_user_settings_path, get_custom_prompts_path,
+    resolve_blog_cafe_photo_dir,
 )
 from utils.security_utils import obfuscate_dict_fields, deobfuscate_dict_fields
 from modules.onboarding_helper import (
@@ -1642,7 +1645,7 @@ class BlogWriterApp:
         import shutil
         import os
         folders_to_move = [
-            '블로그사진폴더', '밴드사진폴더', '카페사진폴더',
+            SHARED_BLOG_CAFE_PHOTO_DIR_NAME, '밴드사진폴더', '카페사진폴더',
             '수동이미지', '블로그_카페_수동이미지', '밴드_수동이미지',
             '수동업로드', 'default_images', 'config', 'drafts', 'data', 'settings', 'logs'
         ]
@@ -1655,7 +1658,7 @@ class BlogWriterApp:
                     if not os.path.exists(new_path):
                         print(f"📦 [마이그레이션] 데이터 이전 중: {folder}")
                         shutil.copytree(old_path, new_path)
-                    else:
+                    elif os.path.abspath(old_path) != os.path.abspath(new_path):
                         # 이미 새 폴더가 존재한다면 안의 내용물만 병합 (덮어쓰지 않음)
                         for item in os.listdir(old_path):
                             s = os.path.join(old_path, item)
@@ -1667,6 +1670,23 @@ class BlogWriterApp:
                                     shutil.copy2(s, d)
                 except Exception as e:
                     print(f"❌ [마이그레이션 실패] {folder}: {e}")
+
+        # 구버전 '블로그사진폴더'가 설치 폴더에 남아있다면 통합 사진 폴더로 안전하게 병합
+        old_legacy_blog = os.path.join(self.base_dir, LEGACY_BLOG_PHOTO_DIR_NAME)
+        if os.path.isdir(old_legacy_blog):
+            try:
+                target_shared = self._get_blog_cafe_photo_dir(create=True)
+                if os.path.abspath(old_legacy_blog) != os.path.abspath(target_shared):
+                    for item in os.listdir(old_legacy_blog):
+                        s = os.path.join(old_legacy_blog, item)
+                        d = os.path.join(target_shared, item)
+                        if not os.path.exists(d):
+                            if os.path.isdir(s):
+                                shutil.copytree(s, d)
+                            else:
+                                shutil.copy2(s, d)
+            except Exception as e:
+                print(f"❌ [마이그레이션 실패] {LEGACY_BLOG_PHOTO_DIR_NAME}: {e}")
 
         # env 파일 이동
         old_env = os.path.join(self.base_dir, '.env')
@@ -3488,25 +3508,15 @@ class BlogWriterApp:
                         ]
                 else: # "auto" or "manual"
                     print(f"🤖 카페 예약 이미지 삽입 모드: {image_mode}")
-                    images = self.get_images_to_upload(platform='cafe', title=result.get('title') or topic)
-                    
-                # 🌟 카페 이미지 후처리 (워터마크, EXIF, 각도 조절 등)
+                    images = self.get_images_to_upload(
+                        platform='cafe',
+                        title=topic,
+                        text=result.get('title') or topic,
+                    )
+
+                # 🌟 카페 이미지 후처리 (워터마크, EXIF, GPS 각도/해시 조절)
                 if images:
-                    try:
-                        from modules.news_poster.image_handler import ImageHandler
-                        image_handler = ImageHandler(self.settings)
-                        image_handler.cleanup()
-                        processed_folder = image_handler.process_and_watermark(images)
-                        if processed_folder and os.path.exists(processed_folder):
-                            valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
-                            images = [
-                                os.path.join(processed_folder, f)
-                                for f in os.listdir(processed_folder)
-                                if os.path.splitext(f)[1].lower() in valid_exts and not f.startswith('.')
-                            ]
-                            print(f"✅ 카페 예약 이미지 후처리(워터마크/EXIF/GPS) 완료: {len(images)}개")
-                    except Exception as e:
-                        print(f"⚠️ 카페 예약 이미지 후처리 중 오류 발생: {e}")
+                    images = self._process_cafe_images(images)
                 success = cafe_auto.post_to_cafe(cafe_url, menu_id, result.get('title', '제목 없음'), result.get('content', ''), image_paths=images)
                 
                 if success:
@@ -4479,10 +4489,8 @@ class BlogWriterApp:
     def create_image_folders(self):
         """10개의 이미지 폴더를 생성합니다."""
         try:
-            blog_photo_dir = os.path.join(self.user_data_dir, '블로그사진폴더')
-            if not os.path.exists(blog_photo_dir):
-                os.makedirs(blog_photo_dir)
-                print(f"블로그사진폴더 생성 완료: {blog_photo_dir}")
+            blog_photo_dir = self._get_blog_cafe_photo_dir(create=True)
+            print(f"블로그·카페 통합 사진 폴더 확인 완료: {blog_photo_dir}")
                 
             for i in range(1, 11):
                 folder_name = f"default_images_{i}"
@@ -4568,11 +4576,92 @@ class BlogWriterApp:
                 return alt
         return None
 
-    def get_images_to_upload(self, platform='blog', title=None):
+    def _get_blog_cafe_photo_dir(self, create=False):
+        """Return unified Blog+Cafe photo root (with legacy 블로그사진폴더 fallback)."""
+        return resolve_blog_cafe_photo_dir(self.user_data_dir, create=create)
+
+    def _is_under_shared_photo_root(self, folder_path):
+        """Return True if folder_path is inside the unified Blog+Cafe photo root."""
+        if not folder_path:
+            return False
+        import unicodedata
+        target_abs = unicodedata.normalize('NFC', os.path.abspath(folder_path))
+        for root_name in (SHARED_BLOG_CAFE_PHOTO_DIR_NAME, LEGACY_BLOG_PHOTO_DIR_NAME):
+            candidate_root = os.path.join(self.user_data_dir, root_name)
+            root_abs = unicodedata.normalize('NFC', os.path.abspath(candidate_root))
+            try:
+                if os.path.commonpath([target_abs, root_abs]) == root_abs:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _sample_media_files(self, file_paths, allow_video=False, min_count=6, max_count=10):
+        """Sample min_count~max_count media files per post (at most 1 video when allow_video=True)."""
+        image_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+        video_exts = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+        images = []
+        videos = []
+        for path in (file_paths or []):
+            if not path:
+                continue
+            fname = os.path.basename(path)
+            if fname.startswith('.'):
+                continue
+            ext = os.path.splitext(fname)[1].lower()
+            if ext in image_exts:
+                images.append(path)
+            elif allow_video and ext in video_exts:
+                videos.append(path)
+
+        chosen_videos = random.sample(videos, 1) if (allow_video and videos) else []
+        total_pool = len(images) + len(chosen_videos)
+        if total_pool == 0:
+            return []
+
+        if total_pool <= min_count:
+            chosen_images = list(images)
+            random.shuffle(chosen_images)
+        else:
+            target_total = random.randint(min_count, min(max_count, total_pool))
+            img_target = max(0, min(len(images), target_total - len(chosen_videos)))
+            chosen_images = random.sample(images, img_target)
+
+        result = chosen_images + chosen_videos
+        print(
+            f"[Step 2] [MediaSampler] 플랫폼 샘플링 완료: 총 {len(result)}개 "
+            f"(사진 {len(chosen_images)}장, 영상 {len(chosen_videos)}개 / 원본 {len(file_paths or [])}개) (상태: 성공)"
+        )
+        return result
+
+    def _process_cafe_images(self, images):
+        """Apply ImageHandler watermark/EXIF/GPS processing for Cafe uploads (image-only)."""
+        if not images:
+            return []
+        try:
+            from modules.news_poster.image_handler import ImageHandler
+            image_handler = ImageHandler(self.settings)
+            image_handler.cleanup()
+            processed_folder = image_handler.process_and_watermark(images)
+            if processed_folder and os.path.exists(processed_folder):
+                valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+                processed = [
+                    os.path.join(processed_folder, f)
+                    for f in sorted(os.listdir(processed_folder))
+                    if os.path.splitext(f)[1].lower() in valid_exts and not f.startswith('.')
+                ]
+                if processed:
+                    print(f"[Step 3] [CafeImageHandler] 카페 이미지 후처리(워터마크/EXIF/GPS) 완료: {len(processed)}장 (상태: 성공)")
+                    return processed
+        except Exception as e:
+            print(f"⚠️ 카페 이미지 후처리 중 오류 발생: {e}")
+        return images
+
+    def get_images_to_upload(self, platform='blog', title=None, text=None):
         """현재 상태에서 업로드할 이미지 파일 경로 리스트를 반환합니다."""
         try:
             if title and platform in ('blog', 'cafe'):
-                folder_path = self.get_smart_image_folder(title, platform=platform)
+                folder_path = self.get_smart_image_folder(title, platform=platform, text=text)
             else:
                 folder_path = self.get_next_image_folder(platform=platform)
             if not folder_path or not os.path.exists(folder_path):
@@ -4589,17 +4678,16 @@ class BlogWriterApp:
             if not image_paths:
                 print(f"ℹ️ {folder_path} 폴더에 이미지가 없어 업로드를 생략합니다.")
                 return []
-            # 폴더 사용 이력 업데이트도 함께 진행 (한 번 가져오면 사용한 것으로 간주)
-            folder_name = os.path.basename(folder_path)
-            # save_used_folder 가 별도 정의되어 있을 가능성 확인 필요하나, 
-            # 여기서는 save_used_folders 인터페이스에 맞게 관리됩니다 (get_next_image_folder 내부에서 처리됨)
-            
+
+            if platform == 'cafe':
+                image_paths = self._sample_media_files(image_paths, allow_video=False, min_count=6, max_count=10)
+
             return image_paths
         except Exception as e:
             print(f"이미지 목록 가져오기 오류: {e}")
             return []
-            
-    def get_smart_image_folder(self, title, platform='blog'):
+
+    def get_smart_image_folder(self, title, platform='blog', text=None):
         """주제(title)를 기반으로 스마트 이미지 폴더 매칭을 수행합니다.
            매칭되는 폴더가 없거나 이미지가 없는 경우, get_next_image_folder() 로 폴백합니다."""
         if not title:
@@ -4607,11 +4695,12 @@ class BlogWriterApp:
             
         try:
             from folder_manager import ImageFolderManager
-            # folder_manager는 self.user_data_dir 및 플랫폼 루트 기준으로 초기화
+            # folder_manager는 self.user_data_dir 및 통합 루트 기준으로 초기화
             folder_manager = ImageFolderManager(base_dir=self.user_data_dir, platform=platform)
             
             # 1. 스마트 이미지 매칭 수행
-            matched_folder_name = folder_manager.find_matching_folder(text=title, title=title)
+            search_body = text if text is not None else title
+            matched_folder_name = folder_manager.find_matching_folder(text=search_body, title=title)
             
             if matched_folder_name:
                 import unicodedata
@@ -4664,29 +4753,51 @@ class BlogWriterApp:
                 pass
             return False
 
-        # 기준 디렉토리 설정 (블로그는 '블로그사진폴더', 카페는 '카페사진폴더' 우선)
+        def has_cafe_images(path):
+            if not path or not os.path.exists(path): return False
+            try:
+                for f in os.listdir(path):
+                    if not f.startswith('.') and f.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp')):
+                        return True
+            except:
+                pass
+            return False
+
+        # 기준 디렉토리 설정 (블로그·카페는 통합 사진 폴더 우선, 레거시 블로그사진폴더 폴백)
         base_search_dir = self.base_dir
         if platform == 'blog':
-            blog_photo_dir = os.path.join(self.user_data_dir, '블로그사진폴더')
-            if os.path.exists(blog_photo_dir):
-                base_search_dir = blog_photo_dir
+            shared_dir = self._get_blog_cafe_photo_dir(create=False)
+            if os.path.exists(shared_dir):
+                base_search_dir = shared_dir
         elif platform == 'cafe':
-            cafe_photo_dir = os.path.join(self.user_data_dir, '카페사진폴더')
-            if os.path.exists(cafe_photo_dir):
-                base_search_dir = cafe_photo_dir
-
-            # 카페는 '카페사진_1..10' -> 'cafe_images_1..10' -> 'default_images_1..10' 순서로 후보 구성
             import unicodedata
+            shared_dir = self._get_blog_cafe_photo_dir(create=False)
+            base_search_dir = shared_dir if os.path.exists(shared_dir) else self.base_dir
+
+            # 1순위: 통합 사진 폴더 내 default_images_1..10 및 default_images (동영상 제외 이미지 전용)
             candidate_folders = []
-            for cand_prefix in ("카페사진", "cafe_images", "default_images"):
-                for i in range(1, 11):
-                    fname = f"{cand_prefix}_{i}"
-                    resolved = self._resolve_nfc_nfd_dir(base_search_dir, fname)
-                    if resolved and has_images(resolved):
-                        candidate_folders.append((unicodedata.normalize('NFC', fname), resolved))
+            for i in range(1, 11):
+                fname = f"default_images_{i}"
+                resolved = self._resolve_nfc_nfd_dir(base_search_dir, fname)
+                if resolved and has_cafe_images(resolved):
+                    candidate_folders.append((unicodedata.normalize('NFC', fname), resolved))
+            resolved_def = self._resolve_nfc_nfd_dir(base_search_dir, "default_images")
+            if resolved_def and has_cafe_images(resolved_def):
+                candidate_folders.append(("default_images", resolved_def))
+
+            # 2순위 최후 폴백: 기존 레거시 카페사진폴더 ('카페사진_1..10' / 'cafe_images_1..10')
+            if not candidate_folders:
+                legacy_cafe_dir = self._resolve_nfc_nfd_dir(self.user_data_dir, '카페사진폴더')
+                if legacy_cafe_dir and os.path.exists(legacy_cafe_dir):
+                    for cand_prefix in ("카페사진", "cafe_images"):
+                        for i in range(1, 11):
+                            fname = f"{cand_prefix}_{i}"
+                            resolved = self._resolve_nfc_nfd_dir(legacy_cafe_dir, fname)
+                            if resolved and has_cafe_images(resolved):
+                                candidate_folders.append((unicodedata.normalize('NFC', fname), resolved))
 
             if not candidate_folders:
-                print("ℹ️ 사용 가능한 cafe 전용 이미지 폴더(카페사진_1..10)가 없습니다. 이미지 없이 업로드를 진행합니다.")
+                print("ℹ️ 사용 가능한 cafe 이미지 폴더가 없습니다. 이미지 없이 업로드를 진행합니다.")
                 return None
 
             norm_used = {unicodedata.normalize('NFC', u) for u in used_folders}
@@ -6189,6 +6300,7 @@ class BlogWriterApp:
             image_mode_val = image_mode.value if image_mode else "auto"
             custom_images_folder = None
             images_available = False
+            from_manual_mode = False
             
             if target_folder and os.path.exists(target_folder):
                 # 1순위: 폴더 감지 모드 등에서 명시적으로 넘긴 폴더
@@ -6200,6 +6312,7 @@ class BlogWriterApp:
                 if manual_path and manual_path.value and os.path.exists(manual_path.value):
                     custom_images_folder = manual_path.value
                     images_available = True
+                    from_manual_mode = True
             elif image_mode_val == "auto":
                 # 3순위: 스마트 매칭
                 try:
@@ -6234,9 +6347,26 @@ class BlogWriterApp:
                     
                     # 🌟 [버그 픽스] 이전 작업의 임시/처리된 이미지 초기화 (엄청난 양의 사진 누적 방지)
                     image_handler.cleanup()
-                    
-                    # ImageHandler.process_and_watermark는 내부적으로 settings를 참조하므로 폴더 경로만 전달
-                    processed_folder = image_handler.process_and_watermark(custom_images_folder)
+
+                    # 자동포스팅 라이브러리 폴더일 때만 6~10장 랜덤 샘플링 (현장/감지/수동 폴더는 원본 전체 유지)
+                    should_sample_auto = (
+                        not is_field_post
+                        and not is_detection_mode
+                        and not from_manual_mode
+                        and self._is_under_shared_photo_root(custom_images_folder)
+                    )
+                    process_input = custom_images_folder
+                    if should_sample_auto and os.path.isdir(custom_images_folder):
+                        raw_files = [
+                            os.path.join(custom_images_folder, f)
+                            for f in sorted(os.listdir(custom_images_folder))
+                            if not f.startswith('.') and os.path.isfile(os.path.join(custom_images_folder, f))
+                        ]
+                        sampled_files = self._sample_media_files(raw_files, allow_video=True, min_count=6, max_count=10)
+                        if sampled_files:
+                            process_input = sampled_files
+
+                    processed_folder = image_handler.process_and_watermark(process_input)
                     if processed_folder:
                         custom_images_folder = processed_folder
                         print(f"✅ 이미지 후처리(워터마크/EXIF/GPS) 완료: {custom_images_folder}")
@@ -11960,6 +12090,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
 
             if images:
                 print(f"📸 카페 업로드용 이미지 {len(images)}개 확보")
+                images = self._process_cafe_images(images)
 
             # 독립된 카페 자동화 모듈 호출
             start_time = time.time()

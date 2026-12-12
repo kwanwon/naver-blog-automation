@@ -1,18 +1,20 @@
 import os
 import sys
+import unicodedata
 from pathlib import Path
 
-# 🟢 블로그자동화_데이터 필수 16개 표준 폴더 목록 (Windows / macOS 공통 완벽 보장)
+SHARED_BLOG_CAFE_PHOTO_DIR_NAME = '자동포스팅용블로그-카페사진폴더'
+LEGACY_BLOG_PHOTO_DIR_NAME = '블로그사진폴더'
+
+# 🟢 블로그자동화_데이터 필수 표준 폴더 목록 (Windows / macOS 공통 완벽 보장)
 DEFAULT_APP_DATA_SUBDIRS = [
     '밴드_수동이미지',
     '밴드_수동이미지_백업',
     '밴드_수동이미지_실패',
     '밴드사진폴더',
     '블로그_카페_수동이미지',
-    '블로그사진폴더',
     '수동업로드',
     '수동이미지',
-    '카페사진폴더',
     'config',
     'data',
     'default_images',
@@ -22,20 +24,62 @@ DEFAULT_APP_DATA_SUBDIRS = [
     'temp'
 ]
 
+
+def _find_existing_subdir(base_dir: str, folder_name: str):
+    """Resolve an existing subdirectory under base_dir across NFC/NFD normalization."""
+    if not base_dir or not folder_name:
+        return None
+    for cand_name in (
+        folder_name,
+        unicodedata.normalize('NFC', folder_name),
+        unicodedata.normalize('NFD', folder_name),
+    ):
+        cand_path = os.path.join(base_dir, cand_name)
+        if os.path.isdir(cand_path):
+            return cand_path
+    return None
+
+
+def _dir_has_non_hidden_content(dir_path: str) -> bool:
+    """Return True if dir_path contains at least one non-hidden file."""
+    if not dir_path or not os.path.isdir(dir_path):
+        return False
+    try:
+        for _, dirnames, files in os.walk(dir_path):
+            dirnames[:] = [d for d in dirnames if not d.startswith('.')]
+            if any(not f.startswith('.') for f in files):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def resolve_blog_cafe_photo_dir(base_dir: str, create: bool = False) -> str:
+    """Resolve unified Blog+Cafe photo root with cross-platform legacy fallback."""
+    new_dir = _find_existing_subdir(base_dir, SHARED_BLOG_CAFE_PHOTO_DIR_NAME)
+    legacy_dir = _find_existing_subdir(base_dir, LEGACY_BLOG_PHOTO_DIR_NAME)
+
+    if new_dir and (not legacy_dir or _dir_has_non_hidden_content(new_dir)):
+        return new_dir
+    if legacy_dir:
+        return legacy_dir
+
+    target = os.path.join(base_dir, SHARED_BLOG_CAFE_PHOTO_DIR_NAME)
+    if create:
+        os.makedirs(target, exist_ok=True)
+    return target
+
+
 def _has_existing_user_data(base_path: str) -> bool:
     """Checks if a legacy Windows data directory already contains user settings or photos."""
     if not os.path.exists(base_path):
         return False
     if os.path.exists(os.path.join(base_path, 'config', 'user_settings.txt')):
         return True
-    blog_photo_dir = os.path.join(base_path, '블로그사진폴더')
-    if os.path.isdir(blog_photo_dir):
-        try:
-            for root, _, files in os.walk(blog_photo_dir):
-                if any(not f.startswith('.') for f in files):
-                    return True
-        except Exception:
-            pass
+    for folder_name in (SHARED_BLOG_CAFE_PHOTO_DIR_NAME, LEGACY_BLOG_PHOTO_DIR_NAME):
+        photo_dir = _find_existing_subdir(base_path, folder_name)
+        if photo_dir and _dir_has_non_hidden_content(photo_dir):
+            return True
     return False
 
 
@@ -95,13 +139,19 @@ def get_app_data_dir() -> str:
     # Ensure base directory exists
     os.makedirs(base_path, exist_ok=True)
 
-    # Ensure all 16 standard subdirectories exist
+    # Ensure all standard subdirectories exist
     for sub in DEFAULT_APP_DATA_SUBDIRS:
         sub_path = os.path.join(base_path, sub)
         try:
             os.makedirs(sub_path, exist_ok=True)
         except Exception:
             pass
+
+    # Ensure unified Blog+Cafe photo root exists without shadowing legacy 블로그사진폴더
+    try:
+        resolve_blog_cafe_photo_dir(base_path, create=True)
+    except Exception:
+        pass
 
     # 🆕 필수 설정 파일 자동 시딩 (초기 설치 후 user_settings.txt 또는 app_settings.json이 없을 때 기본값 안전 복사)
     try:

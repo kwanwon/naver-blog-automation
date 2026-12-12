@@ -1600,14 +1600,22 @@
         if (id) removePhotoById(id);
       });
 
-      window.addEventListener("pagehide", () => {
+      window.addEventListener("pagehide", (e) => {
         stopPolling();
-        state.files.forEach((item) => {
-          if (item.thumbUrl) {
-            URL.revokeObjectURL(item.thumbUrl);
-            item.thumbUrl = null;
-          }
-        });
+        if (!e.persisted) {
+          state.files.forEach((item) => {
+            if (item.thumbUrl) {
+              URL.revokeObjectURL(item.thumbUrl);
+              item.thumbUrl = null;
+            }
+          });
+        }
+      });
+
+      window.addEventListener("pageshow", (e) => {
+        if (e.persisted && isPaired() && state.activeTab === "remote") {
+          refreshStatus(false);
+        }
       });
 
       loadCredentialsAndParams();

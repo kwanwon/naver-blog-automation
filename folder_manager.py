@@ -6,16 +6,36 @@ import json
 from datetime import datetime
 import unicodedata
 
+from utils.path_utils import (
+    SHARED_BLOG_CAFE_PHOTO_DIR_NAME,
+    resolve_blog_cafe_photo_dir,
+)
+
+
 class ImageFolderManager:
     """이미지 폴더 순환 관리 클래스"""
-    
+
+    IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.gif', '.webp')
+    MEDIA_EXTS = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.mp4', '.mov', '.avi', '.mkv', '.webm')
+
     def __init__(self, base_dir=None, platform='blog'):
         self.base_dir = base_dir if base_dir else os.path.abspath(".")
         self.platform = platform
-        self.photo_root_name = '카페사진폴더' if platform == 'cafe' else '블로그사진폴더'
-        self.rules_filename = 'smart_folder_rules_cafe.json' if platform == 'cafe' else 'smart_folder_rules.json'
+        self.photo_root_name = SHARED_BLOG_CAFE_PHOTO_DIR_NAME
+        self.rules_filename = 'smart_folder_rules.json'
         self.config_file = os.path.join(self.base_dir, 'config', 'folder_index.json')
         self.ensure_config_dir()
+
+    def _get_photo_root_dir(self):
+        """Return existing unified Blog+Cafe photo root under base_dir, or None."""
+        resolved = resolve_blog_cafe_photo_dir(self.base_dir, create=False)
+        if resolved and os.path.isdir(resolved):
+            return resolved
+        return None
+
+    def _allowed_exts(self):
+        """Exclude video extensions for Cafe while keeping full media for Blog."""
+        return self.IMAGE_EXTS if self.platform == 'cafe' else self.MEDIA_EXTS
 
     def _is_rotation_folder(self, folder_name):
         """Return True when folder_name is a numbered rotation folder (not a topic folder)."""
@@ -49,12 +69,15 @@ class ImageFolderManager:
         """사용 가능한 이미지 폴더 목록 반환"""
         folders = []
         
-        # 플랫폼별 사진 루트 경로를 먼저 확인 ('블로그사진폴더' / '카페사진폴더')
-        photo_root_dir = os.path.join(self.base_dir, self.photo_root_name)
-        search_base = photo_root_dir if os.path.exists(photo_root_dir) else self.base_dir
+        # 통합 사진 루트 경로를 먼저 확인 (미존재 시 base_dir 폴백)
+        photo_root_dir = self._get_photo_root_dir()
+        search_base = photo_root_dir if photo_root_dir else self.base_dir
         
         if self.platform == 'cafe':
-            for prefix in ('카페사진', 'cafe_images', 'default_images'):
+            default_folder = self._resolve_existing_dir(search_base, 'default_images')
+            if default_folder and self._has_images(default_folder):
+                folders.append(os.path.basename(default_folder))
+            for prefix in ('default_images', '카페사진', 'cafe_images'):
                 for i in range(1, 11):
                     folder_name = f'{prefix}_{i}'
                     resolved = self._resolve_existing_dir(search_base, folder_name)
@@ -63,27 +86,28 @@ class ImageFolderManager:
             return folders
         
         # default_images 폴더 확인
-        default_folder = os.path.join(search_base, 'default_images')
-        if os.path.exists(default_folder) and self._has_images(default_folder):
-            folders.append('default_images')
+        default_folder = self._resolve_existing_dir(search_base, 'default_images')
+        if default_folder and self._has_images(default_folder):
+            folders.append(os.path.basename(default_folder))
         
         # default_images_1부터 default_images_10까지 확인
         for i in range(1, 11):
             folder_name = f'default_images_{i}'
-            folder_path = os.path.join(search_base, folder_name)
-            if os.path.exists(folder_path) and self._has_images(folder_path):
-                folders.append(folder_name)
+            folder_path = self._resolve_existing_dir(search_base, folder_name)
+            if folder_path and self._has_images(folder_path):
+                folders.append(os.path.basename(folder_path))
         
         return folders
     
     def _has_images(self, folder_path):
-        """폴더에 이미지 파일이 있는지 확인"""
+        """폴더에 허용된 미디어 파일이 있는지 확인 (카페는 동영상 제외)"""
+        allowed_exts = self._allowed_exts()
         try:
             for file in os.listdir(folder_path):
-                if file.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp', '.mp4', '.mov', '.avi', '.mkv', '.webm')):
+                if not file.startswith('.') and file.lower().endswith(allowed_exts):
                     return True
             return False
-        except:
+        except Exception:
             return False
     
     def load_folder_index(self):
@@ -147,13 +171,13 @@ class ImageFolderManager:
         return next_folder
     
     def get_folder_path(self, folder_name):
-        """폴더명으로 전체 경로 반환 (플랫폼별 사진 루트 우선 탐색 및 macOS 자모음 정규화 처리)"""
+        """폴더명으로 전체 경로 반환 (통합 사진 루트 우선 탐색 및 macOS 자모음 정규화 처리)"""
         if not folder_name:
             return None
             
-        # 1. 플랫폼별 사진 루트('블로그사진폴더' / '카페사진폴더') 하위 경로를 1순위로 조립 및 검사
-        photo_root_dir = os.path.join(self.base_dir, self.photo_root_name)
-        if os.path.exists(photo_root_dir):
+        # 1. 통합 사진 루트('자동포스팅용블로그-카페사진폴더' 또는 레거시 '블로그사진폴더') 하위 경로를 1순위로 검사
+        photo_root_dir = self._get_photo_root_dir()
+        if photo_root_dir:
             resolved = self._resolve_existing_dir(photo_root_dir, folder_name)
             return resolved if resolved else os.path.join(photo_root_dir, folder_name)
             
@@ -162,15 +186,16 @@ class ImageFolderManager:
         return resolved_fallback if resolved_fallback else os.path.join(self.base_dir, folder_name)
     
     def get_images_from_folder(self, folder_name):
-        """특정 폴더에서 이미지 파일 목록 반환"""
+        """특정 폴더에서 허용된 미디어 파일 목록 반환 (카페는 동영상 제외)"""
         folder_path = self.get_folder_path(folder_name)
         if not folder_path or not os.path.exists(folder_path):
             return []
         
         images = []
+        allowed_exts = self._allowed_exts()
         try:
             for file in os.listdir(folder_path):
-                if file.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp', '.mp4', '.mov', '.avi', '.mkv', '.webm')):
+                if not file.startswith('.') and file.lower().endswith(allowed_exts):
                     full_path = os.path.join(folder_path, file)
                     images.append(full_path)
         except Exception as e:
@@ -233,9 +258,9 @@ class ImageFolderManager:
         
         folders = []
         
-        # Check platform photo root priority ('블로그사진폴더' / '카페사진폴더')
-        photo_root_dir = os.path.join(self.base_dir, self.photo_root_name)
-        scan_base = photo_root_dir if os.path.exists(photo_root_dir) else self.base_dir
+        # Check unified photo root priority (자동포스팅용블로그-카페사진폴더 / legacy 블로그사진폴더)
+        photo_root_dir = self._get_photo_root_dir()
+        scan_base = photo_root_dir if photo_root_dir else self.base_dir
         
         try:
             for item in os.listdir(scan_base):
@@ -261,7 +286,10 @@ class ImageFolderManager:
             return 5
         elif '대련' in name or 'sparring' in name:
             return 4
-        elif '기술' in name or 'technique' in name:
+        elif any(
+            tok in name
+            for tok in ('기술', 'technique', '발차기', '호신술', '낙법', '시범', '줄넘기', '외발자전거', '캠프')
+        ):
             return 3
         elif '체육' in name or 'sports' in name or '종목' in name:
             return 2
@@ -337,7 +365,7 @@ class ImageFolderManager:
             
         return current_rules
 
-    def find_matching_folder(self, text, title):
+    def find_matching_folder(self, text, title=""):
         """Analyze post title & body to select the best matching image folder."""
         print(f"[Step 1] [FolderManager] 스마트 이미지 매칭 수행 (주제: '{title}') (상태: 시도)")
         rules = self.load_smart_rules()

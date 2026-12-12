@@ -158,20 +158,22 @@ class ImageHandler:
         """
         print(f"[Step] [ImageHandler] Starting watermark & processing pipeline (Logo: {logo_path})")
         
-        # Ensure image_paths is a list of files
+        # Ensure image_paths is a list of image files, copying video files directly
         import shutil
+        valid_image_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+        video_exts = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+
         if isinstance(image_paths, str):
             if os.path.isdir(image_paths):
                 print(f"[Step] [ImageHandler] Input is a directory: {image_paths}")
-                valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
                 files = []
-                for f in os.listdir(image_paths):
+                for f in sorted(os.listdir(image_paths)):
                     if f.startswith("."):
                         continue
                     full_path = os.path.join(image_paths, f)
                     if os.path.isfile(full_path):
                         ext = os.path.splitext(f)[1].lower()
-                        if ext in valid_exts:
+                        if ext in valid_image_exts:
                             files.append(full_path)
                         else:
                             # Copy non-image files (like videos) directly to processed_dir
@@ -183,9 +185,40 @@ class ImageHandler:
                                 print(f"[Error] [ImageHandler] Failed to copy {f}: {e}")
                 image_paths = files
             elif os.path.isfile(image_paths):
-                image_paths = [image_paths]
+                ext = os.path.splitext(image_paths)[1].lower()
+                if ext in video_exts:
+                    out_path = os.path.join(self.processed_dir, os.path.basename(image_paths))
+                    try:
+                        shutil.copy2(image_paths, out_path)
+                        print(f"[Step] [ImageHandler] Copied video file: {os.path.basename(image_paths)}")
+                    except Exception as e:
+                        print(f"[Error] [ImageHandler] Failed to copy {os.path.basename(image_paths)}: {e}")
+                    image_paths = []
+                else:
+                    image_paths = [image_paths]
             else:
                 image_paths = []
+        elif isinstance(image_paths, (list, tuple)):
+            files = []
+            for full_path in image_paths:
+                if not full_path or not isinstance(full_path, str):
+                    continue
+                fname = os.path.basename(full_path)
+                if fname.startswith(".") or not os.path.isfile(full_path):
+                    continue
+                ext = os.path.splitext(fname)[1].lower()
+                if ext in valid_image_exts:
+                    files.append(full_path)
+                elif ext in video_exts:
+                    out_path = os.path.join(self.processed_dir, fname)
+                    try:
+                        shutil.copy2(full_path, out_path)
+                        print(f"[Step] [ImageHandler] Copied non-image file: {fname}")
+                    except Exception as e:
+                        print(f"[Error] [ImageHandler] Failed to copy {fname}: {e}")
+            image_paths = files
+        else:
+            image_paths = []
 
         # 1. Load user settings to override logo path, get watermark size and GPS
         import json

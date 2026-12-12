@@ -17,10 +17,12 @@ import flet as ft
 import requests
 
 from utils.path_utils import (
+    SHARED_BLOG_CAFE_PHOTO_DIR_NAME,
     get_ai_settings_path,
     get_app_settings_path,
     get_config_dir,
     get_user_settings_path,
+    resolve_blog_cafe_photo_dir,
 )
 from utils.security_utils import deobfuscate_dict_fields, obfuscate_dict_fields
 
@@ -241,9 +243,10 @@ def _get_platform_photo_summary(
     root_folder_name: str,
     default_folder_name: str,
     default_display_label: str,
+    resolved_root_dir: Optional[str] = None,
 ) -> dict:
-    """Scan a platform photo folder (블로그사진폴더 / 카페사진폴더) and return counts + breakdown."""
-    photo_root_dir = os.path.join(user_data_dir, root_folder_name)
+    """Scan a platform photo folder (자동포스팅용블로그-카페사진폴더) and return counts + breakdown."""
+    photo_root_dir = resolved_root_dir or os.path.join(user_data_dir, root_folder_name)
     default_dir = os.path.join(photo_root_dir, default_folder_name)
     os.makedirs(default_dir, exist_ok=True)
 
@@ -309,22 +312,26 @@ def _get_platform_photo_summary(
 
 
 def get_blog_photo_summary(user_data_dir: str) -> dict:
-    """Scan 블로그사진폴더 and return total counts + per-folder breakdown."""
+    """Scan unified Blog+Cafe photo root and return total counts + per-folder breakdown."""
+    shared_root = resolve_blog_cafe_photo_dir(user_data_dir, create=True)
     return _get_platform_photo_summary(
         user_data_dir=user_data_dir,
-        root_folder_name="블로그사진폴더",
+        root_folder_name=os.path.basename(shared_root) or SHARED_BLOG_CAFE_PHOTO_DIR_NAME,
         default_folder_name="default_images_1",
         default_display_label="기본 사진함 (default_images_1)",
+        resolved_root_dir=shared_root,
     )
 
 
 def get_cafe_photo_summary(user_data_dir: str) -> dict:
-    """Scan 카페사진폴더 and return total counts + per-folder breakdown."""
+    """Scan unified Blog+Cafe photo root for Cafe tab and return counts + breakdown."""
+    shared_root = resolve_blog_cafe_photo_dir(user_data_dir, create=True)
     return _get_platform_photo_summary(
         user_data_dir=user_data_dir,
-        root_folder_name="카페사진폴더",
-        default_folder_name="카페사진_1",
-        default_display_label="카페 기본함 (카페사진_1)",
+        root_folder_name=os.path.basename(shared_root) or SHARED_BLOG_CAFE_PHOTO_DIR_NAME,
+        default_folder_name="default_images_1",
+        default_display_label="기본 사진함 (default_images_1)",
+        resolved_root_dir=shared_root,
     )
 
 
@@ -356,13 +363,14 @@ def _create_platform_topic_photo_folder(
     user_data_dir: str,
     folder_name: str,
     root_folder_name: str,
+    resolved_root_dir: Optional[str] = None,
 ) -> Tuple[bool, str, str]:
     """Create a sanitized topic subfolder inside the given platform photo root."""
     clean = unicodedata.normalize("NFC", (folder_name or "").strip())
     clean = re.sub(r'[\\/:*?"<>|]', "_", clean).strip(". ")
     if not clean:
         return False, "폴더 이름을 입력해 주세요.", ""
-    photo_root_dir = os.path.join(user_data_dir, root_folder_name)
+    photo_root_dir = resolved_root_dir or os.path.join(user_data_dir, root_folder_name)
     target = os.path.join(photo_root_dir, clean)
     try:
         os.makedirs(target, exist_ok=True)
@@ -372,13 +380,25 @@ def _create_platform_topic_photo_folder(
 
 
 def create_topic_photo_folder(user_data_dir: str, folder_name: str) -> Tuple[bool, str, str]:
-    """Create a sanitized topic subfolder inside 블로그사진폴더."""
-    return _create_platform_topic_photo_folder(user_data_dir, folder_name, "블로그사진폴더")
+    """Create a sanitized topic subfolder inside unified Blog+Cafe photo root."""
+    shared_root = resolve_blog_cafe_photo_dir(user_data_dir, create=True)
+    return _create_platform_topic_photo_folder(
+        user_data_dir,
+        folder_name,
+        SHARED_BLOG_CAFE_PHOTO_DIR_NAME,
+        resolved_root_dir=shared_root,
+    )
 
 
 def create_cafe_topic_photo_folder(user_data_dir: str, folder_name: str) -> Tuple[bool, str, str]:
-    """Create a sanitized topic subfolder inside 카페사진폴더."""
-    return _create_platform_topic_photo_folder(user_data_dir, folder_name, "카페사진폴더")
+    """Create a sanitized topic subfolder inside unified Blog+Cafe photo root."""
+    shared_root = resolve_blog_cafe_photo_dir(user_data_dir, create=True)
+    return _create_platform_topic_photo_folder(
+        user_data_dir,
+        folder_name,
+        SHARED_BLOG_CAFE_PHOTO_DIR_NAME,
+        resolved_root_dir=shared_root,
+    )
 
 
 def test_gemini_api_key(api_key: str) -> Tuple[bool, str]:
@@ -512,23 +532,61 @@ def _make_pill(label_text: ft.Text, on_click_fn: Callable, tooltip: str) -> ft.C
 
 
 def _is_naver_driver_alive(app) -> bool:
-    """Check whether the tracked Selenium browser is actually open and past login."""
-    for attr in ("browser_driver", "driver"):
-        drv = getattr(app, attr, None)
-        if drv is None:
-            continue
-        try:
-            handles = drv.window_handles
-            if not handles:
-                setattr(app, attr, None)
+    """Check whether the tracked Selenium browser is actually open and past login.
+
+    Thread-safe: if another thread holds app.browser_lock (actively posting),
+    avoid touching Selenium concurrently and treat an attached driver as alive.
+    Never clear the driver reference on transient errors (e.g. open alert popups).
+    """
+    lock = getattr(app, "browser_lock", None)
+    acquired = False
+    if lock is not None:
+        acquired = lock.acquire(blocking=False)
+        if not acquired:
+            return any(getattr(app, attr, None) is not None for attr in ("browser_driver", "driver"))
+    elif getattr(app, "is_browser_busy", False):
+        return any(getattr(app, attr, None) is not None for attr in ("browser_driver", "driver"))
+
+    dead_exc_names = {"InvalidSessionIdException", "NoSuchWindowException"}
+    dead_msg_tokens = (
+        "invalid session",
+        "no such window",
+        "target window already closed",
+        "chrome not reachable",
+        "not reachable",
+        "disconnected",
+        "connection refused",
+        "max retries exceeded",
+    )
+
+    try:
+        for attr in ("browser_driver", "driver"):
+            drv = getattr(app, attr, None)
+            if drv is None:
                 continue
-            cur_url = str(getattr(drv, "current_url", "") or "").lower()
-            if "nidlogin" in cur_url:
-                return False
-            return True
-        except Exception:
-            setattr(app, attr, None)
-    return False
+            try:
+                handles = drv.window_handles
+                if not handles:
+                    setattr(app, attr, None)
+                    continue
+                cur_url = str(getattr(drv, "current_url", "") or "").lower()
+                if "nidlogin" in cur_url:
+                    return False
+                return True
+            except Exception as ex:
+                exc_name = type(ex).__name__
+                msg = str(ex).lower()
+                if exc_name == "UnexpectedAlertPresentException" or "unexpected alert" in msg:
+                    return True
+                if exc_name in dead_exc_names or any(tok in msg for tok in dead_msg_tokens):
+                    setattr(app, attr, None)
+                    continue
+                # Transient error (e.g. momentary timeout during navigation): keep driver reference
+                return True
+        return False
+    finally:
+        if acquired and lock is not None:
+            lock.release()
 
 
 def build_readiness_status_bar(
@@ -870,7 +928,7 @@ def build_blog_photo_box(
         create_folder_fn=create_topic_photo_folder,
         default_key="default_images_1",
         default_label="기본 사진함 (default_images_1)",
-        box_title="📷 간편 사진함",
+        box_title="📷 블로그·카페 통합 사진함 (자동포스팅용블로그-카페사진폴더)",
         helper_text_str="폴더를 직접 찾아 들어갈 필요 없이 아래 버튼으로 바로 사진을 넣으세요.",
         picker_title="블로그에 사용할 사진을 선택하세요 (여러 장 가능)",
         accent_color=ft.Colors.BLUE_700,
@@ -892,10 +950,10 @@ def build_cafe_photo_box(
         app=app,
         summary_fn=get_cafe_photo_summary,
         create_folder_fn=create_cafe_topic_photo_folder,
-        default_key="카페사진_1",
-        default_label="카페 기본함 (카페사진_1)",
-        box_title="☕ 카페 간편 사진함 (카페사진폴더)",
-        helper_text_str="10장 이하 1개 글, 10장 초과 시 자동 분할 발행됩니다. (주제별 폴더도 자동 매칭)",
+        default_key="default_images_1",
+        default_label="기본 사진함 (default_images_1)",
+        box_title="☕ 카페 통합 사진함 (블로그와 같은 폴더 공유)",
+        helper_text_str="블로그와 같은 주제별 폴더에서 6~10장을 랜덤 선택해 발행합니다. (동영상은 카페에서 자동 제외)",
         picker_title="카페에 사용할 사진을 선택하세요 (여러 장 가능)",
         accent_color=ft.Colors.BROWN_700,
         title_color=ft.Colors.BROWN_900,
