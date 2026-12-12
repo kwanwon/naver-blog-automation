@@ -401,6 +401,21 @@
       border-color: var(--primary);
       color: var(--primary-dark);
     }
+    .preset-select {
+      width: 100%;
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      padding: 11px 12px;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text);
+      background: #ffffff;
+      outline: none;
+      margin-bottom: 10px;
+    }
+    .preset-select:focus {
+      border-color: var(--primary);
+    }
 
     .cmd-links {
       display: flex;
@@ -800,15 +815,51 @@
           </div>
 
           <div id="quickMemoBox">
-            <div class="stat-label" style="margin-bottom:6px;">⚡ 빠른 현장 메모 (터치 한 번으로 입력)</div>
-            <div class="quick-preset-row" id="quickMemoChips">
-              <div class="preset-chip" data-preset="오늘 도장 수련 현장" onclick="selectQuickPreset(this)">🥋 오늘 수련 현장</div>
-              <div class="preset-chip" data-preset="유치부·초등부 활기찬 수련" onclick="selectQuickPreset(this)">🔥 유치부·초등부</div>
-              <div class="preset-chip" data-preset="심사·행사 시작 전 준비 현장" onclick="selectQuickPreset(this)">⏳ 심사·행사 준비</div>
-              <div class="preset-chip" data-preset="행사·수련 힘차게 진행 중" onclick="selectQuickPreset(this)">🏃 행사 진행 중</div>
-              <div class="preset-chip" data-preset="오늘 행사·수련 무사히 마무리" onclick="selectQuickPreset(this)">✅ 행사 마무리</div>
-              <div class="preset-chip" data-preset="__custom__" onclick="selectQuickPreset(this)">✍️ 직접 입력</div>
+            <div class="stat-label" style="margin-bottom:6px;">① 대상 선택 (선택 사항 · 터치로 조합)</div>
+            <div class="quick-preset-row" id="quickGroupChips">
+              <div class="preset-chip" data-group="유치부" onclick="selectQuickGroup(this)">🐥 유치부</div>
+              <div class="preset-chip" data-group="초등부" onclick="selectQuickGroup(this)">🧒 초등부</div>
+              <div class="preset-chip" data-group="중·고등부" onclick="selectQuickGroup(this)">🔥 중·고등부</div>
+              <div class="preset-chip" data-group="성인부" onclick="selectQuickGroup(this)">🥋 성인부</div>
+              <div class="preset-chip" data-group="전학년 합동" onclick="selectQuickGroup(this)">👥 전학년</div>
             </div>
+
+            <div class="stat-label" style="margin-bottom:6px;">② 현장 상황 · 수련 주제 (드롭다운)</div>
+            <select id="quickMemoSelect" class="preset-select" onchange="onQuickMemoSelectChange()">
+              <option value="">-- 현장 상황 · 수련 주제 선택 (직접 입력 가능) --</option>
+              <optgroup label="🥋 기본 수련 · 기술">
+                <option value="오늘 도장 수련 현장">오늘 도장 수련 현장</option>
+                <option value="발차기 집중 훈련">발차기 집중 훈련</option>
+                <option value="호신술 실전 연습">호신술 실전 연습</option>
+                <option value="안전 낙법 수련">안전 낙법 수련</option>
+                <option value="대련 및 겨루기 훈련">대련 및 겨루기 훈련</option>
+                <option value="기초 체력 · 줄넘기 훈련">기초 체력 · 줄넘기 훈련</option>
+                <option value="스트레칭 · 유연성 · 자세교정">스트레칭 · 유연성 · 자세교정</option>
+              </optgroup>
+              <optgroup label="🌟 특화 · 놀이체육 · 인성">
+                <option value="외발자전거 특화 수련">외발자전거 특화 수련</option>
+                <option value="기계체조 · 뜀틀 · 매트 운동">기계체조 · 뜀틀 · 매트 운동</option>
+                <option value="신나는 레크레이션 · 놀이체육">신나는 레크레이션 · 놀이체육</option>
+                <option value="인성 · 예절 · 명상 교육">인성 · 예절 · 명상 교육</option>
+                <option value="성장판 자극 · 키성장 체조">성장판 자극 · 키성장 체조</option>
+                <option value="시범단 집중 연습">시범단 집중 연습</option>
+              </optgroup>
+              <optgroup label="📅 심사 · 행사 · 특별활동">
+                <option value="공개 승급심사 준비 연습">공개 승급심사 준비 연습</option>
+                <option value="승급심사 진행 현장">승급심사 진행 현장</option>
+                <option value="승급심사 · 띠 수여식 마무리">승급심사 · 띠 수여식 마무리</option>
+                <option value="주말 체험학습 · 야외 캠프">주말 체험학습 · 야외 캠프</option>
+                <option value="도장 생일파티 · 특별 행사">도장 생일파티 · 특별 행사</option>
+                <option value="대회 출전 준비 훈련">대회 출전 준비 훈련</option>
+              </optgroup>
+              <optgroup label="☀️ 인사 · 분위기 · 일상">
+                <option value="활기찬 도장 수업 시작 분위기">활기찬 도장 수업 시작 분위기</option>
+                <option value="집중력 최고! 진지한 수련 모습">집중력 최고! 진지한 수련 모습</option>
+                <option value="땀 흘린 뒤 밝은 미소와 마무리 인사">땀 흘린 뒤 밝은 미소와 마무리 인사</option>
+                <option value="비·눈 오는 날도 열정 가득한 도장">비·눈 오는 날도 열정 가득한 도장</option>
+                <option value="__custom__">✍️ 직접 입력 (선택 초기화)</option>
+              </optgroup>
+            </select>
           </div>
 
           <textarea id="memoInput" placeholder="예: 오늘 초등부 승급심사! 아이들 모두 씩씩하게 잘 해냈습니다 👍 (비워두면 다음 순서 주제로 작성)"></textarea>
@@ -876,7 +927,9 @@
       reporterMode: false,
       eventType: "",
       eventStage: "",
+      activeGroup: "",
       activePreset: "",
+      lastAutoMemo: "",
       schedulerRunning: false,
       schedulerPaused: false,
       driveWatching: false,
@@ -1526,43 +1579,61 @@
     }
 
     function clearQuickPresets() {
+      state.activeGroup = "";
       state.activePreset = "";
-      document.querySelectorAll("#quickMemoChips .preset-chip").forEach((c) => c.classList.remove("active"));
+      state.lastAutoMemo = "";
+      document.querySelectorAll("#quickGroupChips .preset-chip").forEach((c) => c.classList.remove("active"));
+      if (els.quickMemoSelect) {
+        els.quickMemoSelect.value = "";
+      }
     }
 
-    function selectQuickPreset(el) {
-      const preset = el.dataset.preset || "";
-      document.querySelectorAll("#quickMemoChips .preset-chip").forEach((c) => c.classList.remove("active"));
+    function composeAutoMemo(group, preset) {
+      if (group && preset) return `[${group}] ${preset}`;
+      if (group) return group;
+      if (preset) return preset;
+      return "";
+    }
 
-      if (preset === "__custom__") {
-        if (state.activePreset && els.memoInput.value.trim() === state.activePreset) {
-          els.memoInput.value = "";
-        }
-        state.activePreset = "";
+    function syncMemoFromQuickSelections() {
+      const cur = els.memoInput.value.trim();
+      const prevAuto = state.lastAutoMemo;
+      let extra = cur;
+      if (prevAuto && cur.startsWith(prevAuto)) {
+        extra = cur.slice(prevAuto.length).trim();
+      }
+      const nextAuto = composeAutoMemo(state.activeGroup, state.activePreset);
+      if (nextAuto && extra) {
+        els.memoInput.value = `${nextAuto} ${extra}`;
+      } else {
+        els.memoInput.value = nextAuto || extra;
+      }
+      state.lastAutoMemo = nextAuto;
+    }
+
+    function selectQuickGroup(el) {
+      const grp = el.dataset.group || "";
+      document.querySelectorAll("#quickGroupChips .preset-chip").forEach((c) => c.classList.remove("active"));
+      if (state.activeGroup === grp) {
+        state.activeGroup = "";
+      } else {
+        state.activeGroup = grp;
         el.classList.add("active");
+      }
+      syncMemoFromQuickSelections();
+    }
+
+    function onQuickMemoSelectChange() {
+      const val = els.quickMemoSelect ? els.quickMemoSelect.value : "";
+      if (val === "__custom__") {
+        if (els.quickMemoSelect) els.quickMemoSelect.value = "";
+        state.activePreset = "";
+        syncMemoFromQuickSelections();
         els.memoInput.focus();
         return;
       }
-
-      if (state.activePreset === preset) {
-        if (els.memoInput.value.trim() === preset) {
-          els.memoInput.value = "";
-        }
-        state.activePreset = "";
-        return;
-      }
-
-      const cur = els.memoInput.value.trim();
-      const prevPreset = state.activePreset;
-      if (!cur || cur === prevPreset) {
-        els.memoInput.value = preset;
-      } else if (prevPreset && cur.startsWith(`[${prevPreset}]`)) {
-        els.memoInput.value = `[${preset}]` + cur.slice(prevPreset.length + 2);
-      } else {
-        els.memoInput.value = `[${preset}] ${cur}`;
-      }
-      state.activePreset = preset;
-      el.classList.add("active");
+      state.activePreset = val;
+      syncMemoFromQuickSelections();
     }
 
     function selectEventType(el) {
@@ -1965,7 +2036,7 @@
         "btnPostBlogNow", "extraControlsBox", "extraSummaryHint",
         "btnPauseResumeSch", "btnToggleDriveWatch", "btnRunIdleActivity",
         "cafeLimitHint", "reporterCard", "reporterOptions",
-        "reporterModeBadge", "quickMemoBox", "memoInput", "photoCountLabel", "photoFileInput",
+        "reporterModeBadge", "quickMemoBox", "quickMemoSelect", "memoInput", "photoCountLabel", "photoFileInput",
         "thumbGrid", "uploadProgressArea", "uploadProgressText",
         "uploadProgressPct", "uploadProgressBar", "btnSendPhotoPost"
       ];
