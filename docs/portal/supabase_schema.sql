@@ -251,7 +251,12 @@ begin
         return jsonb_build_object('ok', false, 'error', 'invalid_token');
     end if;
 
-    if p_command_type not in ('start_scheduler', 'stop_scheduler', 'post_blog_now', 'instant_photo_post') then
+    -- 라이브 DB 호환을 위해 확장 제어는 payload.action 경유를 우선 지원하며, 신규 스키마는 직접 command_type도 함께 허용
+    if p_command_type not in (
+        'start_scheduler', 'stop_scheduler', 'post_blog_now', 'instant_photo_post',
+        'pause_scheduler', 'resume_scheduler', 'start_drive_watch', 'stop_drive_watch',
+        'run_idle_activity', 'retry_pending', 'discard_pending'
+    ) then
         return jsonb_build_object('ok', false, 'error', 'invalid_command_type');
     end if;
 

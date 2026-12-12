@@ -476,10 +476,17 @@ class BaseAIExpert:
         reporter_name = ident["reporter_name"]
 
         fact_lines = [f"- 현장 메모/주제: {topic or '체육관 행사 현장'}"]
-        if event_type:
-            fact_lines.append(f"- 행사 구분: {event_type}")
-        if event_stage:
-            fact_lines.append(f"- 현재 진행 시점: {event_stage}")
+        event_type_clean = (event_type or "").strip()
+        event_stage_clean = (event_stage or "").strip()
+        if event_type_clean:
+            if "기타" in event_type_clean:
+                fact_lines.append("- 행사 구분: 별도 지정 행사 없음 (아래 현장 메모 내용을 직접 파악해 행사 성격과 맥락에 맞는 기사 헤드라인·소제목으로 자율 보도)")
+            else:
+                fact_lines.append(f"- 행사 구분: {event_type_clean}")
+        if event_stage_clean:
+            fact_lines.append(f"- 현재 진행 시점: {event_stage_clean}")
+            if any(k in event_stage_clean for k in ("시작 전", "준비")):
+                fact_lines.append("- 보도 시점 유의: 아직 행사·심사·대회 시작 전 준비 단계이므로 결과나 종료 표현 대신 설렘·긴장감·준비 현장 분위기 중심으로 보도")
         facts_block = "\n".join(fact_lines)
 
         common_journalism_rules = f"""당신은 현장의 핵심 맥락을 꿰뚫고 간결·정확한 문장으로 신뢰를 주는 베테랑 현장 기자 '{reporter_name}'입니다.

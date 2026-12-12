@@ -8,19 +8,20 @@ import io
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import socket
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import flet as ft
 import requests
 
-from utils.path_utils import get_config_dir, get_user_settings_path
+from utils.path_utils import get_config_dir, get_data_dir, get_user_settings_path
 from utils.security_utils import deobfuscate_dict_fields, obfuscate_dict_fields
 
 PORTAL_WEB_BASE_URL = "https://kwanwon.github.io/naver-blog-automation/portal/"
@@ -28,6 +29,18 @@ DEFAULT_PORTAL_SUPABASE_URL = "https://igpafkrlbdrfcjtwdlvd.supabase.co"
 DEFAULT_PORTAL_SUPABASE_ANON_KEY = "sb_publishable_MGDXoXZ1QE9jj7fYqu5T4A_0ZhZcBrV"
 STORAGE_BUCKET = "portal-temp-photos"
 POLL_INTERVAL_SECONDS = 6.0
+
+PLATFORM_LABELS = {
+    "blog": "블로그",
+    "band": "밴드",
+    "cafe": "카페",
+    "wait": "시간대기",
+    "blog_reply": "블로그답글",
+    "band_reply": "밴드답글",
+    "neighbor_visit": "이웃방문",
+    "idle": "이웃소통",
+}
+_PENDING_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
 
 
 def _b64url_encode(raw: str) -> str:
@@ -208,6 +221,67 @@ class MobilePortalClient:
             pass
         return ""
 
+    def _get_pending_root(self) -> str:
+        return os.path.join(get_data_dir(), "portal_pending")
+
+    def _sanitize_pending_id(self, raw_id: str) -> str:
+        val = str(raw_id or "").strip()
+        if not _PENDING_ID_RE.match(val):
+            raise ValueError("유효하지 않은 보관 작업 ID입니다.")
+        return val
+
+    def _save_pending_meta(self, job_dir: str, meta: Dict[str, Any]) -> None:
+        os.makedirs(job_dir, exist_ok=True)
+        meta_path = os.path.join(job_dir, "meta.json")
+        tmp_path = f"{meta_path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, meta_path)
+
+    def _list_pending_photo_jobs(self) -> List[Dict[str, Any]]:
+        root = self._get_pending_root()
+        if not os.path.isdir(root):
+            return []
+        valid_exts = {".jpg", ".jpeg", ".png", ".webp"}
+        items: List[Dict[str, Any]] = []
+        try:
+            for entry in os.listdir(root):
+                if entry.startswith(".") or not _PENDING_ID_RE.match(entry):
+                    continue
+                job_dir = os.path.join(root, entry)
+                if not os.path.isdir(job_dir):
+                    continue
+                meta_path = os.path.join(job_dir, "meta.json")
+                if not os.path.isfile(meta_path):
+                    continue
+                try:
+                    with open(meta_path, "r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                except Exception:
+                    continue
+                disk_files = [
+                    fn for fn in sorted(os.listdir(job_dir))
+                    if os.path.splitext(fn)[1].lower() in valid_exts and not fn.startswith(".")
+                ]
+                items.append({
+                    "pending_id": str(meta.get("pending_id") or entry),
+                    "created_at": str(meta.get("created_at") or ""),
+                    "memo": str(meta.get("memo") or ""),
+                    "remaining_platforms": list(meta.get("remaining_platforms") or meta.get("platforms") or []),
+                    "succeeded_platforms": list(meta.get("succeeded_platforms") or []),
+                    "photo_count": len(disk_files),
+                    "last_error": str(meta.get("last_error") or ""),
+                    "reporter_mode": bool(meta.get("reporter_mode", False)),
+                    "event_type": str(meta.get("event_type") or ""),
+                    "event_stage": str(meta.get("event_stage") or ""),
+                    "retry_count": int(meta.get("retry_count", 0) or 0),
+                })
+        except Exception as ex:
+            print(f"[Step 1] [MobilePortal] 보관 사진 목록 조회 오류: {ex}")
+            return []
+        items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        return items[:10]
+
     def collect_pc_status(self) -> Dict[str, Any]:
         naver_logged_in = False
         try:
@@ -221,25 +295,59 @@ class MobilePortalClient:
         scheduler_running = bool(getattr(scheduler, "running", False))
         scheduler_paused = bool(getattr(scheduler, "paused", False))
 
-        next_task_summary = "-"
+        tasks = list(getattr(scheduler, "tasks", None) or [])
+        total_tasks = len(tasks)
+        done_tasks = sum(1 for t in tasks if getattr(t, "is_completed", False))
+
+        next_task_summary = "등록된 작업 없음"
         try:
-            if scheduler and getattr(scheduler, "tasks", None):
-                for t in scheduler.tasks:
-                    if not getattr(t, "is_completed", False):
-                        plat = getattr(t, "platform", "")
-                        sched_time = getattr(t, "scheduled_time", "") or "순차"
-                        next_task_summary = f"{plat} ({sched_time})"
-                        break
+            if total_tasks > 0:
+                next_idx = next(
+                    (i for i, t in enumerate(tasks) if not getattr(t, "is_completed", False)),
+                    None,
+                )
+                if next_idx is not None:
+                    next_t = tasks[next_idx]
+                    plat = str(getattr(next_t, "platform", "") or "")
+                    if plat == "wait":
+                        target_t = str((getattr(next_t, "data", None) or {}).get("target_time", "") or "").strip()
+                        after_lbl = ""
+                        for follow in tasks[next_idx + 1:]:
+                            f_plat = str(getattr(follow, "platform", "") or "")
+                            if not getattr(follow, "is_completed", False) and f_plat != "wait":
+                                after_lbl = PLATFORM_LABELS.get(f_plat, f_plat)
+                                break
+                        wait_part = f"{target_t} 대기" if target_t else "시간 대기"
+                        next_task_summary = f"{done_tasks}/{total_tasks} · {wait_part}" + (f"→{after_lbl}" if after_lbl else "")
+                    else:
+                        lbl = PLATFORM_LABELS.get(plat, plat or "작업")
+                        if getattr(next_t, "last_status", "") == "running":
+                            next_task_summary = f"{done_tasks}/{total_tasks} · 진행중: {lbl}"
+                        else:
+                            next_task_summary = f"{done_tasks}/{total_tasks} · 다음: {lbl}"
+                else:
+                    if getattr(scheduler, "daily_auto_enabled", False):
+                        start_t = str(getattr(scheduler, "daily_start_time", "07:00") or "07:00").strip()
+                        next_task_summary = f"{done_tasks}/{total_tasks} 완료 · 내일 {start_t}"
+                    else:
+                        next_task_summary = f"{done_tasks}/{total_tasks} 오늘 완료 ✅"
         except Exception:
-            pass
+            next_task_summary = "-"
+
+        drive_sys = getattr(self.app, "drive_auto_post_system", None) if self.app else None
+        drive_watching = bool(getattr(drive_sys, "is_running", False))
+        pending_photos = self._list_pending_photo_jobs()
 
         return {
             "gym_name": self._read_gym_name(),
             "naver_logged_in": naver_logged_in,
             "scheduler_running": scheduler_running,
             "scheduler_paused": scheduler_paused,
+            "scheduler_progress": f"{done_tasks}/{total_tasks}",
+            "drive_watching": drive_watching,
             "today_post_count": self._read_today_post_count(),
             "next_task_summary": next_task_summary,
+            "pending_photos": pending_photos,
             "os_platform": platform.system(),
             "app_version": self._read_app_version(),
         }
@@ -347,45 +455,61 @@ class MobilePortalClient:
                     "p_token": self.portal_token,
                     "p_cmd_id": cmd_id,
                     "p_status": status,
-                    "p_result_message": (message or "")[:500],
+                    "p_result_message": (message or "")[:800],
                 },
             )
         except Exception as ex:
             print(f"[Step 3] [MobilePortal] 명령 결과 보고 실패 ({cmd_id}): {ex}")
 
-    def _download_and_purge_photos(self, photo_paths: List[str], temp_dir: str) -> List[str]:
-        """Download temporary photos to temp_dir and delete them from Supabase Storage immediately."""
+    def _download_photos_safely(self, photo_paths: List[str], dest_dir: str) -> List[str]:
+        """Download temporary photos to dest_dir, deleting from Storage ONLY after all local files verify."""
         local_files: List[str] = []
         if not photo_paths:
             return local_files
 
+        os.makedirs(dest_dir, exist_ok=True)
         headers = self._auth_headers(include_content_type=False)
 
-        try:
-            for idx, obj_path in enumerate(photo_paths):
-                encoded = "/".join(quote(seg, safe="") for seg in str(obj_path).split("/"))
-                download_urls = [
-                    f"{self.supabase_url}/storage/v1/object/authenticated/{STORAGE_BUCKET}/{encoded}",
-                    f"{self.supabase_url}/storage/v1/object/{STORAGE_BUCKET}/{encoded}",
-                ]
-                content_bytes = None
+        for idx, obj_path in enumerate(photo_paths):
+            encoded = "/".join(quote(seg, safe="") for seg in str(obj_path).split("/"))
+            download_urls = [
+                f"{self.supabase_url}/storage/v1/object/authenticated/{STORAGE_BUCKET}/{encoded}",
+                f"{self.supabase_url}/storage/v1/object/{STORAGE_BUCKET}/{encoded}",
+            ]
+            content_bytes = None
+            last_err = None
+            for _attempt in range(2):
                 for dl_url in download_urls:
-                    resp = requests.get(dl_url, headers=headers, timeout=25)
-                    if resp.status_code == 200 and resp.content:
-                        content_bytes = resp.content
-                        break
-                if not content_bytes:
-                    raise RuntimeError(f"임시 사진 다운로드 실패: {obj_path}")
+                    try:
+                        resp = requests.get(dl_url, headers=headers, timeout=25)
+                        if resp.status_code == 200 and resp.content:
+                            content_bytes = resp.content
+                            break
+                    except Exception as req_err:
+                        last_err = req_err
+                if content_bytes:
+                    break
+                time.sleep(0.5)
 
-                local_name = f"mobile_{idx + 1:03d}.jpg"
-                local_path = os.path.join(temp_dir, local_name)
-                with open(local_path, "wb") as f:
-                    f.write(content_bytes)
-                local_files.append(local_path)
-        finally:
+            if not content_bytes:
+                raise RuntimeError(f"임시 사진 다운로드 실패: {obj_path}" + (f" ({last_err})" if last_err else ""))
+
+            local_name = f"mobile_{idx + 1:03d}.jpg"
+            local_path = os.path.join(dest_dir, local_name)
+            with open(local_path, "wb") as f:
+                f.write(content_bytes)
+            if not os.path.isfile(local_path) or os.path.getsize(local_path) <= 0:
+                raise RuntimeError(f"임시 사진 저장 검증 실패: {local_name}")
+            local_files.append(local_path)
+
+        if len(local_files) == len(photo_paths):
             self._delete_storage_objects(photo_paths)
 
         return local_files
+
+    def _download_and_purge_photos(self, photo_paths: List[str], temp_dir: str) -> List[str]:
+        """Backward-compatible wrapper delegating to _download_photos_safely."""
+        return self._download_photos_safely(photo_paths, temp_dir)
 
     def _delete_storage_objects(self, photo_paths: List[str]) -> None:
         if not photo_paths or not self.is_configured():
@@ -413,7 +537,7 @@ class MobilePortalClient:
 
         with self._exec_lock:
             try:
-                msg = self._dispatch_command(cmd_type, payload)
+                msg = self._dispatch_command(cmd_type, payload, cmd_id=cmd_id)
                 self._report_command(cmd_id, "done", msg)
                 print(f"[Step 3] [MobilePortal] 원격 명령 완료: {cmd_type} -> {msg} (상태: 성공)")
             except Exception as ex:
@@ -421,30 +545,158 @@ class MobilePortalClient:
                 self._report_command(cmd_id, "failed", err_msg)
                 print(f"[Step 3] [MobilePortal] 원격 명령 실패: {cmd_type} -> {err_msg} (상태: 실패)")
 
-    def _dispatch_command(self, cmd_type: str, payload: Dict[str, Any]) -> str:
+    def _run_drive_watch_toggle(self, enable: bool) -> str:
+        drive_sys = getattr(self.app, "drive_auto_post_system", None)
+        is_running = bool(getattr(drive_sys, "is_running", False))
+        page_ref = getattr(self.app, "page_ref", None)
+
+        if enable:
+            if is_running:
+                return "구글 드라이브 폴더 감시가 이미 켜져 있습니다."
+            parent_folder = str((getattr(self.app, "settings", None) or {}).get("drive_parent_folder", "") or "").strip()
+            if not parent_folder or not os.path.isdir(parent_folder):
+                raise RuntimeError("PC 앱에서 구글 드라이브 상위 폴더를 먼저 지정해 주세요.")
+            starter = getattr(self.app, "_start_drive_auto_post", None)
+            if starter:
+                starter(page_ref)
+            else:
+                if not drive_sys and hasattr(self.app, "_init_drive_auto_post"):
+                    self.app._init_drive_auto_post()
+                    drive_sys = getattr(self.app, "drive_auto_post_system", None)
+                if not drive_sys or not drive_sys.start():
+                    raise RuntimeError("드라이브 폴더 감시를 시작하지 못했습니다.")
+            drive_sys = getattr(self.app, "drive_auto_post_system", None)
+            if not bool(getattr(drive_sys, "is_running", False)):
+                raise RuntimeError("드라이브 폴더 감시 시작을 확인하지 못했습니다.")
+            return "구글 드라이브 폴더 감시를 켰습니다."
+
+        if not is_running:
+            return "구글 드라이브 폴더 감시가 이미 정지 상태입니다."
+        stopper = getattr(self.app, "_stop_drive_auto_post", None)
+        if stopper:
+            stopper(page_ref)
+        elif drive_sys:
+            drive_sys.stop()
+        return "구글 드라이브 폴더 감시를 껐습니다."
+
+    def _run_idle_activity_now(self) -> str:
+        from modules.onboarding_helper import _is_naver_driver_alive
+
+        settings = getattr(self.app, "settings", None) or {}
+        try:
+            visit_count = max(1, min(15, int(settings.get("idle_visit_count", 5) or 5)))
+        except Exception:
+            visit_count = 5
+        try:
+            min_interval = max(1, int(settings.get("idle_min_interval", 1) or 1))
+            max_interval = max(min_interval, int(settings.get("idle_max_interval", 3) or 3))
+        except Exception:
+            min_interval, max_interval = 1, 3
+        do_like = bool(settings.get("idle_do_like", True))
+        use_ai_comment = bool(settings.get("idle_use_ai_comment", True))
+        use_ai_reply = bool(settings.get("idle_use_ai_reply", True))
+
+        reply_count = 0
+        visited_ok = False
+        with self._acquire_browser_session():
+            if not _is_naver_driver_alive(self.app):
+                raise RuntimeError("PC에서 네이버 로그인이 먼저 필요합니다.")
+            driver = getattr(self.app, "browser_driver", None) or self.app.get_or_create_driver()
+            try:
+                try:
+                    from naver_blog_comment_reply import NaverBlogCommentReply
+                    reply_bot = NaverBlogCommentReply(driver=driver, ai_handler=self.app.ai_handler)
+                    reply_count = int(reply_bot.process_all_unanswered_comments(use_ai=use_ai_reply, limit=10) or 0)
+                except Exception as reply_err:
+                    print(f"[Step 2] [MobilePortal] 블로그 댓글 답글 중 오류 (이웃방문 계속): {reply_err}")
+
+                from modules.idle_activity import IdleActivity
+                idle_mod = IdleActivity(driver, self.app.ai_handler, getattr(self.app, "base_dir", ""))
+                idle_mod.settings = settings
+                visited_ok = bool(idle_mod.visit_and_interact(
+                    count=visit_count,
+                    do_like=do_like,
+                    use_ai=use_ai_comment,
+                    min_interval=min_interval,
+                    max_interval=max_interval,
+                ))
+            finally:
+                self._cleanup_extra_browser_tabs(getattr(self.app, "browser_driver", None))
+
+        visit_txt = f"이웃방문 {visit_count}회" if visited_ok else "이웃방문 부분 완료"
+        return f"이웃소통 완료 (답글 {reply_count}건 · {visit_txt})"
+
+    def _dispatch_command(self, cmd_type: str, payload: Dict[str, Any], cmd_id: str = "") -> str:
         if not self.app:
             raise RuntimeError("PC 앱 인스턴스가 연결되지 않았습니다.")
 
-        if cmd_type == "start_scheduler":
-            action = getattr(self.app, "_start_scheduler_action", None)
-            if action:
-                action()
+        payload = payload if isinstance(payload, dict) else {}
+        action = str(payload.get("action") or "").strip()
+        effective_cmd = action or cmd_type
+
+        if effective_cmd == "start_scheduler":
+            act = getattr(self.app, "_start_scheduler_action", None)
+            if act:
+                act()
             elif getattr(self.app, "scheduler", None):
                 self.app.scheduler.start()
             return "스케줄러를 시작했습니다."
 
-        if cmd_type == "stop_scheduler":
-            action = getattr(self.app, "_stop_scheduler_action", None)
-            if action:
-                action()
+        if effective_cmd == "stop_scheduler":
+            act = getattr(self.app, "_stop_scheduler_action", None)
+            if act:
+                act()
             elif getattr(self.app, "scheduler", None):
                 self.app.scheduler.stop()
             return "스케줄러를 중지하고 초기화했습니다."
 
-        if cmd_type == "post_blog_now":
+        if effective_cmd == "pause_scheduler":
+            scheduler = getattr(self.app, "scheduler", None)
+            if not scheduler or not getattr(scheduler, "running", False):
+                raise RuntimeError("현재 스케줄러가 실행 중이 아닙니다.")
+            if getattr(scheduler, "paused", False):
+                return "스케줄러가 이미 일시정지 상태입니다."
+            act = getattr(self.app, "_pause_scheduler_action", None)
+            if act:
+                act()
+            else:
+                scheduler.pause()
+            return "스케줄러를 일시정지했습니다."
+
+        if effective_cmd == "resume_scheduler":
+            scheduler = getattr(self.app, "scheduler", None)
+            if not scheduler or not getattr(scheduler, "running", False):
+                raise RuntimeError("현재 스케줄러가 실행 중이 아닙니다.")
+            if getattr(scheduler, "paused_by_special", False):
+                raise RuntimeError("특별 예약(폴더 감지) 시간 중에는 임의로 재개할 수 없습니다.")
+            if not getattr(scheduler, "paused", False):
+                return "스케줄러가 이미 실행 중입니다."
+            act = getattr(self.app, "_resume_scheduler_action", None)
+            if act:
+                act()
+            else:
+                scheduler.resume()
+            return "스케줄러를 재개했습니다."
+
+        if effective_cmd == "start_drive_watch":
+            return self._run_drive_watch_toggle(True)
+
+        if effective_cmd == "stop_drive_watch":
+            return self._run_drive_watch_toggle(False)
+
+        if effective_cmd == "run_idle_activity":
+            return self._run_idle_activity_now()
+
+        if effective_cmd == "post_blog_now":
             return self._run_blog_now(topic=str(payload.get("topic", "") or "").strip())
 
-        if cmd_type == "instant_photo_post":
+        if effective_cmd == "retry_pending":
+            return self._retry_pending_photo_job(str(payload.get("pending_id", "") or ""))
+
+        if effective_cmd == "discard_pending":
+            return self._discard_pending_photo_job(str(payload.get("pending_id", "") or ""))
+
+        if effective_cmd == "instant_photo_post":
             platforms = payload.get("platforms") or ["blog"]
             memo = str(payload.get("memo", "") or "").strip()
             photo_paths = list(payload.get("photo_paths") or [])
@@ -458,9 +710,10 @@ class MobilePortalClient:
                 reporter_mode=reporter_mode,
                 event_type=event_type,
                 event_stage=event_stage,
+                cmd_id=cmd_id,
             )
 
-        raise ValueError(f"지원하지 않는 명령입니다: {cmd_type}")
+        raise ValueError(f"지원하지 않는 명령입니다: {effective_cmd}")
 
     def _cleanup_extra_browser_tabs(self, driver) -> None:
         """Close unintended extra browser tabs and return focus to main tab."""
@@ -508,6 +761,58 @@ class MobilePortalClient:
             if acquired and lock is not None:
                 lock.release()
 
+    def _extract_published_url(self, driver, plat: str, fallback_url: str = "") -> str:
+        """Best-effort extraction of published URL without affecting publish status on failure."""
+        if not driver:
+            return fallback_url or ""
+        try:
+            if plat == "blog":
+                try:
+                    driver.switch_to.default_content()
+                except Exception:
+                    pass
+                for attempt in range(2):
+                    cur = str(getattr(driver, "current_url", "") or "").strip()
+                    low = cur.lower()
+                    if (
+                        "blog.naver.com" in low
+                        and "postwrite" not in low
+                        and "redirect=write" not in low
+                        and ("postview" in low or re.search(r"blog\.naver\.com/[^/?#]+/\d+", low))
+                    ):
+                        return cur
+                    if attempt == 0:
+                        time.sleep(0.8)
+                try:
+                    driver.switch_to.frame("mainFrame")
+                    inner_url = str(driver.execute_script("return window.location.href;") or "").strip()
+                    driver.switch_to.default_content()
+                    ilow = inner_url.lower()
+                    if "blog.naver.com" in ilow and "postwrite" not in ilow and ("postview" in ilow or re.search(r"blog\.naver\.com/[^/?#]+/\d+", ilow)):
+                        return inner_url
+                except Exception:
+                    try:
+                        driver.switch_to.default_content()
+                    except Exception:
+                        pass
+                return ""
+
+            if plat == "cafe":
+                cur = str(getattr(driver, "current_url", "") or "").strip()
+                low = cur.lower()
+                if "cafe.naver.com" in low and "write" not in low:
+                    return cur
+                return ""
+
+            if plat == "band":
+                cur = str(getattr(driver, "current_url", "") or "").strip()
+                if "band.us/band/" in cur.lower():
+                    return cur
+                return fallback_url or ""
+        except Exception:
+            return fallback_url or ""
+        return fallback_url or ""
+
     def _run_blog_now(
         self,
         topic: str = "",
@@ -537,6 +842,7 @@ class MobilePortalClient:
         title = result.get("title", chosen_topic)
         content = result.get("content", "")
         ai_tags = result.get("tags", "")
+        pub_url = ""
         with self._acquire_browser_session():
             if not _is_naver_driver_alive(self.app):
                 raise RuntimeError("PC에서 네이버 로그인이 먼저 필요합니다.")
@@ -552,9 +858,11 @@ class MobilePortalClient:
                 event_type=event_type or "",
                 is_field_post=bool(is_detection_mode or resolved_task_type in ("detection", "reporter") or (event_type or "").strip()),
             )
+            if success:
+                pub_url = self._extract_published_url(getattr(self.app, "browser_driver", None), "blog")
         if not success:
             raise RuntimeError("블로그 발행에 실패했습니다.")
-        return f"블로그 발행 완료: {title[:30]}"
+        return f"블로그 발행 완료: {title[:30]}" + (f" {pub_url}" if pub_url else "")
 
     def _resolve_today_band_curriculum(self) -> str:
         """Fetch today's curriculum text from band_sheet_url using xlsx mode."""
@@ -571,6 +879,174 @@ class MobilePortalClient:
             print(f"⚠️ [MobilePortal] 수련계획표 조회 실패 (무시하고 진행): {e}")
             return ""
 
+    def _execute_photo_post_platforms(
+        self,
+        local_files: List[str],
+        target_dir: str,
+        platforms: List[str],
+        memo: str,
+        reporter_mode: bool = False,
+        event_type: str = "",
+        event_stage: str = "",
+    ) -> Tuple[List[str], List[str], List[str], List[str]]:
+        """Execute instant photo posting across selected platforms with upfront login pre-check."""
+        from modules.onboarding_helper import _is_naver_driver_alive
+
+        ordered_platforms = [p for p in ("blog", "band", "cafe") if p in platforms]
+        if not ordered_platforms:
+            ordered_platforms = ["blog"]
+        target_task_type = "reporter" if reporter_mode else "detection"
+        topic = memo or ("오늘 체육관 행사 현장" if reporter_mode else "오늘 체육관 현장 소식")
+
+        succeeded_plats: List[str] = []
+        failed_plats: List[str] = []
+        success_msgs: List[str] = []
+        failure_msgs: List[str] = []
+
+        with self._acquire_browser_session():
+            if not _is_naver_driver_alive(self.app):
+                return [], list(ordered_platforms), [], ["PC 네이버 로그인이 필요합니다."]
+
+            for plat in ordered_platforms:
+                try:
+                    if plat == "blog":
+                        msg = self._run_blog_now(
+                            topic=topic,
+                            target_folder=target_dir,
+                            is_detection_mode=bool(local_files),
+                            task_type=target_task_type,
+                            event_type=event_type,
+                            event_stage=event_stage,
+                        )
+                        succeeded_plats.append("blog")
+                        success_msgs.append(f"블로그 ✅ ({msg})")
+
+                    elif plat == "band":
+                        from naver_band_auto import NaverBandAutomation
+
+                        band_url = self.app.settings.get("band_url", "")
+                        if not band_url:
+                            raise RuntimeError("PC 앱에 밴드 URL이 설정되지 않았습니다.")
+
+                        if reporter_mode:
+                            band_topic = topic
+                            band_platform = "band"
+                            band_task_type = "reporter"
+                        else:
+                            raw_memo = (memo or "").strip()
+                            curriculum = self._resolve_today_band_curriculum()
+                            if not raw_memo:
+                                band_topic = f"수련내용: {curriculum}" if curriculum else topic
+                            elif re.match(r'^[\w가-힣]{1,6}부$', raw_memo):
+                                band_topic = (
+                                    f"[{raw_memo}] 오늘의 수련\n수련내용: {curriculum}"
+                                    if curriculum else f"[{raw_memo}] 오늘의 수련"
+                                )
+                            else:
+                                band_topic = (
+                                    f"{raw_memo}\n수련내용: {curriculum}"
+                                    if curriculum and curriculum not in raw_memo else raw_memo
+                                )
+                            band_platform = "drive_auto"
+                            band_task_type = "detection"
+
+                        band_res = self.app.ai_handler.generate_platform_content(
+                            band_topic,
+                            platform=band_platform,
+                            task_type=band_task_type,
+                            target_time=None,
+                            event_type=event_type,
+                            event_stage=event_stage,
+                        )
+                        if not band_res or not band_res.get("content"):
+                            raise RuntimeError("AI 밴드 글 생성 실패")
+                        driver = self.app.get_or_create_driver()
+                        ok = NaverBandAutomation(driver).post_to_band(
+                            band_url,
+                            band_res["content"],
+                            image_paths=local_files,
+                            reservation_time=None,
+                        )
+                        if not ok:
+                            raise RuntimeError("밴드 발행 실패")
+                        band_pub_url = self._extract_published_url(driver, "band", fallback_url=band_url)
+                        succeeded_plats.append("band")
+                        success_msgs.append(f"밴드 ✅ ({len(local_files)}장)" + (f" {band_pub_url}" if band_pub_url else ""))
+
+                    elif plat == "cafe":
+                        from naver_cafe_auto import NaverCafeAutomation
+
+                        cafe_url = self.app.settings.get("cafe_url", "")
+                        menu_id = self.app.settings.get("cafe_menu_id", "")
+                        if not cafe_url or not menu_id:
+                            raise RuntimeError("PC 앱에 카페 URL/메뉴 ID가 설정되지 않았습니다.")
+                        cafe_res = self.app.ai_handler.generate_platform_content(
+                            topic,
+                            platform="cafe",
+                            task_type=target_task_type,
+                            target_time=None,
+                            event_type=event_type,
+                            event_stage=event_stage,
+                        )
+                        if not cafe_res or not cafe_res.get("content"):
+                            raise RuntimeError("AI 카페 글 생성 실패")
+
+                        cafe_upload_files = list(local_files)
+                        cafe_img_handler = None
+                        if cafe_upload_files:
+                            try:
+                                from modules.news_poster.image_handler import ImageHandler
+                                cafe_img_handler = ImageHandler(getattr(self.app, "settings", None))
+                                cafe_img_handler.cleanup()
+                                processed_folder = cafe_img_handler.process_and_watermark(cafe_upload_files)
+                                if processed_folder and os.path.exists(processed_folder):
+                                    valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+                                    processed_list = sorted(
+                                        os.path.join(processed_folder, fn)
+                                        for fn in os.listdir(processed_folder)
+                                        if os.path.splitext(fn)[1].lower() in valid_exts and not fn.startswith(".")
+                                    )
+                                    if processed_list:
+                                        cafe_upload_files = processed_list
+                                        print(f"[Step 2] [MobilePortal] 카페 이미지 중복 회피 후처리 완료 ({len(cafe_upload_files)}장) (상태: 성공)")
+                            except Exception as img_err:
+                                print(f"[Step 2] [MobilePortal] 카페 이미지 후처리 오류(원본 사용): {img_err}")
+
+                        cafe_pub_url = ""
+                        try:
+                            driver = self.app.get_or_create_driver()
+                            cafe_title = cafe_res.get("title") or topic[:40]
+                            ok = NaverCafeAutomation(driver).post_to_cafe(
+                                cafe_url,
+                                menu_id,
+                                cafe_title,
+                                cafe_res["content"],
+                                image_paths=cafe_upload_files,
+                            )
+                            if not ok:
+                                raise RuntimeError("카페 발행 실패")
+                            cafe_pub_url = self._extract_published_url(driver, "cafe")
+                        finally:
+                            if cafe_img_handler is not None:
+                                try:
+                                    cafe_img_handler.cleanup()
+                                except Exception:
+                                    pass
+                        succeeded_plats.append("cafe")
+                        success_msgs.append(f"카페 ✅ ({len(local_files)}장)" + (f" {cafe_pub_url}" if cafe_pub_url else ""))
+                except Exception as plat_err:
+                    print(f"[Step 2] [MobilePortal] {plat} 발행 오류 (다음 플랫폼 계속 진행): {plat_err}")
+                    failed_plats.append(plat)
+                    plat_lbl = PLATFORM_LABELS.get(plat, plat)
+                    failure_msgs.append(f"{plat_lbl} ❌ ({plat_err})")
+                finally:
+                    try:
+                        self._cleanup_extra_browser_tabs(getattr(self.app, "browser_driver", None))
+                    except Exception:
+                        pass
+
+        return succeeded_plats, failed_plats, success_msgs, failure_msgs
+
     def _run_instant_photo_post(
         self,
         platforms: List[str],
@@ -579,156 +1055,125 @@ class MobilePortalClient:
         reporter_mode: bool = False,
         event_type: str = "",
         event_stage: str = "",
+        cmd_id: str = "",
     ) -> str:
-        temp_dir = tempfile.mkdtemp(prefix="portal_photos_")
-        successes: List[str] = []
-        failures: List[str] = []
-        ordered_platforms = [p for p in ("blog", "band", "cafe") if p in platforms]
-        if not ordered_platforms:
-            ordered_platforms = ["blog"]
-        target_task_type = "reporter" if reporter_mode else "detection"
+        safe_cmd = re.sub(r"[^A-Za-z0-9_-]", "", str(cmd_id or ""))[:16]
+        pending_id = f"job_{int(time.time())}_{safe_cmd or secrets.token_hex(4)}"
+        job_dir = os.path.join(self._get_pending_root(), pending_id)
+        os.makedirs(job_dir, exist_ok=True)
+
+        ordered_platforms = [p for p in ("blog", "band", "cafe") if p in (platforms or [])] or ["blog"]
 
         try:
-            local_files = self._download_and_purge_photos(photo_paths, temp_dir)
-            topic = memo or ("오늘 체육관 행사 현장" if reporter_mode else "오늘 체육관 현장 소식")
+            local_files = self._download_photos_safely(photo_paths, job_dir)
+        except Exception:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
 
-            with self._acquire_browser_session():
-                for plat in ordered_platforms:
-                    try:
-                        if plat == "blog":
-                            msg = self._run_blog_now(
-                                topic=topic,
-                                target_folder=temp_dir,
-                                is_detection_mode=bool(local_files),
-                                task_type=target_task_type,
-                                event_type=event_type,
-                                event_stage=event_stage,
-                            )
-                            successes.append(f"블로그 ✅ ({msg})")
+        meta: Dict[str, Any] = {
+            "pending_id": pending_id,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "memo": memo,
+            "platforms": ordered_platforms,
+            "remaining_platforms": list(ordered_platforms),
+            "succeeded_platforms": [],
+            "photo_files": [os.path.basename(p) for p in local_files],
+            "reporter_mode": bool(reporter_mode),
+            "event_type": event_type,
+            "event_stage": event_stage,
+            "retry_count": 0,
+            "last_error": "",
+        }
+        self._save_pending_meta(job_dir, meta)
 
-                        elif plat == "band":
-                            from naver_band_auto import NaverBandAutomation
-                            import re
-                            band_url = self.app.settings.get("band_url", "")
-                            if not band_url:
-                                raise RuntimeError("PC 앱에 밴드 URL이 설정되지 않았습니다.")
+        try:
+            succeeded_plats, failed_plats, success_msgs, failure_msgs = self._execute_photo_post_platforms(
+                local_files,
+                job_dir,
+                ordered_platforms,
+                memo,
+                reporter_mode=reporter_mode,
+                event_type=event_type,
+                event_stage=event_stage,
+            )
+        except Exception as exec_err:
+            meta["last_error"] = str(exec_err)[:300]
+            self._save_pending_meta(job_dir, meta)
+            raise RuntimeError(f"발행 중 오류 ({exec_err}) | 사진 {len(local_files)}장 PC 안전 보관됨 — 복구 후 재시도 가능") from exec_err
 
-                            if reporter_mode:
-                                band_topic = topic
-                                band_platform = "band"
-                                band_task_type = "reporter"
-                            else:
-                                # Everyday field mode: use drive_auto 5-pattern concise flow + enrich with today's sheet curriculum when memo is empty or class-time only
-                                raw_memo = (memo or "").strip()
-                                curriculum = self._resolve_today_band_curriculum()
-                                if not raw_memo:
-                                    band_topic = f"수련내용: {curriculum}" if curriculum else topic
-                                elif re.match(r'^[\w가-힣]{1,6}부$', raw_memo):
-                                    band_topic = (
-                                        f"[{raw_memo}] 오늘의 수련\n수련내용: {curriculum}"
-                                        if curriculum else f"[{raw_memo}] 오늘의 수련"
-                                    )
-                                else:
-                                    band_topic = (
-                                        f"{raw_memo}\n수련내용: {curriculum}"
-                                        if curriculum and curriculum not in raw_memo else raw_memo
-                                    )
-                                band_platform = "drive_auto"
-                                band_task_type = "detection"
-
-                            band_res = self.app.ai_handler.generate_platform_content(
-                                band_topic,
-                                platform=band_platform,
-                                task_type=band_task_type,
-                                target_time=None,
-                                event_type=event_type,
-                                event_stage=event_stage,
-                            )
-                            if not band_res or not band_res.get("content"):
-                                raise RuntimeError("AI 밴드 글 생성 실패")
-                            driver = self.app.get_or_create_driver()
-                            ok = NaverBandAutomation(driver).post_to_band(
-                                band_url,
-                                band_res["content"],
-                                image_paths=local_files,
-                                reservation_time=None,
-                            )
-                            if not ok:
-                                raise RuntimeError("밴드 발행 실패")
-                            successes.append(f"밴드 ✅ ({len(local_files)}장)")
-
-                        elif plat == "cafe":
-                            from naver_cafe_auto import NaverCafeAutomation
-                            cafe_url = self.app.settings.get("cafe_url", "")
-                            menu_id = self.app.settings.get("cafe_menu_id", "")
-                            if not cafe_url or not menu_id:
-                                raise RuntimeError("PC 앱에 카페 URL/메뉴 ID가 설정되지 않았습니다.")
-                            cafe_res = self.app.ai_handler.generate_platform_content(
-                                topic,
-                                platform="cafe",
-                                task_type=target_task_type,
-                                target_time=None,
-                                event_type=event_type,
-                                event_stage=event_stage,
-                            )
-                            if not cafe_res or not cafe_res.get("content"):
-                                raise RuntimeError("AI 카페 글 생성 실패")
-
-                            cafe_upload_files = list(local_files)
-                            cafe_img_handler = None
-                            if cafe_upload_files:
-                                try:
-                                    from modules.news_poster.image_handler import ImageHandler
-                                    cafe_img_handler = ImageHandler(getattr(self.app, "settings", None))
-                                    cafe_img_handler.cleanup()
-                                    processed_folder = cafe_img_handler.process_and_watermark(cafe_upload_files)
-                                    if processed_folder and os.path.exists(processed_folder):
-                                        valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
-                                        processed_list = sorted(
-                                            os.path.join(processed_folder, fn)
-                                            for fn in os.listdir(processed_folder)
-                                            if os.path.splitext(fn)[1].lower() in valid_exts and not fn.startswith(".")
-                                        )
-                                        if processed_list:
-                                            cafe_upload_files = processed_list
-                                            print(f"[Step 2] [MobilePortal] 카페 이미지 중복 회피 후처리 완료 ({len(cafe_upload_files)}장) (상태: 성공)")
-                                except Exception as img_err:
-                                    print(f"[Step 2] [MobilePortal] 카페 이미지 후처리 오류(원본 사용): {img_err}")
-
-                            try:
-                                driver = self.app.get_or_create_driver()
-                                cafe_title = cafe_res.get("title") or topic[:40]
-                                ok = NaverCafeAutomation(driver).post_to_cafe(
-                                    cafe_url,
-                                    menu_id,
-                                    cafe_title,
-                                    cafe_res["content"],
-                                    image_paths=cafe_upload_files,
-                                )
-                                if not ok:
-                                    raise RuntimeError("카페 발행 실패")
-                            finally:
-                                if cafe_img_handler is not None:
-                                    try:
-                                        cafe_img_handler.cleanup()
-                                    except Exception:
-                                        pass
-                            successes.append(f"카페 ✅ ({len(local_files)}장)")
-                    except Exception as plat_err:
-                        print(f"[Step 2] [MobilePortal] {plat} 발행 오류 (다음 플랫폼 계속 진행): {plat_err}")
-                        failures.append(f"{plat} ❌ ({plat_err})")
-                    finally:
-                        try:
-                            self._cleanup_extra_browser_tabs(getattr(self.app, "browser_driver", None))
-                        except Exception:
-                            pass
-
-            summary = " / ".join(successes + failures)
-            if not successes and failures:
-                raise RuntimeError(summary)
+        if not failed_plats:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            summary = " / ".join(success_msgs)
             return summary if summary else "처리 완료"
-        finally:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+
+        meta["remaining_platforms"] = failed_plats
+        meta["succeeded_platforms"] = succeeded_plats
+        meta["last_error"] = " / ".join(failure_msgs)[:300]
+        self._save_pending_meta(job_dir, meta)
+
+        summary = " / ".join(success_msgs + failure_msgs)
+        raise RuntimeError(f"{summary} | 사진 {len(local_files)}장 PC 안전 보관됨 — 복구 후 [재시도] 가능")
+
+    def _retry_pending_photo_job(self, pending_id: str) -> str:
+        safe_id = self._sanitize_pending_id(pending_id)
+        job_dir = os.path.join(self._get_pending_root(), safe_id)
+        meta_path = os.path.join(job_dir, "meta.json")
+        if not os.path.isfile(meta_path):
+            raise RuntimeError("보관된 현장 사진 작업을 찾을 수 없습니다.")
+
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+
+        valid_exts = {".jpg", ".jpeg", ".png", ".webp"}
+        photo_files = [
+            os.path.join(job_dir, fn)
+            for fn in (meta.get("photo_files") or [])
+            if os.path.isfile(os.path.join(job_dir, fn))
+        ]
+        if not photo_files:
+            photo_files = [
+                os.path.join(job_dir, fn)
+                for fn in sorted(os.listdir(job_dir))
+                if os.path.splitext(fn)[1].lower() in valid_exts and not fn.startswith(".")
+            ]
+
+        target_platforms = list(meta.get("remaining_platforms") or meta.get("platforms") or ["blog"])
+        memo = str(meta.get("memo") or "")
+        reporter_mode = bool(meta.get("reporter_mode", False))
+        event_type = str(meta.get("event_type") or "")
+        event_stage = str(meta.get("event_stage") or "")
+
+        succeeded_plats, failed_plats, success_msgs, failure_msgs = self._execute_photo_post_platforms(
+            photo_files,
+            job_dir,
+            target_platforms,
+            memo,
+            reporter_mode=reporter_mode,
+            event_type=event_type,
+            event_stage=event_stage,
+        )
+
+        if not failed_plats:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            return f"🔄 보관 사진 재발행 완료: {' / '.join(success_msgs) or '성공'}"
+
+        prev_ok = list(meta.get("succeeded_platforms") or [])
+        meta["succeeded_platforms"] = list(dict.fromkeys(prev_ok + succeeded_plats))
+        meta["remaining_platforms"] = failed_plats
+        meta["retry_count"] = int(meta.get("retry_count", 0) or 0) + 1
+        meta["last_error"] = " / ".join(failure_msgs)[:300]
+        self._save_pending_meta(job_dir, meta)
+
+        summary = " / ".join(success_msgs + failure_msgs)
+        raise RuntimeError(f"재발행 실패 ({summary}) — 사진 {len(photo_files)}장 계속 보관됨")
+
+    def _discard_pending_photo_job(self, pending_id: str) -> str:
+        safe_id = self._sanitize_pending_id(pending_id)
+        job_dir = os.path.join(self._get_pending_root(), safe_id)
+        if os.path.isdir(job_dir):
+            shutil.rmtree(job_dir, ignore_errors=True)
+            return "보관된 현장 사진 작업을 삭제했습니다."
+        return "이미 정리된 보관 사진 작업입니다."
 
 
 def build_mobile_portal_dialog(page: ft.Page, app, portal_client: MobilePortalClient) -> None:
@@ -777,6 +1222,53 @@ def build_mobile_portal_dialog(page: ft.Page, app, portal_client: MobilePortalCl
         dense=True,
     )
 
+    pending_list_col = ft.Column([], spacing=6)
+    pending_box = ft.Container(
+        visible=False,
+        padding=10,
+        border_radius=10,
+        bgcolor=ft.Colors.AMBER_50,
+        border=ft.border.all(1, ft.Colors.AMBER_400),
+        content=ft.Column(
+            [
+                ft.Text(
+                    "📦 미발행 보관 현장 사진 (재시도 가능)",
+                    size=12,
+                    weight=ft.FontWeight.BOLD,
+                    color=ft.Colors.AMBER_900,
+                ),
+                pending_list_col,
+            ],
+            spacing=6,
+        ),
+    )
+
+    def _run_pending_retry(pid: str):
+        def _worker():
+            try:
+                msg = portal_client._retry_pending_photo_job(pid)
+                snack_color = ft.Colors.GREEN_700
+            except Exception as ex:
+                msg = f"❌ 재발행 실패: {ex}"
+                snack_color = ft.Colors.RED_700
+            try:
+                page.snack_bar = ft.SnackBar(content=ft.Text(msg), bgcolor=snack_color)
+                page.snack_bar.open = True
+                _refresh_dialog_state()
+            except Exception:
+                pass
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_pending_discard(pid: str):
+        try:
+            msg = portal_client._discard_pending_photo_job(pid)
+            page.snack_bar = ft.SnackBar(content=ft.Text(msg), bgcolor=ft.Colors.GREY_700)
+            page.snack_bar.open = True
+        except Exception as ex:
+            page.snack_bar = ft.SnackBar(content=ft.Text(f"삭제 오류: {ex}"), bgcolor=ft.Colors.RED_700)
+            page.snack_bar.open = True
+        _refresh_dialog_state()
+
     def _refresh_dialog_state():
         pairing_url = portal_client.get_pairing_url()
         pairing_url_field.value = pairing_url
@@ -806,6 +1298,50 @@ def build_mobile_portal_dialog(page: ft.Page, app, portal_client: MobilePortalCl
             badge_text.value = "⚪ 원격 제어 꺼짐"
             badge_text.color = ft.Colors.GREY_800
             status_badge.bgcolor = ft.Colors.GREY_200
+
+        pending_jobs = portal_client._list_pending_photo_jobs()
+        pending_list_col.controls.clear()
+        if pending_jobs:
+            pending_box.visible = True
+            for job in pending_jobs[:5]:
+                pid = job["pending_id"]
+                plats = ", ".join(PLATFORM_LABELS.get(p, p) for p in job.get("remaining_platforms") or [])
+                memo_txt = (job.get("memo") or "메모 없음")[:28]
+                cnt = job.get("photo_count", 0)
+                pending_list_col.controls.append(
+                    ft.Container(
+                        bgcolor=ft.Colors.WHITE,
+                        border=ft.border.all(1, ft.Colors.AMBER_200),
+                        border_radius=8,
+                        padding=8,
+                        content=ft.Column(
+                            [
+                                ft.Text(f"📷 {cnt}장 · 남은 플랫폼: {plats}", size=11, weight=ft.FontWeight.BOLD),
+                                ft.Text(f"메모: {memo_txt}", size=11, color=ft.Colors.GREY_700),
+                                ft.Row(
+                                    [
+                                        ft.ElevatedButton(
+                                            "🔄 지금 재발행",
+                                            bgcolor=ft.Colors.TEAL_700,
+                                            color=ft.Colors.WHITE,
+                                            height=30,
+                                            on_click=lambda _, jid=pid: _run_pending_retry(jid),
+                                        ),
+                                        ft.OutlinedButton(
+                                            "🗑️ 삭제",
+                                            height=30,
+                                            on_click=lambda _, jid=pid: _run_pending_discard(jid),
+                                        ),
+                                    ],
+                                    spacing=6,
+                                ),
+                            ],
+                            spacing=4,
+                        ),
+                    )
+                )
+        else:
+            pending_box.visible = False
 
         try:
             page.update()
@@ -932,6 +1468,7 @@ def build_mobile_portal_dialog(page: ft.Page, app, portal_client: MobilePortalCl
                         "🔄 QR 재발급 (보안 초기화)",
                         on_click=_on_regen_qr,
                     ),
+                    pending_box,
                     advanced_panel,
                 ],
                 spacing=10,

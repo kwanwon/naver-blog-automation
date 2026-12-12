@@ -323,10 +323,109 @@
       cursor: pointer;
       color: #7c2d12;
     }
+    .subchip.span-2 {
+      grid-column: span 2;
+    }
     .subchip.active {
       background: #ea580c;
       border-color: #c2410c;
       color: #ffffff;
+    }
+
+    .pending-card {
+      background: #fffbeb;
+      border: 1.5px solid #fbbf24;
+    }
+    .pending-item {
+      background: #ffffff;
+      border: 1px solid #fde68a;
+      border-radius: 12px;
+      padding: 10px 12px;
+      contain: layout style paint;
+    }
+    .pending-actions {
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .btn-sm {
+      padding: 9px 10px;
+      font-size: 12px;
+      border-radius: 10px;
+    }
+
+    .extra-details {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px dashed var(--border);
+    }
+    .extra-summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 700;
+      color: #334155;
+      padding: 4px 2px;
+      user-select: none;
+    }
+    .extra-summary::-webkit-details-marker { display: none; }
+    .extra-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .quick-preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .preset-chip {
+      border: 1.5px solid var(--border);
+      background: #f8fafc;
+      border-radius: 999px;
+      padding: 7px 11px;
+      font-size: 12px;
+      font-weight: 700;
+      color: #334155;
+      cursor: pointer;
+      user-select: none;
+    }
+    .preset-chip.active {
+      background: var(--primary-soft);
+      border-color: var(--primary);
+      color: var(--primary-dark);
+    }
+
+    .cmd-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .cmd-link-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      color: #1d4ed8;
+      font-size: 11px;
+      font-weight: 700;
+      text-decoration: none;
+    }
+    .stat-sub {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-top: 2px;
     }
 
     .helper-note {
@@ -600,6 +699,14 @@
           </div>
         </div>
 
+        <div id="pendingPhotosCard" class="card pending-card hidden">
+          <div class="card-title">
+            <span>📦 보관된 현장 사진 (재시도 가능)</span>
+            <span id="pendingPhotosBadge" class="pill pill-warn">0건</span>
+          </div>
+          <div id="pendingPhotosList" class="cmd-list"></div>
+        </div>
+
         <div class="card">
           <div class="card-title">🎮 원터치 원격 제어</div>
           <div class="btn-row">
@@ -607,6 +714,19 @@
             <button id="btnStopSch" class="btn btn-red" onclick="sendSimpleCommand('stop_scheduler', '스케줄 중지')">⏹ 스케줄 중지</button>
           </div>
           <button id="btnPostBlogNow" class="btn btn-blue" onclick="sendSimpleCommand('post_blog_now', '블로그 글 1개 즉시 발행')">✨ 지금 블로그 글 1개 발행</button>
+
+          <details id="extraControlsBox" class="extra-details">
+            <summary class="extra-summary">
+              <span>⚙️ 추가 원격 제어</span>
+              <span id="extraSummaryHint" class="pill pill-blue">일시정지 · 폴더감지 · 이웃소통</span>
+            </summary>
+            <div class="extra-grid">
+              <button id="btnPauseResumeSch" class="btn btn-sm" style="background:#f59e0b;color:#ffffff;" onclick="onPauseResumeClick()" disabled>⏸️ 스케줄 일시정지</button>
+              <button id="btnToggleDriveWatch" class="btn btn-sm" style="background:#0f766e;color:#ffffff;" onclick="onToggleDriveWatchClick()">📁 드라이브 폴더감지 켜기</button>
+              <button id="btnRunIdleActivity" class="btn btn-sm" style="background:#4f46e5;color:#ffffff;" onclick="sendActionCommand('run_idle_activity', '이웃소통 · 답글 지금 실행')">💬 이웃소통 · 답글 지금 실행</button>
+            </div>
+          </details>
+
           <p class="helper-note">
             PC 프로그램이 켜져 있으면 보통 5~10초 안에 명령을 받아 자동으로 실행합니다.
           </p>
@@ -662,11 +782,13 @@
                 <div class="subchip" data-value="🥋 공개 승급심사" onclick="selectEventType(this)">🥋 공개 승급심사</div>
                 <div class="subchip" data-value="⛺ 캠프·체험" onclick="selectEventType(this)">⛺ 캠프·체험</div>
                 <div class="subchip" data-value="📢 도장 행사" onclick="selectEventType(this)">📢 도장 행사</div>
+                <div class="subchip span-2" data-value="기타" onclick="selectEventType(this)">📝 기타 (내용 보고 작성)</div>
               </div>
 
               <div class="stat-label" style="color:#9a3412;margin-top:10px;">현재 진행 시점</div>
-              <div class="subchip-grid cols-3" id="eventStageChips">
-                <div class="subchip" data-value="🟢 시작·진행 중" onclick="selectEventStage(this)">🟢 시작·진행 중</div>
+              <div class="subchip-grid" id="eventStageChips">
+                <div class="subchip" data-value="⏳ 시작 전·준비" onclick="selectEventStage(this)">⏳ 시작 전·준비</div>
+                <div class="subchip" data-value="🟢 진행 중" onclick="selectEventStage(this)">🟢 진행 중</div>
                 <div class="subchip" data-value="🔥 본선·절정" onclick="selectEventStage(this)">🔥 본선·절정</div>
                 <div class="subchip" data-value="✅ 마무리 완료" onclick="selectEventStage(this)">✅ 마무리 완료</div>
               </div>
@@ -674,6 +796,18 @@
               <div class="helper-note" style="color:#9a3412;margin-top:8px;">
                 💡 적어주신 팩트(예: 첫째 날 예선, 유치부 완료 등)만 보도하며, 메달/인원 등 없는 사실은 지어내지 않습니다.
               </div>
+            </div>
+          </div>
+
+          <div id="quickMemoBox">
+            <div class="stat-label" style="margin-bottom:6px;">⚡ 빠른 현장 메모 (터치 한 번으로 입력)</div>
+            <div class="quick-preset-row" id="quickMemoChips">
+              <div class="preset-chip" data-preset="오늘 도장 수련 현장" onclick="selectQuickPreset(this)">🥋 오늘 수련 현장</div>
+              <div class="preset-chip" data-preset="유치부·초등부 활기찬 수련" onclick="selectQuickPreset(this)">🔥 유치부·초등부</div>
+              <div class="preset-chip" data-preset="심사·행사 시작 전 준비 현장" onclick="selectQuickPreset(this)">⏳ 심사·행사 준비</div>
+              <div class="preset-chip" data-preset="행사·수련 힘차게 진행 중" onclick="selectQuickPreset(this)">🏃 행사 진행 중</div>
+              <div class="preset-chip" data-preset="오늘 행사·수련 무사히 마무리" onclick="selectQuickPreset(this)">✅ 행사 마무리</div>
+              <div class="preset-chip" data-preset="__custom__" onclick="selectQuickPreset(this)">✍️ 직접 입력</div>
             </div>
           </div>
 
@@ -742,6 +876,10 @@
       reporterMode: false,
       eventType: "",
       eventStage: "",
+      activePreset: "",
+      schedulerRunning: false,
+      schedulerPaused: false,
+      driveWatching: false,
       files: [], // { id, file, thumbUrl, domEl, removed }
       nextFileId: 1,
       thumbQueue: [],
@@ -764,6 +902,8 @@
       statScheduler: null,
       statTodayCount: null,
       statLastSeen: null,
+      extraStateSig: null,
+      pendingSig: null,
       cmdsSig: null
     };
 
@@ -780,6 +920,8 @@
       lastRender.statScheduler = null;
       lastRender.statTodayCount = null;
       lastRender.statLastSeen = null;
+      lastRender.extraStateSig = null;
+      lastRender.pendingSig = null;
       lastRender.cmdsSig = null;
     }
 
@@ -956,16 +1098,140 @@
     }
 
     function commandLabel(cmdType, payload) {
-      if (cmdType === "start_scheduler") return "▶ 스케줄 시작";
-      if (cmdType === "stop_scheduler") return "⏹ 스케줄 중지";
-      if (cmdType === "post_blog_now") return "✨ 블로그 1개 즉시 발행";
-      if (cmdType === "instant_photo_post") {
+      const action = payload && payload.action ? String(payload.action) : "";
+      const effective = action || cmdType;
+      if (effective === "start_scheduler") return "▶ 스케줄 시작";
+      if (effective === "stop_scheduler") return "⏹ 스케줄 중지";
+      if (effective === "pause_scheduler") return "⏸️ 스케줄 일시정지";
+      if (effective === "resume_scheduler") return "▶ 스케줄 재개";
+      if (effective === "start_drive_watch") return "📁 드라이브 폴더감지 켜기";
+      if (effective === "stop_drive_watch") return "🛑 드라이브 폴더감지 끄기";
+      if (effective === "run_idle_activity") return "💬 이웃소통 · 답글 실행";
+      if (effective === "post_blog_now") return "✨ 블로그 1개 즉시 발행";
+      if (effective === "retry_pending") return "🔄 보관 현장 사진 재시도";
+      if (effective === "discard_pending") return "🗑️ 보관 현장 사진 삭제";
+      if (effective === "instant_photo_post") {
         const plats = (payload && payload.platforms) ? payload.platforms.join(", ") : "블로그";
         const cnt = (payload && payload.photo_count) ? `${payload.photo_count}장` : "";
         const prefix = (payload && payload.reporter_mode) ? "🎙️ 기자 보도" : "📷 현장 사진 발행";
         return `${prefix} (${plats}${cnt ? " · " + cnt : ""})`;
       }
-      return cmdType;
+      return effective;
+    }
+
+    function escapeAttr(str) {
+      return escapeHtml(str).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }
+
+    function renderCommandMessage(msg) {
+      const raw = String(msg || "");
+      if (!raw) return "";
+      const allowedHosts = new Set(["blog.naver.com", "m.blog.naver.com", "cafe.naver.com", "m.cafe.naver.com", "band.us"]);
+      const linkMap = new Map();
+      const urlRe = /https?:\/\/[^\s<>"']+/gi;
+      let cleanText = raw.replace(urlRe, (match) => {
+        const cleanedUrl = match.replace(/[)\],.;]+$/, "");
+        const trailing = match.slice(cleanedUrl.length);
+        try {
+          const parsed = new URL(cleanedUrl);
+          const host = parsed.hostname.toLowerCase();
+          if (parsed.protocol === "https:" && (allowedHosts.has(host) || host.endsWith(".band.us"))) {
+            let label = "🔗 발행 글 보기";
+            if (host.includes("blog.naver.com")) label = "🔗 블로그 글 보기";
+            else if (host.includes("cafe.naver.com")) label = "🔗 카페 글 보기";
+            else if (host.includes("band.us")) label = "🔗 밴드 보기";
+            if (!linkMap.has(cleanedUrl)) linkMap.set(cleanedUrl, label);
+            return trailing;
+          }
+        } catch (e) {}
+        return match;
+      }).replace(/\s{2,}/g, " ").trim();
+
+      let html = cleanText ? `<div class="cmd-msg">${escapeHtml(cleanText)}</div>` : "";
+      if (linkMap.size > 0) {
+        const pills = [];
+        linkMap.forEach((label, url) => {
+          pills.push(`<a class="cmd-link-pill" href="${escapeAttr(url)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+        });
+        html += `<div class="cmd-links">${pills.join("")}</div>`;
+      }
+      return html;
+    }
+
+    function formatPendingPlatforms(plats) {
+      const map = { blog: "블로그", band: "밴드", cafe: "카페" };
+      if (!Array.isArray(plats) || !plats.length) return "블로그";
+      return plats.map((p) => map[p] || p).join(", ");
+    }
+
+    function renderPendingPhotos(jobs) {
+      const list = Array.isArray(jobs) ? jobs : [];
+      const sig = JSON.stringify(list);
+      if (lastRender.pendingSig === sig) return;
+      lastRender.pendingSig = sig;
+
+      if (!list.length) {
+        els.pendingPhotosCard.classList.add("hidden");
+        els.pendingPhotosList.innerHTML = "";
+        els.pendingPhotosBadge.textContent = "0건";
+        return;
+      }
+
+      els.pendingPhotosCard.classList.remove("hidden");
+      els.pendingPhotosBadge.textContent = `${list.length}건`;
+      els.pendingPhotosList.innerHTML = list.map((j) => {
+        const pid = escapeAttr(j.pending_id || "");
+        const cnt = Number(j.photo_count || 0);
+        const plats = escapeHtml(formatPendingPlatforms(j.remaining_platforms));
+        const memo = escapeHtml(j.memo || "메모 없음");
+        const err = j.last_error ? `<div class="cmd-msg" style="color:#b45309;">사유: ${escapeHtml(j.last_error)}</div>` : "";
+        return `
+          <div class="pending-item">
+            <div class="cmd-name">📷 ${cnt}장 보관 중 · 남은 발행: ${plats}</div>
+            <div class="cmd-msg">메모: ${memo}</div>
+            ${err}
+            <div class="pending-actions">
+              <button type="button" class="btn btn-green btn-sm" data-action="retry" data-pending-id="${pid}">🔄 지금 다시 올리기</button>
+              <button type="button" class="btn btn-sm" style="background:#e2e8f0;color:#334155;" data-action="discard" data-pending-id="${pid}">🗑️ 삭제</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function syncExtraControlsUI(st) {
+      state.schedulerRunning = Boolean(st.scheduler_running);
+      state.schedulerPaused = Boolean(st.scheduler_paused);
+      state.driveWatching = Boolean(st.drive_watching);
+
+      const sig = `${state.schedulerRunning}|${state.schedulerPaused}|${state.driveWatching}`;
+      if (lastRender.extraStateSig === sig) return;
+      lastRender.extraStateSig = sig;
+
+      if (!state.schedulerRunning) {
+        els.btnPauseResumeSch.disabled = true;
+        els.btnPauseResumeSch.textContent = "⏸️ 스케줄 일시정지 (실행 시 활성)";
+        els.btnPauseResumeSch.style.background = "#94a3b8";
+      } else if (state.schedulerPaused) {
+        els.btnPauseResumeSch.disabled = false;
+        els.btnPauseResumeSch.textContent = "▶ 스케줄 재개";
+        els.btnPauseResumeSch.style.background = "#16a34a";
+      } else {
+        els.btnPauseResumeSch.disabled = false;
+        els.btnPauseResumeSch.textContent = "⏸️ 스케줄 일시정지";
+        els.btnPauseResumeSch.style.background = "#f59e0b";
+      }
+
+      if (state.driveWatching) {
+        els.btnToggleDriveWatch.textContent = "🛑 드라이브 폴더감지 끄기";
+        els.btnToggleDriveWatch.style.background = "#dc2626";
+      } else {
+        els.btnToggleDriveWatch.textContent = "📁 드라이브 폴더감지 켜기";
+        els.btnToggleDriveWatch.style.background = "#0f766e";
+      }
+
+      const driveBadge = state.driveWatching ? "폴더감지 ON" : "폴더감지 OFF";
+      els.extraSummaryHint.textContent = `${driveBadge} · 일시정지 · 이웃소통`;
     }
 
     function statusBadge(status) {
@@ -1019,13 +1285,20 @@
         els.statTodayCount.textContent = todayText;
       }
 
-      const lastSeenText = st.next_task_summary && st.next_task_summary !== "-"
-        ? `${st.next_task_summary} (${formatTime(data.last_seen_at)})`
-        : formatTime(data.last_seen_at);
-      if (lastRender.statLastSeen !== lastSeenText) {
-        lastRender.statLastSeen = lastSeenText;
-        els.statLastSeen.textContent = lastSeenText;
+      const seenAt = formatTime(data.last_seen_at);
+      const summary = st.next_task_summary && st.next_task_summary !== "-" ? String(st.next_task_summary) : "";
+      const lastSeenSig = `${summary}|${seenAt}`;
+      if (lastRender.statLastSeen !== lastSeenSig) {
+        lastRender.statLastSeen = lastSeenSig;
+        if (summary) {
+          els.statLastSeen.innerHTML = `${escapeHtml(summary)}<div class="stat-sub">확인 ${escapeHtml(seenAt)}</div>`;
+        } else {
+          els.statLastSeen.textContent = seenAt;
+        }
       }
+
+      syncExtraControlsUI(st);
+      renderPendingPhotos(st.pending_photos);
 
       const cmds = data.recent_commands || [];
       state.hasActiveCommands = cmds.some((c) => c.status === "pending" || c.status === "running");
@@ -1039,8 +1312,8 @@
           els.commandHistoryList.innerHTML = cmds.map((c) => `
             <div class="cmd-item">
               <div style="min-width:0;">
-                <div class="cmd-name">${commandLabel(c.command_type, c.payload)}</div>
-                ${c.result_message ? `<div class="cmd-msg">${escapeHtml(c.result_message)}</div>` : ""}
+                <div class="cmd-name">${escapeHtml(commandLabel(c.command_type, c.payload))}</div>
+                ${c.result_message ? renderCommandMessage(c.result_message) : ""}
                 <div class="cmd-time">${formatTime(c.created_at)}</div>
               </div>
               ${statusBadge(c.status)}
@@ -1128,21 +1401,20 @@
       }
     }
 
-    async function sendSimpleCommand(cmdType, label) {
+    async function sendRemoteRpcCommand(rpcCmdType, payload, label, btnList) {
       if (!isServerConfigured()) {
         showToast("먼저 모바일 포털 서버 설정이 필요합니다.");
         return;
       }
       if (!confirm(`PC에 '${label}' 명령을 보낼까요?`)) return;
 
-      const btns = [els.btnStartSch, els.btnStopSch, els.btnPostBlogNow];
-      btns.forEach((b) => { b.disabled = true; });
+      btnList.forEach((b) => { if (b) b.disabled = true; });
       try {
         const res = await callRpc("portal_create_command", {
           p_serial: state.serial,
           p_token: state.token,
-          p_command_type: cmdType,
-          p_payload: {}
+          p_command_type: rpcCmdType,
+          p_payload: payload || {}
         });
         if (res && res.ok) {
           state.fastPollUntil = Date.now() + 30000;
@@ -1150,13 +1422,72 @@
           setTimeout(() => {
             if (state.activeTab === "remote" && !document.hidden) refreshStatus(false);
           }, 1200);
-        } else {
+        } else if (res && res.error === "invalid_token") {
           showToast("❌ 연결 토큰이 맞지 않습니다. QR을 다시 스캔해 주세요.");
+        } else {
+          const reason = (res && res.error) ? ` (${res.error})` : "";
+          showToast(`❌ 명령 등록 실패${reason}`);
         }
       } catch (err) {
         showToast("❌ 전송 실패: " + err.message);
       } finally {
-        btns.forEach((b) => { b.disabled = false; });
+        btnList.forEach((b) => { if (b) b.disabled = false; });
+        if (els.btnPauseResumeSch) {
+          els.btnPauseResumeSch.disabled = !state.schedulerRunning;
+        }
+      }
+    }
+
+    function sendSimpleCommand(cmdType, label) {
+      return sendRemoteRpcCommand(cmdType, {}, label, [els.btnStartSch, els.btnStopSch, els.btnPostBlogNow]);
+    }
+
+    function sendActionCommand(action, label) {
+      return sendRemoteRpcCommand(
+        "start_scheduler",
+        { action },
+        label,
+        [els.btnPauseResumeSch, els.btnToggleDriveWatch, els.btnRunIdleActivity]
+      );
+    }
+
+    function onPauseResumeClick() {
+      if (!state.schedulerRunning) {
+        showToast("스케줄러가 실행 중일 때만 일시정지/재개할 수 있습니다.");
+        return;
+      }
+      if (state.schedulerPaused) {
+        sendActionCommand("resume_scheduler", "스케줄 재개");
+      } else {
+        sendActionCommand("pause_scheduler", "스케줄 일시정지");
+      }
+    }
+
+    function onToggleDriveWatchClick() {
+      if (state.driveWatching) {
+        sendActionCommand("stop_drive_watch", "드라이브 폴더감지 끄기");
+      } else {
+        sendActionCommand("start_drive_watch", "드라이브 폴더감지 켜기");
+      }
+    }
+
+    function sendPendingPhotoAction(action, pendingId) {
+      if (!pendingId) return;
+      if (action === "retry") {
+        return sendRemoteRpcCommand(
+          "instant_photo_post",
+          { action: "retry_pending", pending_id: pendingId },
+          "보관 사진 다시 올리기",
+          []
+        );
+      }
+      if (action === "discard") {
+        return sendRemoteRpcCommand(
+          "instant_photo_post",
+          { action: "discard_pending", pending_id: pendingId },
+          "보관 사진 삭제",
+          []
+        );
       }
     }
 
@@ -1180,6 +1511,9 @@
       state.reporterMode = !state.reporterMode;
       els.reporterCard.classList.toggle("on", state.reporterMode);
       els.reporterOptions.classList.toggle("hidden", !state.reporterMode);
+      if (els.quickMemoBox) {
+        els.quickMemoBox.classList.toggle("hidden", state.reporterMode);
+      }
       if (state.reporterMode) {
         els.reporterModeBadge.textContent = "🎙️ 기자 모드 ON";
         els.reporterModeBadge.className = "pill pill-blue";
@@ -1189,6 +1523,46 @@
         els.reporterModeBadge.className = "pill pill-warn";
         els.memoInput.placeholder = "예: 오늘 초등부 승급심사! 아이들 모두 씩씩하게 잘 해냈습니다 👍 (비워두면 다음 순서 주제로 작성)";
       }
+    }
+
+    function clearQuickPresets() {
+      state.activePreset = "";
+      document.querySelectorAll("#quickMemoChips .preset-chip").forEach((c) => c.classList.remove("active"));
+    }
+
+    function selectQuickPreset(el) {
+      const preset = el.dataset.preset || "";
+      document.querySelectorAll("#quickMemoChips .preset-chip").forEach((c) => c.classList.remove("active"));
+
+      if (preset === "__custom__") {
+        if (state.activePreset && els.memoInput.value.trim() === state.activePreset) {
+          els.memoInput.value = "";
+        }
+        state.activePreset = "";
+        el.classList.add("active");
+        els.memoInput.focus();
+        return;
+      }
+
+      if (state.activePreset === preset) {
+        if (els.memoInput.value.trim() === preset) {
+          els.memoInput.value = "";
+        }
+        state.activePreset = "";
+        return;
+      }
+
+      const cur = els.memoInput.value.trim();
+      const prevPreset = state.activePreset;
+      if (!cur || cur === prevPreset) {
+        els.memoInput.value = preset;
+      } else if (prevPreset && cur.startsWith(`[${prevPreset}]`)) {
+        els.memoInput.value = `[${preset}]` + cur.slice(prevPreset.length + 2);
+      } else {
+        els.memoInput.value = `[${preset}] ${cur}`;
+      }
+      state.activePreset = preset;
+      el.classList.add("active");
     }
 
     function selectEventType(el) {
@@ -1552,6 +1926,7 @@
         }
 
         clearAllPhotos();
+        clearQuickPresets();
         els.memoInput.value = "";
         els.uploadProgressArea.classList.add("hidden");
         els.uploadProgressBar.style.transform = "scaleX(0)";
@@ -1585,13 +1960,24 @@
         "pairingView", "tabRemote", "tabPhotos", "bottomNav",
         "navBtnRemote", "navBtnPhotos", "manualSerial", "manualToken",
         "pcOnlineBadge", "statNaver", "statScheduler", "statTodayCount",
-        "statLastSeen", "commandHistoryList", "btnStartSch", "btnStopSch",
-        "btnPostBlogNow", "cafeLimitHint", "reporterCard", "reporterOptions",
-        "reporterModeBadge", "memoInput", "photoCountLabel", "photoFileInput",
+        "statLastSeen", "pendingPhotosCard", "pendingPhotosBadge", "pendingPhotosList",
+        "commandHistoryList", "btnStartSch", "btnStopSch",
+        "btnPostBlogNow", "extraControlsBox", "extraSummaryHint",
+        "btnPauseResumeSch", "btnToggleDriveWatch", "btnRunIdleActivity",
+        "cafeLimitHint", "reporterCard", "reporterOptions",
+        "reporterModeBadge", "quickMemoBox", "memoInput", "photoCountLabel", "photoFileInput",
         "thumbGrid", "uploadProgressArea", "uploadProgressText",
         "uploadProgressPct", "uploadProgressBar", "btnSendPhotoPost"
       ];
       ids.forEach((id) => { els[id] = document.getElementById(id); });
+
+      if (els.pendingPhotosList) {
+        els.pendingPhotosList.addEventListener("click", (e) => {
+          const actBtn = e.target.closest("[data-action][data-pending-id]");
+          if (!actBtn) return;
+          sendPendingPhotoAction(actBtn.dataset.action, actBtn.dataset.pendingId);
+        });
+      }
 
       els.thumbGrid.addEventListener("click", (e) => {
         const delBtn = e.target.closest(".thumb-del");

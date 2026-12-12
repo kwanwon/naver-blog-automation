@@ -10096,6 +10096,8 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
         # 모바일 포털 원격 제어용 액션 바인딩
         self._start_scheduler_action = lambda: start_scheduler_click(None)
         self._stop_scheduler_action = lambda: stop_scheduler_click(None)
+        self._pause_scheduler_action = lambda: (pause_scheduler_click(None) if (self.scheduler.running and not self.scheduler.paused) else None)
+        self._resume_scheduler_action = lambda: (pause_scheduler_click(None) if (self.scheduler.running and self.scheduler.paused) else None)
 
         # ========== 블로그 예약 프리셋 UI ==========
         blog_preset_start = ft.TextField(label="예약 시작", value="07:00", width=100)
