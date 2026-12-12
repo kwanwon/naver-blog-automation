@@ -307,13 +307,13 @@ values (
     'portal-temp-photos',
     'portal-temp-photos',
     false,
-    2097152,
-    array['image/jpeg', 'image/png', 'image/webp']
+    41943040,
+    array['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/quicktime', 'video/webm']
 )
 on conflict (id) do update set
     public = false,
-    file_size_limit = 2097152,
-    allowed_mime_types = array['image/jpeg', 'image/png', 'image/webp'];
+    file_size_limit = 41943040,
+    allowed_mime_types = array['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/quicktime', 'video/webm'];
 
 drop policy if exists "portal_temp_photos_insert" on storage.objects;
 create policy "portal_temp_photos_insert"

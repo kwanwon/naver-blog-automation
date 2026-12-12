@@ -277,6 +277,99 @@ class TestStage3OneClickBackupQuota(unittest.TestCase):
         stub_b._start_scheduler_action.assert_called_once()
         stub_b._start_drive_auto_post.assert_called_once()
 
+    def test_6_short_video_band_only_routing_and_extension_preservation(self):
+        import sys
+        import types
+
+        portal_cfg = os.path.join(self.pc_a_cfg, "portal_config.json")
+        captured_blog_files = []
+        captured_band_files = []
+        captured_cafe_files = []
+
+        def fake_blog_post(page, topic, content_str, target_folder=None, **kwargs):
+            if target_folder and os.path.isdir(target_folder):
+                captured_blog_files.extend(sorted(os.listdir(target_folder)))
+            return True
+
+        fake_app = SimpleNamespace(
+            browser_lock=threading.RLock(),
+            is_browser_busy=False,
+            browser_driver=MagicMock(current_url="https://blog.naver.com/mygym/999"),
+            page_ref=None,
+            base_dir=self.pc_a_data,
+            settings={
+                "band_url": "https://band.us/band/555",
+                "band_sheet_url": "",
+                "cafe_url": "https://cafe.naver.com/test",
+                "cafe_menu_id": "1",
+            },
+            scheduler=SimpleNamespace(running=False, paused=False, tasks=[]),
+            ai_handler=MagicMock(),
+            update_activity_time=MagicMock(),
+            select_sequential_topic=MagicMock(return_value="주제"),
+            _get_time_based_task_type=MagicMock(return_value="regular"),
+            _execute_unified_blog_posting=MagicMock(side_effect=fake_blog_post),
+            get_or_create_driver=MagicMock(),
+        )
+        fake_app.get_or_create_driver.return_value = fake_app.browser_driver
+        fake_app.ai_handler.generate_platform_content.return_value = {
+            "title": "짧은 영상 테스트",
+            "content": "현장 소식입니다",
+            "tags": "수련",
+        }
+
+        client = MobilePortalClient(app=fake_app, config_path=portal_cfg)
+
+        img_resp = MagicMock(status_code=200, content=b"jpg-data-123")
+        vid_resp = MagicMock(status_code=200, content=b"V" * 614400)  # ~600KB = 3 units
+
+        band_mod = types.ModuleType("naver_band_auto")
+        band_cls = MagicMock()
+        band_cls.return_value.post_to_band.side_effect = lambda url, c, image_paths=None, **kw: (
+            captured_band_files.extend(os.path.basename(p) for p in (image_paths or [])) or True
+        )
+        band_mod.NaverBandAutomation = band_cls
+
+        cafe_mod = types.ModuleType("naver_cafe_auto")
+        cafe_cls = MagicMock()
+        cafe_cls.return_value.post_to_cafe.side_effect = lambda url, mid, title, c, image_paths=None: (
+            captured_cafe_files.extend(os.path.basename(p) for p in (image_paths or [])) or True
+        )
+        cafe_mod.NaverCafeAutomation = cafe_cls
+
+        img_handler_mod = types.ModuleType("modules.news_poster.image_handler")
+        img_handler_mod.ImageHandler = MagicMock(side_effect=RuntimeError("skip watermark in test"))
+
+        with (
+            patch("modules.mobile_portal_client.get_data_dir", return_value=self.pc_a_data),
+            patch("modules.mobile_portal_client.requests.get", side_effect=[img_resp, vid_resp]),
+            patch.object(client, "_delete_storage_objects") as mock_del,
+            patch("modules.onboarding_helper._is_naver_driver_alive", return_value=True),
+            patch.dict(sys.modules, {
+                "naver_band_auto": band_mod,
+                "naver_cafe_auto": cafe_mod,
+                "modules.news_poster.image_handler": img_handler_mod,
+            }),
+        ):
+            summary = client._run_instant_photo_post(
+                platforms=["blog", "band", "cafe"],
+                memo="유치부 수련 짧은 영상",
+                photo_paths=["s/t/j1/001.jpg", "s/t/j1/002.mp4"],
+                cmd_id="vidcmd1",
+            )
+            mock_del.assert_called_once_with(["s/t/j1/001.jpg", "s/t/j1/002.mp4"])
+
+        # Blog & Cafe receive ONLY images; Band receives BOTH image + .mp4 video!
+        self.assertEqual(captured_blog_files, ["mobile_001.jpg"])
+        self.assertEqual(captured_cafe_files, ["mobile_001.jpg"])
+        self.assertEqual(captured_band_files, ["mobile_001.jpg", "mobile_002.mp4"])
+        self.assertIn("사진 1장 · 영상 1개", summary)
+
+        q = client.get_monthly_photo_quota()
+        self.assertEqual(q["photos_used"], 1)
+        self.assertEqual(q["videos_used"], 1)
+        self.assertGreater(q["used"], 1)  # 1 photo + 3 traffic units for 600KB video = 4
+
 
 if __name__ == "__main__":
     unittest.main()

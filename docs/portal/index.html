@@ -467,6 +467,36 @@
       background: #dc2626;
     }
 
+    .watch-quick-bar {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      border: 1.5px solid var(--border);
+      background: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .watch-quick-bar.on {
+      border-color: #34d399;
+      background: #ecfdf5;
+    }
+    .thumb-video-badge {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(135deg, #0f172a, #1e293b);
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 700;
+      gap: 2px;
+      pointer-events: none;
+    }
+
     .cmd-links {
       display: flex;
       flex-wrap: wrap;
@@ -780,14 +810,21 @@
           </div>
           <button id="btnPostBlogNow" class="btn btn-blue" onclick="sendSimpleCommand('post_blog_now', '블로그 글 1개 즉시 발행')">✨ 지금 블로그 글 1개 발행</button>
 
+          <div id="bandWatchQuickBar" class="watch-quick-bar">
+            <div>
+              <div style="font-size:13px;font-weight:800;color:#0f172a;">📁 밴드 감시모드 (긴 영상·드라이브)</div>
+              <div id="bandWatchRemoteSub" class="stat-sub" style="margin-top:2px;">꺼짐 ⚪ · 긴 영상 올릴 때 켜세요</div>
+            </div>
+            <button id="btnToggleDriveWatch" type="button" class="btn btn-sm" style="width:auto;min-width:84px;background:#0f766e;color:#ffffff;" onclick="onToggleDriveWatchClick()">켜기</button>
+          </div>
+
           <details id="extraControlsBox" class="extra-details">
             <summary class="extra-summary">
               <span>⚙️ 추가 원격 제어</span>
-              <span id="extraSummaryHint" class="pill pill-blue">일시정지 · 폴더감지 · 이웃소통</span>
+              <span id="extraSummaryHint" class="pill pill-blue">일시정지 · 이웃소통</span>
             </summary>
             <div class="extra-grid">
               <button id="btnPauseResumeSch" class="btn btn-sm" style="background:#f59e0b;color:#ffffff;" onclick="onPauseResumeClick()" disabled>⏸️ 스케줄 일시정지</button>
-              <button id="btnToggleDriveWatch" class="btn btn-sm" style="background:#0f766e;color:#ffffff;" onclick="onToggleDriveWatchClick()">📁 드라이브 폴더감지 켜기</button>
               <button id="btnRunIdleActivity" class="btn btn-sm" style="background:#4f46e5;color:#ffffff;" onclick="sendActionCommand('run_idle_activity', '이웃소통 · 답글 지금 실행')">💬 이웃소통 · 답글 지금 실행</button>
             </div>
           </details>
@@ -917,7 +954,7 @@
 
         <div class="card">
           <div class="card-title">
-            <span>3. 현장 사진 선택 (최대 50장)</span>
+            <span>3. 현장 사진 · 짧은 영상 선택</span>
             <span id="photoCountLabel" class="pill pill-blue">0 / 50장</span>
           </div>
 
@@ -937,11 +974,11 @@
             <button id="btnQuotaDriveWatch" type="button" class="btn btn-sm" style="margin-top:8px;background:#0f766e;color:#ffffff;" onclick="onQuotaDriveWatchClick()">📁 구글 드라이브 폴더감지 바로 켜기</button>
           </div>
 
-          <input id="photoFileInput" type="file" accept="image/*" multiple class="hidden" onchange="onFilesSelected(event)" />
+          <input id="photoFileInput" type="file" accept="image/*,video/mp4,video/quicktime,video/webm" multiple class="hidden" onchange="onFilesSelected(event)" />
           <div class="photo-drop" onclick="document.getElementById('photoFileInput').click()">
             <div style="font-size:28px;">📷</div>
-            <div style="font-weight:800;font-size:14px;margin-top:4px;">여기를 눌러 사진 선택 (10~50장)</div>
-            <div class="helper-note" style="margin-top:4px;">폰에서 자동 압축(약 150KB) 후 PC가 받으면 서버에서 즉시 삭제됩니다.</div>
+            <div style="font-weight:800;font-size:14px;margin-top:4px;">여기를 눌러 사진 · 짧은 영상 선택</div>
+            <div class="helper-note" style="margin-top:4px;">사진 최대 50장(자동 압축) · 밴드용 짧은 영상 최대 3개(각 30MB 이하)</div>
           </div>
 
           <div id="thumbGrid" class="thumb-grid"></div>
@@ -956,7 +993,15 @@
             </div>
           </div>
 
-          <button id="btnSendPhotoPost" class="btn btn-primary" style="margin-top:14px;" onclick="submitPhotoPost()">🚀 PC로 사진 보내고 바로 글 올리기</button>
+          <button id="btnSendPhotoPost" class="btn btn-primary" style="margin-top:14px;" onclick="submitPhotoPost()">🚀 PC로 보내고 바로 글 올리기</button>
+
+          <div id="photosBandWatchBar" class="watch-quick-bar" style="margin-top:12px;">
+            <div>
+              <div style="font-size:12px;font-weight:800;color:#0f172a;">🎬 30MB 초과 긴 영상은 밴드 감시모드!</div>
+              <div id="bandWatchPhotosSub" class="stat-sub" style="margin-top:2px;">구글 드라이브 폴더 감지: 꺼짐 ⚪</div>
+            </div>
+            <button id="btnPhotosBandWatch" type="button" class="btn btn-sm" style="width:auto;min-width:84px;background:#0f766e;color:#ffffff;" onclick="onToggleDriveWatchClick()">켜기</button>
+          </div>
         </div>
       </section>
     </main>
@@ -1248,8 +1293,13 @@
       if (effective === "discard_pending") return "🗑️ 보관 현장 사진 삭제";
       if (effective === "instant_photo_post") {
         const plats = (payload && payload.platforms) ? payload.platforms.join(", ") : "블로그";
-        const cnt = (payload && payload.photo_count) ? `${payload.photo_count}장` : "";
-        const prefix = (payload && payload.reporter_mode) ? "🎙️ 기자 보도" : "📷 현장 사진 발행";
+        const pCnt = (payload && payload.photo_count) ? Number(payload.photo_count) : 0;
+        const vCnt = (payload && payload.video_count) ? Number(payload.video_count) : 0;
+        const cntParts = [];
+        if (pCnt > 0) cntParts.push(`사진 ${pCnt}장`);
+        if (vCnt > 0) cntParts.push(`영상 ${vCnt}개`);
+        const cnt = cntParts.join(" · ");
+        const prefix = (payload && payload.reporter_mode) ? "🎙️ 기자 보도" : "📷 현장 사진·영상";
         return `${prefix} (${plats}${cnt ? " · " + cnt : ""})`;
       }
       return effective;
@@ -1358,16 +1408,33 @@
         els.btnPauseResumeSch.style.background = "#f59e0b";
       }
 
-      if (state.driveWatching) {
-        els.btnToggleDriveWatch.textContent = "🛑 드라이브 폴더감지 끄기";
-        els.btnToggleDriveWatch.style.background = "#dc2626";
-      } else {
-        els.btnToggleDriveWatch.textContent = "📁 드라이브 폴더감지 켜기";
-        els.btnToggleDriveWatch.style.background = "#0f766e";
+      if (els.bandWatchQuickBar) {
+        els.bandWatchQuickBar.classList.toggle("on", state.driveWatching);
+      }
+      if (els.bandWatchRemoteSub) {
+        els.bandWatchRemoteSub.textContent = state.driveWatching
+          ? "작동 중 🟢 · 드라이브 폴더 감시 중"
+          : "꺼짐 ⚪ · 긴 영상 올릴 때 켜세요";
+      }
+      if (els.btnToggleDriveWatch) {
+        els.btnToggleDriveWatch.textContent = state.driveWatching ? "끄기" : "켜기";
+        els.btnToggleDriveWatch.style.background = state.driveWatching ? "#dc2626" : "#0f766e";
       }
 
-      const driveBadge = state.driveWatching ? "폴더감지 ON" : "폴더감지 OFF";
-      els.extraSummaryHint.textContent = `${driveBadge} · 일시정지 · 이웃소통`;
+      if (els.photosBandWatchBar) {
+        els.photosBandWatchBar.classList.toggle("on", state.driveWatching);
+      }
+      if (els.bandWatchPhotosSub) {
+        els.bandWatchPhotosSub.textContent = state.driveWatching
+          ? "구글 드라이브 폴더 감지: 작동 중 🟢"
+          : "구글 드라이브 폴더 감지: 꺼짐 ⚪";
+      }
+      if (els.btnPhotosBandWatch) {
+        els.btnPhotosBandWatch.textContent = state.driveWatching ? "끄기" : "켜기";
+        els.btnPhotosBandWatch.style.background = state.driveWatching ? "#dc2626" : "#0f766e";
+      }
+
+      els.extraSummaryHint.textContent = "일시정지 · 이웃소통";
     }
 
     function renderPhotoQuota(q) {
@@ -1378,9 +1445,12 @@
       }
       state.photoQuota = q;
       const used = Number(q.used || 0);
+      const photosUsed = Number(q.photos_used !== undefined ? q.photos_used : used);
+      const videosUsed = Number(q.videos_used || 0);
+      const mbUsed = Number(q.mb_used || 0);
       const limit = Math.max(1, Number(q.limit || 2000));
       const remaining = Math.max(0, Number(q.remaining !== undefined ? q.remaining : (limit - used)));
-      const sig = `${used}|${limit}|${remaining}|${state.driveWatching}`;
+      const sig = `${used}|${photosUsed}|${videosUsed}|${mbUsed}|${limit}|${remaining}|${state.driveWatching}`;
       if (lastRender.quotaSig === sig) return;
       lastRender.quotaSig = sig;
 
@@ -1393,7 +1463,9 @@
       }
 
       els.photoQuotaText.textContent = `📊 이번 달 남은 사진: ${remaining.toLocaleString()} / ${limit.toLocaleString()}장`;
-      els.photoQuotaSub.textContent = `사용 ${used.toLocaleString()}장 · 매월 1일 리셋`;
+      els.photoQuotaSub.textContent = videosUsed > 0
+        ? `사진 ${photosUsed.toLocaleString()}장 · 영상 ${videosUsed}개 (${mbUsed}MB) · 매월 1일 리셋`
+        : `사용 ${used.toLocaleString()}장 · 매월 1일 리셋`;
       const ratio = Math.min(1, Math.max(0, used / limit));
       els.photoQuotaBar.style.transform = `scaleX(${ratio})`;
 
@@ -1644,7 +1716,7 @@
         "start_scheduler",
         { action },
         label,
-        [els.btnPauseResumeSch, els.btnToggleDriveWatch, els.btnRunIdleActivity]
+        [els.btnPauseResumeSch, els.btnToggleDriveWatch, els.btnPhotosBandWatch, els.btnRunIdleActivity]
       );
     }
 
@@ -1870,9 +1942,28 @@
       });
     }
 
+    function isVideoFile(file) {
+      if (!file) return false;
+      if (file.type && String(file.type).startsWith("video/")) return true;
+      return /\.(mp4|mov|m4v|webm)$/i.test(file.name || "");
+    }
+
+    function getVideoExtAndMime(file) {
+      const name = String((file && file.name) || "").toLowerCase();
+      const type = String((file && file.type) || "").toLowerCase();
+      if (name.endsWith(".mov") || type === "video/quicktime") return { ext: "mov", mime: "video/quicktime" };
+      if (name.endsWith(".webm") || type === "video/webm") return { ext: "webm", mime: "video/webm" };
+      return { ext: "mp4", mime: "video/mp4" };
+    }
+
     function updatePhotoCountLabel() {
-      const maxPhotos = (window.PORTAL_CONFIG && window.PORTAL_CONFIG.MAX_PHOTOS) || 50;
-      els.photoCountLabel.textContent = `${state.files.length} / ${maxPhotos}장`;
+      const cfg = window.PORTAL_CONFIG || {};
+      const maxPhotos = cfg.MAX_PHOTOS || 50;
+      const vidCnt = state.files.filter((f) => f.isVideo).length;
+      const picCnt = state.files.length - vidCnt;
+      els.photoCountLabel.textContent = vidCnt > 0
+        ? `사진 ${picCnt}장 · 🎬 ${vidCnt}개`
+        : `${picCnt} / ${maxPhotos}장`;
     }
 
     async function processThumbQueue() {
@@ -1925,55 +2016,95 @@
     function onFilesSelected(event) {
       if (state.isUploading) {
         event.target.value = "";
-        showToast("사진 전송 중에는 목록을 변경할 수 없습니다.");
+        showToast("전송 중에는 목록을 변경할 수 없습니다.");
         return;
-      }
-      const totalSelected = state.files.length;
-      if (state.photoQuota && totalSelected > 0) {
-        const rem = Number(state.photoQuota.remaining || 0);
-        if (rem <= 0) {
-          if (!confirm("이번 달 포털 사진 한도를 모두 사용했습니다. 구글 드라이브 감시 폴더 사용을 권장합니다.\n그래도 포털로 전송할까요?")) {
-            return;
-          }
-        } else if (totalSelected > rem) {
-          if (!confirm(`이번 달 포털 남은 한도(${rem}장)보다 선택 사진(${totalSelected}장)이 많습니다.\n그래도 전송할까요?`)) {
-            return;
-          }
-        }
       }
 
       const cfg = window.PORTAL_CONFIG || {};
       const maxPhotos = cfg.MAX_PHOTOS || 50;
+      const maxVideos = cfg.MAX_VIDEOS || 3;
+      const maxVideoMb = cfg.MAX_VIDEO_MB || 30;
+      const maxVideoBytes = maxVideoMb * 1024 * 1024;
       const incoming = Array.from(event.target.files || []);
       event.target.value = "";
       if (!incoming.length) return;
 
-      const remain = maxPhotos - state.files.length;
-      if (remain <= 0) {
-        showToast(`최대 ${maxPhotos}장까지만 선택할 수 있습니다.`);
-        return;
+      let curPhotos = state.files.filter((f) => !f.isVideo).length;
+      let curVideos = state.files.filter((f) => f.isVideo).length;
+      const accepted = [];
+      let oversizeVideoSkipped = 0;
+      let overVideoCountSkipped = 0;
+      let overPhotoCountSkipped = 0;
+      let videoAdded = false;
+
+      incoming.forEach((file) => {
+        if (isVideoFile(file)) {
+          if ((file.size || 0) > maxVideoBytes) {
+            oversizeVideoSkipped += 1;
+            return;
+          }
+          if (curVideos >= maxVideos) {
+            overVideoCountSkipped += 1;
+            return;
+          }
+          curVideos += 1;
+          videoAdded = true;
+          accepted.push({ file, isVideo: true });
+        } else {
+          if (curPhotos >= maxPhotos) {
+            overPhotoCountSkipped += 1;
+            return;
+          }
+          curPhotos += 1;
+          accepted.push({ file, isVideo: false });
+        }
+      });
+
+      if (oversizeVideoSkipped > 0) {
+        showToast(`🎬 ${maxVideoMb}MB 초과 긴 영상은 아래 [밴드 감시모드(구글 드라이브)]를 켜서 올려주세요!`, 4200);
+      } else if (overVideoCountSkipped > 0) {
+        showToast(`🎬 짧은 영상은 최대 ${maxVideos}개까지만 선택할 수 있습니다.`);
+      } else if (overPhotoCountSkipped > 0) {
+        showToast(`📷 사진은 최대 ${maxPhotos}장까지만 선택할 수 있습니다.`);
       }
 
-      const slice = incoming.slice(0, remain);
-      if (incoming.length > remain) {
-        showToast(`최대 ${maxPhotos}장 제한으로 ${remain}장만 추가했습니다.`);
+      if (!accepted.length) return;
+
+      if (videoAdded && !state.platforms.has("band")) {
+        state.platforms.add("band");
+        const bandChip = document.querySelector('#platformChips .chip[data-platform="band"]');
+        if (bandChip) bandChip.classList.add("active");
+        if (!oversizeVideoSkipped) {
+          showToast("🎬 짧은 영상은 밴드 전용입니다. 밴드를 자동 선택했습니다!");
+        }
       }
 
       const frag = document.createDocumentFragment();
-      slice.forEach((file) => {
+      accepted.forEach(({ file, isVideo }) => {
         const id = state.nextFileId++;
         const wrap = document.createElement("div");
         wrap.className = "thumb-item";
         wrap.dataset.id = String(id);
 
-        const ph = document.createElement("span");
-        ph.className = "thumb-placeholder";
-        ph.textContent = "…";
+        if (isVideo) {
+          const mbTxt = ((file.size || 0) / (1024 * 1024)).toFixed(1);
+          const vBadge = document.createElement("div");
+          vBadge.className = "thumb-video-badge";
+          vBadge.innerHTML = `<span style="font-size:20px;">🎬</span><span>${mbTxt}MB</span>`;
+          wrap.appendChild(vBadge);
+        } else {
+          const ph = document.createElement("span");
+          ph.className = "thumb-placeholder";
+          ph.textContent = "…";
 
-        const img = document.createElement("img");
-        img.alt = `선택 사진 ${id}`;
-        img.decoding = "async";
-        img.loading = "lazy";
+          const img = document.createElement("img");
+          img.alt = `선택 사진 ${id}`;
+          img.decoding = "async";
+          img.loading = "lazy";
+
+          wrap.appendChild(ph);
+          wrap.appendChild(img);
+        }
 
         const delBtn = document.createElement("button");
         delBtn.type = "button";
@@ -1981,14 +2112,11 @@
         delBtn.dataset.id = String(id);
         delBtn.title = "삭제";
         delBtn.textContent = "×";
-
-        wrap.appendChild(ph);
-        wrap.appendChild(img);
         wrap.appendChild(delBtn);
 
-        const item = { id, file, thumbUrl: null, domEl: wrap, removed: false };
+        const item = { id, file, isVideo, thumbUrl: null, domEl: wrap, removed: false };
         state.files.push(item);
-        state.thumbQueue.push(item);
+        if (!isVideo) state.thumbQueue.push(item);
         frag.appendChild(wrap);
       });
 
@@ -2044,21 +2172,7 @@
       return await decodeAndResizeToBlob(file, maxDim, quality, compressCanvas);
     }
 
-    async function uploadBlobToStorage(storagePath, blob) {
-      const totalSelected = state.files.length;
-      if (state.photoQuota && totalSelected > 0) {
-        const rem = Number(state.photoQuota.remaining || 0);
-        if (rem <= 0) {
-          if (!confirm("이번 달 포털 사진 한도를 모두 사용했습니다. 구글 드라이브 감시 폴더 사용을 권장합니다.\n그래도 포털로 전송할까요?")) {
-            return;
-          }
-        } else if (totalSelected > rem) {
-          if (!confirm(`이번 달 포털 남은 한도(${rem}장)보다 선택 사진(${totalSelected}장)이 많습니다.\n그래도 전송할까요?`)) {
-            return;
-          }
-        }
-      }
-
+    async function uploadBlobToStorage(storagePath, blob, contentType = "image/jpeg", timeoutMs = 30000) {
       const cfg = window.PORTAL_CONFIG || {};
       const bucket = cfg.STORAGE_BUCKET || "portal-temp-photos";
       const encodedPath = storagePath.split("/").map(encodeURIComponent).join("/");
@@ -2067,14 +2181,14 @@
         headers: {
           "apikey": state.supaKey,
           "Authorization": `Bearer ${state.supaKey}`,
-          "Content-Type": "image/jpeg",
+          "Content-Type": contentType || "application/octet-stream",
           "x-upsert": "true"
         },
         body: blob
-      }, 30000);
+      }, timeoutMs);
       if (!res.ok) {
         const t = await res.text();
-        throw new Error(`사진 업로드 실패 (${res.status}): ${t.slice(0, 100)}`);
+        throw new Error(`업로드 실패 (${res.status}): ${t.slice(0, 100)}`);
       }
       return storagePath;
     }
@@ -2083,7 +2197,7 @@
       els.uploadProgressArea.classList.remove("hidden");
       const ratio = total > 0 ? Math.min(1, Math.max(0, done / total)) : 0;
       const pct = Math.round(ratio * 100);
-      els.uploadProgressText.textContent = label || `전송 중... (${done}/${total}장)`;
+      els.uploadProgressText.textContent = label || `전송 중... (${done}/${total})`;
       els.uploadProgressPct.textContent = `${pct}%`;
       els.uploadProgressBar.style.transform = `scaleX(${ratio})`;
     }
@@ -2097,19 +2211,29 @@
 
       const memo = els.memoInput.value.trim();
       if (!state.files.length && !memo) {
-        showToast("사진 또는 한 줄 메모 중 최소 한 가지는 입력해 주세요.");
+        showToast("사진·영상 또는 한 줄 메모 중 최소 한 가지는 입력해 주세요.");
         return;
       }
 
-      const totalSelected = state.files.length;
-      if (state.photoQuota && totalSelected > 0) {
+      const filesSnapshot = state.files.slice();
+      const videoCount = filesSnapshot.filter((f) => f.isVideo).length;
+      const photoCount = filesSnapshot.length - videoCount;
+      if (videoCount > 0 && !state.platforms.has("band")) {
+        showToast("🎬 짧은 영상은 밴드 선택 시에만 업로드됩니다. (밴드를 선택해 주세요)");
+        return;
+      }
+
+      if (state.photoQuota && filesSnapshot.length > 0) {
         const rem = Number(state.photoQuota.remaining || 0);
+        const estUnits = photoCount + filesSnapshot
+          .filter((f) => f.isVideo)
+          .reduce((acc, f) => acc + Math.max(1, Math.round((f.file.size || 0) / 204800)), 0);
         if (rem <= 0) {
-          if (!confirm("이번 달 포털 사진 한도를 모두 사용했습니다. 구글 드라이브 감시 폴더 사용을 권장합니다.\n그래도 포털로 전송할까요?")) {
+          if (!confirm("이번 달 포털 사용 한도를 모두 사용했습니다. 아래 [밴드 감시모드(구글 드라이브)] 사용을 권장합니다.\n그래도 포털로 전송할까요?")) {
             return;
           }
-        } else if (totalSelected > rem) {
-          if (!confirm(`이번 달 포털 남은 한도(${rem}장)보다 선택 사진(${totalSelected}장)이 많습니다.\n그래도 전송할까요?`)) {
+        } else if (estUnits > rem) {
+          if (!confirm(`이번 달 포털 남은 한도(${rem}장 상당)보다 전송량이 많습니다.\n그래도 전송할까요?`)) {
             return;
           }
         }
@@ -2128,7 +2252,6 @@
       btn.disabled = true;
 
       try {
-        const filesSnapshot = state.files.slice();
         const total = filesSnapshot.length;
         const jobId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         const uploadedPaths = new Array(total);
@@ -2136,22 +2259,30 @@
         if (total > 0) {
           let completed = 0;
           let cursor = 0;
-          setUploadProgress(0, total, `사진 압축 및 전송 시작... (0/${total}장)`);
+          setUploadProgress(0, total, `파일 준비 및 전송 시작... (0/${total})`);
 
           async function worker() {
             while (cursor < total) {
               const idx = cursor++;
               const item = filesSnapshot[idx];
-              const blob = await runSerializedCompression(async () => {
-                await yieldToMain();
-                return await compressImageFile(item.file, maxDim, quality);
-              });
-              const fname = `${String(idx + 1).padStart(3, "0")}.jpg`;
-              const objectPath = `${state.serial}/${state.token}/${jobId}/${fname}`;
-              await uploadBlobToStorage(objectPath, blob);
-              uploadedPaths[idx] = objectPath;
+              if (item.isVideo) {
+                const { ext, mime } = getVideoExtAndMime(item.file);
+                const fname = `${String(idx + 1).padStart(3, "0")}.${ext}`;
+                const objectPath = `${state.serial}/${state.token}/${jobId}/${fname}`;
+                await uploadBlobToStorage(objectPath, item.file, mime, 90000);
+                uploadedPaths[idx] = objectPath;
+              } else {
+                const blob = await runSerializedCompression(async () => {
+                  await yieldToMain();
+                  return await compressImageFile(item.file, maxDim, quality);
+                });
+                const fname = `${String(idx + 1).padStart(3, "0")}.jpg`;
+                const objectPath = `${state.serial}/${state.token}/${jobId}/${fname}`;
+                await uploadBlobToStorage(objectPath, blob, "image/jpeg", 30000);
+                uploadedPaths[idx] = objectPath;
+              }
               completed += 1;
-              setUploadProgress(completed, total, `사진 압축·전송 중... (${completed}/${total}장)`);
+              setUploadProgress(completed, total, `전송 중... (${completed}/${total})`);
             }
           }
 
@@ -2171,7 +2302,8 @@
             platforms,
             memo,
             photo_paths: uploadedPaths,
-            photo_count: total,
+            photo_count: photoCount,
+            video_count: videoCount,
             reporter_mode: state.reporterMode,
             event_type: state.reporterMode ? state.eventType : "",
             event_stage: state.reporterMode ? state.eventStage : ""
@@ -2219,8 +2351,9 @@
         "pcOnlineBadge", "statNaver", "statScheduler", "statTodayCount",
         "statLastSeen", "pendingPhotosCard", "pendingPhotosBadge", "pendingPhotosList",
         "commandHistoryList", "btnStartSch", "btnStopSch",
-        "btnPostBlogNow", "extraControlsBox", "extraSummaryHint",
+        "btnPostBlogNow", "bandWatchQuickBar", "bandWatchRemoteSub", "extraControlsBox", "extraSummaryHint",
         "btnPauseResumeSch", "btnToggleDriveWatch", "btnRunIdleActivity",
+        "photosBandWatchBar", "bandWatchPhotosSub", "btnPhotosBandWatch",
         "cafeLimitHint", "reporterCard", "reporterOptions",
         "reporterModeBadge", "quickMemoBox", "quickMemoSelect", "memoInput", "photoCountLabel", "photoFileInput",
         "photoQuotaBox", "photoQuotaText", "photoQuotaSub", "photoQuotaBar", "quotaExhaustedBanner", "btnQuotaDriveWatch",

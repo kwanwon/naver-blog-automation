@@ -31,6 +31,10 @@ STORAGE_BUCKET = "portal-temp-photos"
 POLL_INTERVAL_SECONDS = 6.0
 DEFAULT_MONTHLY_PHOTO_LIMIT = 2000
 
+PORTAL_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+PORTAL_VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm"}
+PORTAL_MEDIA_EXTS = PORTAL_IMAGE_EXTS | PORTAL_VIDEO_EXTS
+
 PLATFORM_LABELS = {
     "blog": "블로그",
     "band": "밴드",
@@ -131,13 +135,23 @@ class MobilePortalClient:
 
     def _read_quota_file(self) -> Dict[str, Any]:
         cur_month = time.strftime("%Y-%m")
-        data: Dict[str, Any] = {"month": cur_month, "photos_used": 0, "bytes_used": 0}
+        data: Dict[str, Any] = {
+            "month": cur_month,
+            "photos_used": 0,
+            "videos_used": 0,
+            "traffic_units": 0,
+            "bytes_used": 0,
+        }
         if os.path.isfile(self.quota_path):
             try:
                 with open(self.quota_path, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                 if isinstance(loaded, dict) and loaded.get("month") == cur_month:
-                    data["photos_used"] = max(0, int(loaded.get("photos_used", 0) or 0))
+                    photos_val = max(0, int(loaded.get("photos_used", 0) or 0))
+                    data["photos_used"] = photos_val
+                    data["videos_used"] = max(0, int(loaded.get("videos_used", 0) or 0))
+                    raw_units = loaded.get("traffic_units")
+                    data["traffic_units"] = max(0, int(raw_units if raw_units is not None else photos_val))
                     data["bytes_used"] = max(0, int(loaded.get("bytes_used", 0) or 0))
                 elif isinstance(loaded, dict):
                     self._write_quota_file(data)
@@ -155,21 +169,37 @@ class MobilePortalClient:
     def get_monthly_photo_quota(self) -> Dict[str, Any]:
         with self._quota_lock:
             data = self._read_quota_file()
-        used = int(data.get("photos_used", 0) or 0)
+        photos_used = int(data.get("photos_used", 0) or 0)
+        videos_used = int(data.get("videos_used", 0) or 0)
+        used = int(data.get("traffic_units", photos_used) or 0)
         bytes_used = int(data.get("bytes_used", 0) or 0)
         limit = int(self.monthly_photo_limit or DEFAULT_MONTHLY_PHOTO_LIMIT)
         return {
             "month": str(data.get("month") or time.strftime("%Y-%m")),
             "used": used,
+            "photos_used": photos_used,
+            "videos_used": videos_used,
             "limit": limit,
             "remaining": max(0, limit - used),
             "mb_used": round(bytes_used / (1024 * 1024), 1),
         }
 
-    def record_downloaded_photos(self, count: int, total_bytes: int = 0) -> Dict[str, Any]:
+    def record_downloaded_photos(
+        self,
+        count: int,
+        total_bytes: int = 0,
+        video_count: int = 0,
+        video_bytes: int = 0,
+    ) -> Dict[str, Any]:
+        photo_cnt = max(0, int(count or 0))
+        vid_cnt = max(0, int(video_count or 0))
+        vid_bytes = max(0, int(video_bytes or 0))
+        vid_units = max(1, round(vid_bytes / 204800)) if vid_cnt > 0 else 0
         with self._quota_lock:
             data = self._read_quota_file()
-            data["photos_used"] = max(0, int(data.get("photos_used", 0) or 0)) + max(0, int(count or 0))
+            data["photos_used"] = max(0, int(data.get("photos_used", 0) or 0)) + photo_cnt
+            data["videos_used"] = max(0, int(data.get("videos_used", 0) or 0)) + vid_cnt
+            data["traffic_units"] = max(0, int(data.get("traffic_units", 0) or 0)) + photo_cnt + vid_units
             data["bytes_used"] = max(0, int(data.get("bytes_used", 0) or 0)) + max(0, int(total_bytes or 0))
             self._write_quota_file(data)
         return self.get_monthly_photo_quota()
@@ -306,7 +336,7 @@ class MobilePortalClient:
         root = self._get_pending_root()
         if not os.path.isdir(root):
             return []
-        valid_exts = {".jpg", ".jpeg", ".png", ".webp"}
+        valid_exts = PORTAL_MEDIA_EXTS
         items: List[Dict[str, Any]] = []
         try:
             for entry in os.listdir(root):
@@ -527,15 +557,23 @@ class MobilePortalClient:
             print(f"[Step 3] [MobilePortal] 명령 결과 보고 실패 ({cmd_id}): {ex}")
 
     def _download_photos_safely(self, photo_paths: List[str], dest_dir: str) -> List[str]:
-        """Download temporary photos to dest_dir, deleting from Storage ONLY after all local files verify."""
+        """Download temporary photos/short videos to dest_dir, deleting from Storage ONLY after verify."""
         local_files: List[str] = []
         if not photo_paths:
             return local_files
 
         os.makedirs(dest_dir, exist_ok=True)
         headers = self._auth_headers(include_content_type=False)
+        photo_cnt = 0
+        video_cnt = 0
+        video_bytes = 0
 
         for idx, obj_path in enumerate(photo_paths):
+            ext = os.path.splitext(str(obj_path))[1].lower()
+            is_video = ext in PORTAL_VIDEO_EXTS
+            save_ext = ext if is_video else (ext if ext in PORTAL_IMAGE_EXTS else ".jpg")
+            req_timeout = 90 if is_video else 25
+
             encoded = "/".join(quote(seg, safe="") for seg in str(obj_path).split("/"))
             download_urls = [
                 f"{self.supabase_url}/storage/v1/object/authenticated/{STORAGE_BUCKET}/{encoded}",
@@ -546,7 +584,7 @@ class MobilePortalClient:
             for _attempt in range(2):
                 for dl_url in download_urls:
                     try:
-                        resp = requests.get(dl_url, headers=headers, timeout=25)
+                        resp = requests.get(dl_url, headers=headers, timeout=req_timeout)
                         if resp.status_code == 200 and resp.content:
                             content_bytes = resp.content
                             break
@@ -557,22 +595,33 @@ class MobilePortalClient:
                 time.sleep(0.5)
 
             if not content_bytes:
-                raise RuntimeError(f"임시 사진 다운로드 실패: {obj_path}" + (f" ({last_err})" if last_err else ""))
+                raise RuntimeError(f"임시 파일 다운로드 실패: {obj_path}" + (f" ({last_err})" if last_err else ""))
 
-            local_name = f"mobile_{idx + 1:03d}.jpg"
+            local_name = f"mobile_{idx + 1:03d}{save_ext}"
             local_path = os.path.join(dest_dir, local_name)
             with open(local_path, "wb") as f:
                 f.write(content_bytes)
             if not os.path.isfile(local_path) or os.path.getsize(local_path) <= 0:
-                raise RuntimeError(f"임시 사진 저장 검증 실패: {local_name}")
+                raise RuntimeError(f"임시 파일 저장 검증 실패: {local_name}")
+            fsize = os.path.getsize(local_path)
+            if is_video:
+                video_cnt += 1
+                video_bytes += fsize
+            else:
+                photo_cnt += 1
             local_files.append(local_path)
 
         if len(local_files) == len(photo_paths):
             try:
                 total_bytes = sum(os.path.getsize(p) for p in local_files if os.path.isfile(p))
-                self.record_downloaded_photos(len(local_files), total_bytes)
+                self.record_downloaded_photos(
+                    photo_cnt,
+                    total_bytes,
+                    video_count=video_cnt,
+                    video_bytes=video_bytes,
+                )
             except Exception as q_err:
-                print(f"[Step 2] [MobilePortal] 월간 사진 사용량 기록 실패(무시): {q_err}")
+                print(f"[Step 2] [MobilePortal] 월간 미디어 사용량 기록 실패(무시): {q_err}")
             self._delete_storage_objects(photo_paths)
 
         return local_files
@@ -968,6 +1017,9 @@ class MobilePortalClient:
         target_task_type = "reporter" if reporter_mode else "detection"
         topic = memo or ("오늘 체육관 행사 현장" if reporter_mode else "오늘 체육관 현장 소식")
 
+        image_files = [p for p in local_files if os.path.splitext(p)[1].lower() not in PORTAL_VIDEO_EXTS]
+        video_files = [p for p in local_files if os.path.splitext(p)[1].lower() in PORTAL_VIDEO_EXTS]
+
         succeeded_plats: List[str] = []
         failed_plats: List[str] = []
         success_msgs: List[str] = []
@@ -980,14 +1032,26 @@ class MobilePortalClient:
             for plat in ordered_platforms:
                 try:
                     if plat == "blog":
-                        msg = self._run_blog_now(
-                            topic=topic,
-                            target_folder=target_dir,
-                            is_detection_mode=bool(local_files),
-                            task_type=target_task_type,
-                            event_type=event_type,
-                            event_stage=event_stage,
-                        )
+                        blog_target_dir: Optional[str] = target_dir if image_files else None
+                        blog_img_dir: Optional[str] = None
+                        try:
+                            if video_files and image_files:
+                                blog_img_dir = os.path.join(target_dir, "_blog_images_only")
+                                os.makedirs(blog_img_dir, exist_ok=True)
+                                for img_p in image_files:
+                                    shutil.copy2(img_p, os.path.join(blog_img_dir, os.path.basename(img_p)))
+                                blog_target_dir = blog_img_dir
+                            msg = self._run_blog_now(
+                                topic=topic,
+                                target_folder=blog_target_dir,
+                                is_detection_mode=bool(image_files),
+                                task_type=target_task_type,
+                                event_type=event_type,
+                                event_stage=event_stage,
+                            )
+                        finally:
+                            if blog_img_dir and os.path.isdir(blog_img_dir):
+                                shutil.rmtree(blog_img_dir, ignore_errors=True)
                         succeeded_plats.append("blog")
                         success_msgs.append(f"블로그 ✅ ({msg})")
 
@@ -1030,18 +1094,25 @@ class MobilePortalClient:
                         )
                         if not band_res or not band_res.get("content"):
                             raise RuntimeError("AI 밴드 글 생성 실패")
+                        band_media_files = image_files + video_files
                         driver = self.app.get_or_create_driver()
                         ok = NaverBandAutomation(driver).post_to_band(
                             band_url,
                             band_res["content"],
-                            image_paths=local_files,
+                            image_paths=band_media_files,
                             reservation_time=None,
                         )
                         if not ok:
                             raise RuntimeError("밴드 발행 실패")
                         band_pub_url = self._extract_published_url(driver, "band", fallback_url=band_url)
                         succeeded_plats.append("band")
-                        success_msgs.append(f"밴드 ✅ ({len(local_files)}장)" + (f" {band_pub_url}" if band_pub_url else ""))
+                        if video_files and image_files:
+                            band_cnt_label = f"사진 {len(image_files)}장 · 영상 {len(video_files)}개"
+                        elif video_files:
+                            band_cnt_label = f"영상 {len(video_files)}개"
+                        else:
+                            band_cnt_label = f"{len(image_files)}장"
+                        success_msgs.append(f"밴드 ✅ ({band_cnt_label})" + (f" {band_pub_url}" if band_pub_url else ""))
 
                     elif plat == "cafe":
                         from naver_cafe_auto import NaverCafeAutomation
@@ -1061,7 +1132,7 @@ class MobilePortalClient:
                         if not cafe_res or not cafe_res.get("content"):
                             raise RuntimeError("AI 카페 글 생성 실패")
 
-                        cafe_upload_files = list(local_files)
+                        cafe_upload_files = list(image_files)
                         cafe_img_handler = None
                         if cafe_upload_files:
                             try:
@@ -1103,7 +1174,7 @@ class MobilePortalClient:
                                 except Exception:
                                     pass
                         succeeded_plats.append("cafe")
-                        success_msgs.append(f"카페 ✅ ({len(local_files)}장)" + (f" {cafe_pub_url}" if cafe_pub_url else ""))
+                        success_msgs.append(f"카페 ✅ ({len(image_files)}장)" + (f" {cafe_pub_url}" if cafe_pub_url else ""))
                 except Exception as plat_err:
                     print(f"[Step 2] [MobilePortal] {plat} 발행 오류 (다음 플랫폼 계속 진행): {plat_err}")
                     failed_plats.append(plat)
@@ -1194,7 +1265,7 @@ class MobilePortalClient:
         with open(meta_path, "r", encoding="utf-8") as f:
             meta = json.load(f)
 
-        valid_exts = {".jpg", ".jpeg", ".png", ".webp"}
+        valid_exts = PORTAL_MEDIA_EXTS
         photo_files = [
             os.path.join(job_dir, fn)
             for fn in (meta.get("photo_files") or [])
