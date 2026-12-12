@@ -14625,4 +14625,11 @@ if __name__ == "__main__":
     
     # 메인 앱 실행
     app = BlogWriterApp()
+    if sys.platform == "darwin":
+        try:
+            from utils.macos_dock_helper import prepare_macos_flet_dock_icon
+
+            prepare_macos_flet_dock_icon(base_dir=getattr(app, "base_dir", None))
+        except Exception as dock_err:
+            print(f"⚠️ [MacDockIcon] Dock 아이콘 설정 건너뜀 (무시됨): {dock_err}")
     ft.app(target=app.main) 

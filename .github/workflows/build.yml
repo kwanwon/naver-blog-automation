@@ -188,7 +188,8 @@ jobs:
             --hidden-import modules.training_planner.curriculum_loader \
             --hidden-import modules.onboarding_helper \
             --hidden-import modules.mobile_portal_client \
-            --hidden-import modules.settings_backup_manager
+            --hidden-import modules.settings_backup_manager \
+            --hidden-import utils.macos_dock_helper
           
       - name: Copy additional data files to app bundle
         run: |
