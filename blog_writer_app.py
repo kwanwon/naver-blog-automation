@@ -73,9 +73,11 @@ from utils.path_utils import (
 )
 from utils.security_utils import obfuscate_dict_fields, deobfuscate_dict_fields
 from modules.onboarding_helper import (
+    _is_naver_driver_alive,
     build_blog_photo_box,
     build_cafe_photo_box,
     build_readiness_status_bar,
+    has_configured_ai_key,
     is_first_run_setup_needed,
     open_onboarding_wizard,
     test_gemini_api_key,
@@ -83,6 +85,10 @@ from modules.onboarding_helper import (
 from modules.mobile_portal_client import (
     MobilePortalClient,
     build_mobile_portal_dialog,
+)
+from modules.settings_backup_manager import (
+    SettingsBackupManager,
+    build_settings_backup_dialog,
 )
 import random
 import hashlib
@@ -2085,6 +2091,158 @@ class BlogWriterApp:
         """네이버 로그인 상태 확인"""
         cookies_path = os.path.join(get_config_dir(), 'naver_cookies.json')
         return os.path.exists(cookies_path)
+
+    def _run_one_click_automation_start(self, page, timeout_seconds: float = 180.0, poll_interval: float = 2.0):
+        """원클릭으로 AI·모바일·네이버 로그인 확인 후 스케줄러·드라이브 감지를 일괄 가동합니다."""
+        def _notify(msg: str, color: str = ft.Colors.TEAL_700):
+            try:
+                page.snack_bar = ft.SnackBar(content=ft.Text(msg), bgcolor=color)
+                page.snack_bar.open = True
+                page.update()
+            except Exception:
+                pass
+
+        if getattr(self, "_one_click_starting", False):
+            _notify("⏳ 이미 오늘 자동화 원클릭 시작을 준비 중입니다.", ft.Colors.ORANGE_700)
+            return
+
+        self._one_click_starting = True
+
+        def _worker():
+            try:
+                if not has_configured_ai_key(self.user_data_dir):
+                    _notify("🤖 AI API 키가 먼저 필요합니다. 상단 [✨ 간편 초기 설정]에서 입력해 주세요.", ft.Colors.RED_700)
+                    return
+
+                portal = getattr(self, "mobile_portal", None)
+                if portal and portal.is_configured():
+                    try:
+                        if not portal.enabled:
+                            portal.set_enabled(True)
+                        elif not portal.is_running():
+                            portal.start()
+                    except Exception as p_err:
+                        print(f"⚠️ [OneClick] 모바일 포털 시작 오류(무시): {p_err}")
+
+                if not _is_naver_driver_alive(self):
+                    _notify("🔐 네이버 로그인 확인 중... 창이 열리면 로그인만 완료해 주세요!", ft.Colors.BLUE_700)
+                    self.simple_login(page, None)
+                    deadline = time.time() + float(timeout_seconds)
+                    complete_triggered = False
+
+                    while time.time() < deadline:
+                        if _is_naver_driver_alive(self):
+                            break
+                        temp_drv = getattr(self, "temp_driver", None)
+                        if temp_drv is not None and not complete_triggered:
+                            try:
+                                cur_url = str(getattr(temp_drv, "current_url", "") or "").lower()
+                                if "naver.com" in cur_url and "nidlogin" not in cur_url and "nid.naver.com" not in cur_url:
+                                    complete_triggered = True
+                                    _notify("✅ 네이버 로그인 감지! 자동으로 연결을 마무리합니다...", ft.Colors.TEAL_700)
+                                    self.complete_login(page)
+                            except Exception:
+                                pass
+                        elif complete_triggered and temp_drv is None and getattr(self, "browser_driver", None) is None:
+                            break
+                        time.sleep(float(poll_interval))
+
+                    if not _is_naver_driver_alive(self):
+                        _notify("⚠️ 네이버 로그인이 완료되지 않아 자동 시작을 중단했습니다. 로그인 후 다시 눌러주세요.", ft.Colors.ORANGE_800)
+                        return
+
+                started_items = []
+                scheduler = getattr(self, "scheduler", None)
+                if scheduler and getattr(scheduler, "tasks", None):
+                    if not getattr(scheduler, "running", False):
+                        act = getattr(self, "_start_scheduler_action", None)
+                        if callable(act):
+                            act()
+                        else:
+                            scheduler.start()
+                        started_items.append("스케줄러 시작")
+                    else:
+                        started_items.append("스케줄러 실행 중")
+
+                parent_folder = str((getattr(self, "settings", None) or {}).get("drive_parent_folder", "") or "").strip()
+                drive_sys = getattr(self, "drive_auto_post_system", None)
+                if parent_folder and os.path.isdir(parent_folder):
+                    if not bool(getattr(drive_sys, "is_running", False)) and hasattr(self, "_start_drive_auto_post"):
+                        self._start_drive_auto_post(page)
+                        started_items.append("드라이브 감지")
+                    elif bool(getattr(drive_sys, "is_running", False)):
+                        started_items.append("드라이브 감지 중")
+
+                if portal and portal.is_configured() and portal.is_running():
+                    started_items.append("모바일 연결")
+
+                if getattr(self, "_refresh_readiness_bar", None):
+                    self._refresh_readiness_bar()
+
+                summary_txt = " · ".join(started_items) if started_items else "네이버 세션 연결됨"
+                _notify(f"🚀 오늘 자동화 가동 완료! ({summary_txt})", ft.Colors.GREEN_700)
+            except Exception as ex:
+                print(f"❌ [OneClick] 원클릭 시작 중 오류: {ex}")
+                _notify(f"❌ 원클릭 시작 중 오류가 발생했습니다: {ex}", ft.Colors.RED_700)
+            finally:
+                self._one_click_starting = False
+
+        threading.Thread(target=_worker, name="OneClickAutomationStart", daemon=True).start()
+
+    def _check_cloud_device_binding_async(self, page: ft.Page):
+        """Non-blocking startup check for 1PC serial binding (fail-open unless explicit device_mismatch)."""
+        if getattr(getattr(self, "serial_auth", None), "developer_mode", False):
+            return
+        if not getattr(self, "backup_manager", None) or not getattr(self, "serial_auth", None):
+            return
+
+        def _worker():
+            try:
+                cfg = self.serial_auth.load_config() or {}
+                serial = str(cfg.get("serial_number", "") or "").strip()
+                if not serial:
+                    return
+                res = self.backup_manager.claim_or_verify_device(serial, force_transfer=False)
+                if res.get("error") == "device_mismatch":
+                    other_label = str(res.get("active_device_label") or "다른 PC")
+                    print(f"⚠️ [DeviceBinding] 타 PC로 기기 이전됨 ({other_label}) → 현재 PC 자동화 정지")
+                    try:
+                        if getattr(self, "scheduler", None) and getattr(self.scheduler, "running", False):
+                            self.scheduler.stop()
+                        if getattr(self, "mobile_portal", None):
+                            self.mobile_portal.stop()
+                    except Exception:
+                        pass
+
+                    def _close_warn(_):
+                        warn_dlg.open = False
+                        page.update()
+
+                    def _open_backup(_):
+                        warn_dlg.open = False
+                        page.update()
+                        build_settings_backup_dialog(page, self, self.backup_manager)
+
+                    warn_dlg = ft.AlertDialog(
+                        modal=True,
+                        title=ft.Text("⚠️ 다른 PC로 시리얼이 이전되었습니다", weight=ft.FontWeight.BOLD),
+                        content=ft.Text(
+                            f"시리얼 [{serial}] 이(가) 현재 '{other_label}'에 등록되어 있어\n"
+                            "이 PC의 스케줄러와 모바일 원격 연결이 일시 해제되었습니다.\n\n"
+                            "이 PC에서 계속 사용하려면 [💾 백업·이전]에서 클라우드 기기 이전을 진행해 주세요."
+                        ),
+                        actions=[
+                            ft.ElevatedButton("💾 백업·이전 열기", bgcolor=ft.Colors.INDIGO_700, color=ft.Colors.WHITE, on_click=_open_backup),
+                            ft.TextButton("확인", on_click=_close_warn),
+                        ],
+                    )
+                    page.overlay.append(warn_dlg)
+                    warn_dlg.open = True
+                    page.update()
+            except Exception as ex:
+                print(f"⚠️ [DeviceBinding] 백그라운드 확인 오류(무시): {ex}")
+
+        threading.Thread(target=_worker, name="CloudDeviceBindingCheck", daemon=True).start()
     
     def band_login(self, page, e):
         """밴드 로그인 - 밴드 페이지로 이동"""
@@ -12711,11 +12869,25 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             tooltip="스마트폰으로 원격 제어 및 현장 사진 10~50장 즉석 발행"
         )
 
+        self.backup_manager = SettingsBackupManager(self)
+        backup_button = ft.ElevatedButton(
+            text="💾 백업·이전",
+            icon=ft.Icons.BACKUP,
+            on_click=lambda _: build_settings_backup_dialog(page, self, self.backup_manager),
+            bgcolor=ft.Colors.INDIGO_600,
+            color=ft.Colors.WHITE,
+            style=ft.ButtonStyle(
+                shape=ft.RoundedRectangleBorder(radius=8)
+            ),
+            tooltip="설정 ZIP 백업/복원 및 새 PC 1기기 시리얼 클라우드 이전"
+        )
+
         readiness_bar, self._refresh_readiness_bar = build_readiness_status_bar(
             page,
             self,
             tabs,
             open_wizard,
+            on_one_click_start=lambda _: self._run_one_click_automation_start(page),
         )
 
         # 상단 헤더 (시계 + 시리얼 상태 + 기능 버튼 + 준비 상태 신호등)
@@ -12729,9 +12901,10 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             # 중앙: 시계
             self.clock_text,
             
-            # 오른쪽: 기능 버튼들 (모바일 연결, 간편 설정, 설명서, 로그, 업데이트)
+            # 오른쪽: 기능 버튼들 (모바일 연결, 백업/이전, 간편 설정, 설명서, 로그, 업데이트)
             ft.Row([
                 mobile_portal_button,
+                backup_button,
                 wizard_button,
                 manual_button,
                 log_button,
@@ -12794,6 +12967,12 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 self.mobile_portal.start()
         except Exception as ex_portal:
             print(f"⚠️ 모바일 포털 시작 중 오류: {ex_portal}")
+
+        # 🔒 1PC 시리얼 기기 바인딩 비동기 확인 (타 PC 이전 완료 시에만 안내, 오프라인/미설치 시 무중단)
+        try:
+            self._check_cloud_device_binding_async(page)
+        except Exception as ex_bind:
+            print(f"⚠️ 기기 바인딩 확인 시작 오류(무시): {ex_bind}")
 
         # auto_topic_checkbox 변경 이벤트 처리
         def on_auto_topic_change(e):

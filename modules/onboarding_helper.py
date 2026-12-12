@@ -594,6 +594,7 @@ def build_readiness_status_bar(
     app,
     tabs_control: ft.Tabs,
     open_wizard_cb: Callable,
+    on_one_click_start: Optional[Callable] = None,
 ) -> Tuple[ft.Container, Callable]:
     """Create the top traffic-light readiness bar and its refresh callback."""
     serial_txt = ft.Text("🔑 인증 확인 중", size=12, weight=ft.FontWeight.W_600)
@@ -709,16 +710,30 @@ def build_readiness_status_bar(
         on_click=lambda _: refresh(),
     )
 
+    row_controls = [
+        ft.Text("준비 상태:", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_GREY_700),
+        serial_pill,
+        ai_pill,
+        naver_pill,
+        photo_pill,
+        refresh_btn,
+    ]
+    if on_one_click_start is not None:
+        one_click_btn = ft.ElevatedButton(
+            text="🚀 오늘 자동화 원클릭 시작",
+            icon=ft.Icons.ROCKET_LAUNCH,
+            bgcolor=ft.Colors.INDIGO_700,
+            color=ft.Colors.WHITE,
+            height=34,
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
+            tooltip="네이버 로그인 확인 → 스케줄러·드라이브 감지·모바일 연결을 한 번에 시작합니다",
+            on_click=on_one_click_start,
+        )
+        row_controls.append(one_click_btn)
+
     bar = ft.Container(
         content=ft.Row(
-            controls=[
-                ft.Text("준비 상태:", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_GREY_700),
-                serial_pill,
-                ai_pill,
-                naver_pill,
-                photo_pill,
-                refresh_btn,
-            ],
+            controls=row_controls,
             spacing=8,
             wrap=True,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,

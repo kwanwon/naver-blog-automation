@@ -29,6 +29,7 @@ DEFAULT_PORTAL_SUPABASE_URL = "https://igpafkrlbdrfcjtwdlvd.supabase.co"
 DEFAULT_PORTAL_SUPABASE_ANON_KEY = "sb_publishable_MGDXoXZ1QE9jj7fYqu5T4A_0ZhZcBrV"
 STORAGE_BUCKET = "portal-temp-photos"
 POLL_INTERVAL_SECONDS = 6.0
+DEFAULT_MONTHLY_PHOTO_LIMIT = 2000
 
 PLATFORM_LABELS = {
     "blog": "블로그",
@@ -53,8 +54,10 @@ class MobilePortalClient:
     def __init__(self, app=None, config_path: Optional[str] = None):
         self.app = app
         self.config_path = config_path or os.path.join(get_config_dir(), "portal_config.json")
+        self.quota_path = os.path.join(os.path.dirname(self.config_path), "portal_quota.json")
         self._stop_event = threading.Event()
         self._exec_lock = threading.Lock()
+        self._quota_lock = threading.Lock()
         self._worker_thread: Optional[threading.Thread] = None
         self.last_heartbeat_ok = False
         self.last_error = ""
@@ -63,6 +66,7 @@ class MobilePortalClient:
         self.portal_token: str = ""
         self.supabase_url: str = ""
         self.supabase_anon_key: str = ""
+        self.monthly_photo_limit: int = DEFAULT_MONTHLY_PHOTO_LIMIT
 
         self._load_config()
 
@@ -88,6 +92,11 @@ class MobilePortalClient:
             or os.getenv("PORTAL_SUPABASE_ANON_KEY", "").strip()
             or DEFAULT_PORTAL_SUPABASE_ANON_KEY
         )
+        try:
+            raw_limit = int(data.get("monthly_photo_limit", DEFAULT_MONTHLY_PHOTO_LIMIT) or DEFAULT_MONTHLY_PHOTO_LIMIT)
+        except Exception:
+            raw_limit = DEFAULT_MONTHLY_PHOTO_LIMIT
+        self.monthly_photo_limit = max(100, min(50000, raw_limit))
 
         if len(self.portal_token) < 16:
             self.portal_token = secrets.token_urlsafe(24)
@@ -101,6 +110,7 @@ class MobilePortalClient:
                 "portal_token": self.portal_token,
                 "supabase_url": self.supabase_url,
                 "supabase_anon_key": self.supabase_anon_key,
+                "monthly_photo_limit": self.monthly_photo_limit,
             }
             secured = obfuscate_dict_fields(
                 payload, ("portal_token", "supabase_url", "supabase_anon_key")
@@ -109,6 +119,60 @@ class MobilePortalClient:
                 json.dump(secured, f, ensure_ascii=False, indent=2)
         except Exception as ex:
             print(f"[Step 1] [MobilePortal] 설정 저장 오류 (상태: 실패) - {ex}")
+
+    def update_monthly_photo_limit(self, limit: int) -> int:
+        try:
+            val = int(limit)
+        except Exception:
+            val = DEFAULT_MONTHLY_PHOTO_LIMIT
+        self.monthly_photo_limit = max(100, min(50000, val))
+        self._save_config()
+        return self.monthly_photo_limit
+
+    def _read_quota_file(self) -> Dict[str, Any]:
+        cur_month = time.strftime("%Y-%m")
+        data: Dict[str, Any] = {"month": cur_month, "photos_used": 0, "bytes_used": 0}
+        if os.path.isfile(self.quota_path):
+            try:
+                with open(self.quota_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict) and loaded.get("month") == cur_month:
+                    data["photos_used"] = max(0, int(loaded.get("photos_used", 0) or 0))
+                    data["bytes_used"] = max(0, int(loaded.get("bytes_used", 0) or 0))
+                elif isinstance(loaded, dict):
+                    self._write_quota_file(data)
+            except Exception:
+                pass
+        return data
+
+    def _write_quota_file(self, data: Dict[str, Any]) -> None:
+        os.makedirs(os.path.dirname(self.quota_path), exist_ok=True)
+        tmp_path = f"{self.quota_path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, self.quota_path)
+
+    def get_monthly_photo_quota(self) -> Dict[str, Any]:
+        with self._quota_lock:
+            data = self._read_quota_file()
+        used = int(data.get("photos_used", 0) or 0)
+        bytes_used = int(data.get("bytes_used", 0) or 0)
+        limit = int(self.monthly_photo_limit or DEFAULT_MONTHLY_PHOTO_LIMIT)
+        return {
+            "month": str(data.get("month") or time.strftime("%Y-%m")),
+            "used": used,
+            "limit": limit,
+            "remaining": max(0, limit - used),
+            "mb_used": round(bytes_used / (1024 * 1024), 1),
+        }
+
+    def record_downloaded_photos(self, count: int, total_bytes: int = 0) -> Dict[str, Any]:
+        with self._quota_lock:
+            data = self._read_quota_file()
+            data["photos_used"] = max(0, int(data.get("photos_used", 0) or 0)) + max(0, int(count or 0))
+            data["bytes_used"] = max(0, int(data.get("bytes_used", 0) or 0)) + max(0, int(total_bytes or 0))
+            self._write_quota_file(data)
+        return self.get_monthly_photo_quota()
 
     def update_server_settings(self, supabase_url: str, supabase_anon_key: str) -> None:
         self.supabase_url = (supabase_url or "").strip().rstrip("/")
@@ -348,6 +412,7 @@ class MobilePortalClient:
             "today_post_count": self._read_today_post_count(),
             "next_task_summary": next_task_summary,
             "pending_photos": pending_photos,
+            "monthly_photo_quota": self.get_monthly_photo_quota(),
             "os_platform": platform.system(),
             "app_version": self._read_app_version(),
         }
@@ -503,6 +568,11 @@ class MobilePortalClient:
             local_files.append(local_path)
 
         if len(local_files) == len(photo_paths):
+            try:
+                total_bytes = sum(os.path.getsize(p) for p in local_files if os.path.isfile(p))
+                self.record_downloaded_photos(len(local_files), total_bytes)
+            except Exception as q_err:
+                print(f"[Step 2] [MobilePortal] 월간 사진 사용량 기록 실패(무시): {q_err}")
             self._delete_storage_objects(photo_paths)
 
         return local_files
@@ -1222,6 +1292,14 @@ def build_mobile_portal_dialog(page: ft.Page, app, portal_client: MobilePortalCl
         dense=True,
     )
 
+    quota_limit_field = ft.TextField(
+        label="월간 현장 사진 안전 한도 (장 · 매월 1일 초기화)",
+        value=str(portal_client.monthly_photo_limit),
+        hint_text="2000 (여러 도장 공유 2000 / 단독 사용 10000~20000)",
+        text_size=12,
+        dense=True,
+    )
+    quota_summary_txt = ft.Text("", size=12, weight=ft.FontWeight.W_600, color=ft.Colors.TEAL_800)
     pending_list_col = ft.Column([], spacing=6)
     pending_box = ft.Container(
         visible=False,
@@ -1343,6 +1421,12 @@ def build_mobile_portal_dialog(page: ft.Page, app, portal_client: MobilePortalCl
         else:
             pending_box.visible = False
 
+        q_info = portal_client.get_monthly_photo_quota()
+        quota_summary_txt.value = (
+            f"📊 이번 달 포털 사진: {q_info['used']:,} / {q_info['limit']:,}장 사용 "
+            f"(남은 한도 {q_info['remaining']:,}장 · {q_info['mb_used']}MB)"
+        )
+
         try:
             page.update()
         except Exception:
@@ -1376,6 +1460,7 @@ def build_mobile_portal_dialog(page: ft.Page, app, portal_client: MobilePortalCl
 
     def _on_save_server(_):
         portal_client.update_server_settings(supa_url_field.value, supa_key_field.value)
+        portal_client.update_monthly_photo_limit(quota_limit_field.value)
         if portal_client.is_configured() and portal_client.enabled:
             portal_client.stop()
             portal_client.start()
@@ -1405,6 +1490,7 @@ def build_mobile_portal_dialog(page: ft.Page, app, portal_client: MobilePortalCl
                 [
                     supa_url_field,
                     supa_key_field,
+                    quota_limit_field,
                     ft.ElevatedButton(
                         "저장 및 즉시 연결",
                         icon=ft.Icons.CLOUD_DONE,
@@ -1435,6 +1521,7 @@ def build_mobile_portal_dialog(page: ft.Page, app, portal_client: MobilePortalCl
             content=ft.Column(
                 [
                     enable_switch,
+                    quota_summary_txt,
                     ft.Text(
                         "1. 휴대폰 기본 카메라로 아래 QR 코드를 스캔하세요.\n"
                         "2. 열린 화면에서 '홈 화면에 추가'를 누르면 앱처럼 바로 실행됩니다.\n"

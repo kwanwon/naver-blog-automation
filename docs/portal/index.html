@@ -417,6 +417,56 @@
       border-color: var(--primary);
     }
 
+    .quota-box {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .quota-box.warn {
+      background: #fffbeb;
+      border-color: #fcd34d;
+    }
+    .quota-box.exhausted {
+      background: #fef2f2;
+      border-color: #fca5a5;
+    }
+    .quota-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 700;
+      gap: 6px;
+    }
+    .quota-sub {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+    .quota-bar-wrap {
+      margin-top: 6px;
+      height: 7px;
+      border-radius: 999px;
+      background: #e2e8f0;
+      overflow: hidden;
+    }
+    .quota-bar-fill {
+      height: 100%;
+      width: 100%;
+      transform-origin: left center;
+      transform: scaleX(0);
+      background: linear-gradient(90deg, #0f766e, #16a34a);
+      transition: transform 0.2s ease-out;
+    }
+    .quota-box.warn .quota-bar-fill {
+      background: linear-gradient(90deg, #d97706, #f59e0b);
+    }
+    .quota-box.exhausted .quota-bar-fill {
+      background: #dc2626;
+    }
+
     .cmd-links {
       display: flex;
       flex-wrap: wrap;
@@ -871,6 +921,22 @@
             <span id="photoCountLabel" class="pill pill-blue">0 / 50장</span>
           </div>
 
+          <div id="photoQuotaBox" class="quota-box hidden">
+            <div class="quota-head">
+              <span id="photoQuotaText">📊 이번 달 남은 사진 한도 확인 중...</span>
+              <span id="photoQuotaSub" class="quota-sub" style="margin-top:0;">매월 1일 리셋</span>
+            </div>
+            <div class="quota-bar-wrap">
+              <div id="photoQuotaBar" class="quota-bar-fill"></div>
+            </div>
+          </div>
+
+          <div id="quotaExhaustedBanner" class="banner-warn hidden" style="margin-bottom:10px;">
+            <div style="font-weight:800;margin-bottom:4px;">⚠️ 이번 달 포털 사진 한도를 모두 사용했습니다.</div>
+            <div>구글 드라이브 감시 폴더에 사진을 올리시면 용량·장수 제한 없이 자동 포스팅됩니다!</div>
+            <button id="btnQuotaDriveWatch" type="button" class="btn btn-sm" style="margin-top:8px;background:#0f766e;color:#ffffff;" onclick="onQuotaDriveWatchClick()">📁 구글 드라이브 폴더감지 바로 켜기</button>
+          </div>
+
           <input id="photoFileInput" type="file" accept="image/*" multiple class="hidden" onchange="onFilesSelected(event)" />
           <div class="photo-drop" onclick="document.getElementById('photoFileInput').click()">
             <div style="font-size:28px;">📷</div>
@@ -933,6 +999,7 @@
       schedulerRunning: false,
       schedulerPaused: false,
       driveWatching: false,
+      photoQuota: null,
       files: [], // { id, file, thumbUrl, domEl, removed }
       nextFileId: 1,
       thumbQueue: [],
@@ -957,6 +1024,7 @@
       statLastSeen: null,
       extraStateSig: null,
       pendingSig: null,
+      quotaSig: null,
       cmdsSig: null
     };
 
@@ -975,6 +1043,7 @@
       lastRender.statLastSeen = null;
       lastRender.extraStateSig = null;
       lastRender.pendingSig = null;
+      lastRender.quotaSig = null;
       lastRender.cmdsSig = null;
     }
 
@@ -997,6 +1066,20 @@
     }
 
     function loadCredentialsAndParams() {
+      const totalSelected = state.files.length;
+      if (state.photoQuota && totalSelected > 0) {
+        const rem = Number(state.photoQuota.remaining || 0);
+        if (rem <= 0) {
+          if (!confirm("이번 달 포털 사진 한도를 모두 사용했습니다. 구글 드라이브 감시 폴더 사용을 권장합니다.\n그래도 포털로 전송할까요?")) {
+            return;
+          }
+        } else if (totalSelected > rem) {
+          if (!confirm(`이번 달 포털 남은 한도(${rem}장)보다 선택 사진(${totalSelected}장)이 많습니다.\n그래도 전송할까요?`)) {
+            return;
+          }
+        }
+      }
+
       const cfg = window.PORTAL_CONFIG || {};
       const params = new URLSearchParams(window.location.search);
 
@@ -1287,6 +1370,52 @@
       els.extraSummaryHint.textContent = `${driveBadge} · 일시정지 · 이웃소통`;
     }
 
+    function renderPhotoQuota(q) {
+      if (!els.photoQuotaBox) return;
+      if (!q || typeof q.limit !== "number") {
+        state.photoQuota = null;
+        return;
+      }
+      state.photoQuota = q;
+      const used = Number(q.used || 0);
+      const limit = Math.max(1, Number(q.limit || 2000));
+      const remaining = Math.max(0, Number(q.remaining !== undefined ? q.remaining : (limit - used)));
+      const sig = `${used}|${limit}|${remaining}|${state.driveWatching}`;
+      if (lastRender.quotaSig === sig) return;
+      lastRender.quotaSig = sig;
+
+      els.photoQuotaBox.classList.remove("hidden", "warn", "exhausted");
+      const warnThreshold = Math.max(100, Math.round(limit * 0.1));
+      if (remaining <= 0) {
+        els.photoQuotaBox.classList.add("exhausted");
+      } else if (remaining <= warnThreshold) {
+        els.photoQuotaBox.classList.add("warn");
+      }
+
+      els.photoQuotaText.textContent = `📊 이번 달 남은 사진: ${remaining.toLocaleString()} / ${limit.toLocaleString()}장`;
+      els.photoQuotaSub.textContent = `사용 ${used.toLocaleString()}장 · 매월 1일 리셋`;
+      const ratio = Math.min(1, Math.max(0, used / limit));
+      els.photoQuotaBar.style.transform = `scaleX(${ratio})`;
+
+      if (els.quotaExhaustedBanner) {
+        els.quotaExhaustedBanner.classList.toggle("hidden", remaining > 0);
+      }
+      if (els.btnQuotaDriveWatch) {
+        els.btnQuotaDriveWatch.disabled = Boolean(state.driveWatching);
+        els.btnQuotaDriveWatch.textContent = state.driveWatching
+          ? "✅ 구글 드라이브 폴더감지 이미 켜짐"
+          : "📁 구글 드라이브 폴더감지 바로 켜기";
+      }
+    }
+
+    function onQuotaDriveWatchClick() {
+      if (state.driveWatching) {
+        showToast("구글 드라이브 폴더감지가 이미 켜져 있습니다.");
+        return;
+      }
+      sendActionCommand("start_drive_watch", "구글 드라이브 폴더감지 켜기");
+    }
+
     function statusBadge(status) {
       if (status === "done") return `<span class="pill pill-online">완료</span>`;
       if (status === "failed") return `<span class="pill pill-offline">실패</span>`;
@@ -1352,6 +1481,7 @@
 
       syncExtraControlsUI(st);
       renderPendingPhotos(st.pending_photos);
+      renderPhotoQuota(st.monthly_photo_quota);
 
       const cmds = data.recent_commands || [];
       state.hasActiveCommands = cmds.some((c) => c.status === "pending" || c.status === "running");
@@ -1433,6 +1563,20 @@
       if (!isPaired() || !isServerConfigured() || document.hidden || state.activeTab !== "remote" || state.isUploading) {
         return;
       }
+      const totalSelected = state.files.length;
+      if (state.photoQuota && totalSelected > 0) {
+        const rem = Number(state.photoQuota.remaining || 0);
+        if (rem <= 0) {
+          if (!confirm("이번 달 포털 사진 한도를 모두 사용했습니다. 구글 드라이브 감시 폴더 사용을 권장합니다.\n그래도 포털로 전송할까요?")) {
+            return;
+          }
+        } else if (totalSelected > rem) {
+          if (!confirm(`이번 달 포털 남은 한도(${rem}장)보다 선택 사진(${totalSelected}장)이 많습니다.\n그래도 전송할까요?`)) {
+            return;
+          }
+        }
+      }
+
       const cfg = window.PORTAL_CONFIG || {};
       const baseMs = Number(cfg.POLL_INTERVAL_MS) || 5000;
       const isFast = state.hasActiveCommands || Date.now() < state.fastPollUntil;
@@ -1784,6 +1928,20 @@
         showToast("사진 전송 중에는 목록을 변경할 수 없습니다.");
         return;
       }
+      const totalSelected = state.files.length;
+      if (state.photoQuota && totalSelected > 0) {
+        const rem = Number(state.photoQuota.remaining || 0);
+        if (rem <= 0) {
+          if (!confirm("이번 달 포털 사진 한도를 모두 사용했습니다. 구글 드라이브 감시 폴더 사용을 권장합니다.\n그래도 포털로 전송할까요?")) {
+            return;
+          }
+        } else if (totalSelected > rem) {
+          if (!confirm(`이번 달 포털 남은 한도(${rem}장)보다 선택 사진(${totalSelected}장)이 많습니다.\n그래도 전송할까요?`)) {
+            return;
+          }
+        }
+      }
+
       const cfg = window.PORTAL_CONFIG || {};
       const maxPhotos = cfg.MAX_PHOTOS || 50;
       const incoming = Array.from(event.target.files || []);
@@ -1887,6 +2045,20 @@
     }
 
     async function uploadBlobToStorage(storagePath, blob) {
+      const totalSelected = state.files.length;
+      if (state.photoQuota && totalSelected > 0) {
+        const rem = Number(state.photoQuota.remaining || 0);
+        if (rem <= 0) {
+          if (!confirm("이번 달 포털 사진 한도를 모두 사용했습니다. 구글 드라이브 감시 폴더 사용을 권장합니다.\n그래도 포털로 전송할까요?")) {
+            return;
+          }
+        } else if (totalSelected > rem) {
+          if (!confirm(`이번 달 포털 남은 한도(${rem}장)보다 선택 사진(${totalSelected}장)이 많습니다.\n그래도 전송할까요?`)) {
+            return;
+          }
+        }
+      }
+
       const cfg = window.PORTAL_CONFIG || {};
       const bucket = cfg.STORAGE_BUCKET || "portal-temp-photos";
       const encodedPath = storagePath.split("/").map(encodeURIComponent).join("/");
@@ -1927,6 +2099,20 @@
       if (!state.files.length && !memo) {
         showToast("사진 또는 한 줄 메모 중 최소 한 가지는 입력해 주세요.");
         return;
+      }
+
+      const totalSelected = state.files.length;
+      if (state.photoQuota && totalSelected > 0) {
+        const rem = Number(state.photoQuota.remaining || 0);
+        if (rem <= 0) {
+          if (!confirm("이번 달 포털 사진 한도를 모두 사용했습니다. 구글 드라이브 감시 폴더 사용을 권장합니다.\n그래도 포털로 전송할까요?")) {
+            return;
+          }
+        } else if (totalSelected > rem) {
+          if (!confirm(`이번 달 포털 남은 한도(${rem}장)보다 선택 사진(${totalSelected}장)이 많습니다.\n그래도 전송할까요?`)) {
+            return;
+          }
+        }
       }
 
       const cfg = window.PORTAL_CONFIG || {};
@@ -2037,6 +2223,7 @@
         "btnPauseResumeSch", "btnToggleDriveWatch", "btnRunIdleActivity",
         "cafeLimitHint", "reporterCard", "reporterOptions",
         "reporterModeBadge", "quickMemoBox", "quickMemoSelect", "memoInput", "photoCountLabel", "photoFileInput",
+        "photoQuotaBox", "photoQuotaText", "photoQuotaSub", "photoQuotaBar", "quotaExhaustedBanner", "btnQuotaDriveWatch",
         "thumbGrid", "uploadProgressArea", "uploadProgressText",
         "uploadProgressPct", "uploadProgressBar", "btnSendPhotoPost"
       ];
