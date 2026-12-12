@@ -919,86 +919,90 @@ class BlogWriterApp:
         
         if not self.drive_auto_post_system:
             print("❌ 드라이브 자동 포스팅 시스템 초기화 실패")
-            page.snack_bar = ft.SnackBar(content=ft.Text("❌ 드라이브 자동 포스팅 시스템 초기화 실패"))
-            page.snack_bar.open = True
-            page.update()
+            if page:
+                page.snack_bar = ft.SnackBar(content=ft.Text("❌ 드라이브 자동 포스팅 시스템 초기화 실패"))
+                page.snack_bar.open = True
+                page.update()
             return
-            
-        # UI 업데이트 로직 추가
-        if hasattr(self, 'drive_auto_start_btn'):
-            self.drive_auto_start_btn.bgcolor = ft.Colors.GREY_500
-            self.drive_auto_start_btn.text = "감시 중..."
-            self.drive_auto_start_btn.disabled = True
-            
-            self.drive_auto_stop_btn.bgcolor = ft.Colors.RED_700
-            self.drive_auto_stop_btn.disabled = False
-            
-            self.drive_auto_status_text.value = "🟢 상태: 활발히 감시 중..."
-            self.drive_auto_status_text.color = ft.Colors.GREEN_700
-            page.update()
-        
+
         # 상위 폴더 경로
         parent_folder = self.settings.get('drive_parent_folder', '')
         print(f"📁 상위 폴더 경로: '{parent_folder}'")
-        
+
         if not parent_folder:
             print("❌ 상위 폴더 경로가 비어 있음")
-            page.snack_bar = ft.SnackBar(content=ft.Text("❌ 상위 폴더 경로를 입력해주세요."), bgcolor=ft.Colors.RED)
-            page.snack_bar.open = True
-            page.update()
+            if page:
+                page.snack_bar = ft.SnackBar(content=ft.Text("❌ 상위 폴더 경로를 입력해주세요."), bgcolor=ft.Colors.RED)
+                page.snack_bar.open = True
+                page.update()
             return
-        
+
         # 제외 폴더 파싱
         exclude_str = self.settings.get('drive_exclude_folders', '백업사진, 실패사진')
         exclude_folders = [f.strip() for f in exclude_str.split(',') if f.strip()]
-        
+
         # 상위 폴더 기준으로 백업/실패 폴더 자동 설정
         backup_dir = os.path.join(parent_folder, '백업사진')
         error_dir = os.path.join(parent_folder, '실패사진')
-        
+
         # 폴더 생성 (없으면)
         os.makedirs(backup_dir, exist_ok=True)
         os.makedirs(error_dir, exist_ok=True)
-        
+
         print(f"📁 백업 폴더: {backup_dir}")
         print(f"📁 실패 폴더: {error_dir}")
-        
+
         # 설정 적용
         sheet_url = self.settings.get('band_sheet_url', '')
         print(f"📊 밴드 스프레드시트 URL 설정: '{sheet_url[:60]}...' " if sheet_url else "📊 밴드 스프레드시트 URL: 없음")
-        
+
         self.drive_auto_post_system.configure({
             "google_sheet_url": sheet_url,
             "backup_dir": backup_dir,
             "error_dir": error_dir
         })
-        
+
         # 상위 폴더에서 하위 폴더들 자동 스캔 및 등록
         scanned = self.drive_auto_post_system.scan_and_add_subfolders(parent_folder, exclude_folders)
-        
+
         if not scanned:
-            page.snack_bar = ft.SnackBar(content=ft.Text("❌ 감시할 하위 폴더가 없습니다."), bgcolor=ft.Colors.RED)
-            page.snack_bar.open = True
-            page.update()
+            if page:
+                page.snack_bar = ft.SnackBar(content=ft.Text("❌ 감시할 하위 폴더가 없습니다."), bgcolor=ft.Colors.RED)
+                page.snack_bar.open = True
+                page.update()
             return
-        
+
         # 시작
         if self.drive_auto_post_system.start():
+            if hasattr(self, 'drive_auto_start_btn'):
+                self.drive_auto_start_btn.bgcolor = ft.Colors.GREY_500
+                self.drive_auto_start_btn.text = "감시 중..."
+                self.drive_auto_start_btn.disabled = True
+
+                self.drive_auto_stop_btn.bgcolor = ft.Colors.RED_700
+                self.drive_auto_stop_btn.disabled = False
+
+                self.drive_auto_status_text.value = "🟢 상태: 활발히 감시 중..."
+                self.drive_auto_status_text.color = ft.Colors.GREEN_700
+
             folder_names = ', '.join([f['name'] for f in scanned[:5]])
             if len(scanned) > 5:
                 folder_names += f" 외 {len(scanned) - 5}개"
-            page.snack_bar = ft.SnackBar(
-                content=ft.Text(f"✅ 자동 감지 시작! {len(scanned)}개 폴더 감시 중: {folder_names}"),
-                bgcolor=ft.Colors.GREEN
-            )
+            if page:
+                page.snack_bar = ft.SnackBar(
+                    content=ft.Text(f"✅ 자동 감지 시작! {len(scanned)}개 폴더 감시 중: {folder_names}"),
+                    bgcolor=ft.Colors.GREEN
+                )
         else:
-            page.snack_bar = ft.SnackBar(
-                content=ft.Text("❌ 드라이브 자동 포스팅 시작 실패"),
-                bgcolor=ft.Colors.RED
-            )
-        
-        page.snack_bar.open = True
-        page.update()
+            if page:
+                page.snack_bar = ft.SnackBar(
+                    content=ft.Text("❌ 드라이브 자동 포스팅 시작 실패"),
+                    bgcolor=ft.Colors.RED
+                )
+
+        if page:
+            page.snack_bar.open = True
+            page.update()
     
     def _on_drive_folder_selected(self, e: ft.FilePickerResultEvent, text_field: ft.TextField):
         if e.path:
@@ -1237,22 +1241,24 @@ class BlogWriterApp:
         """드라이브 자동 포스팅 중지"""
         if self.drive_auto_post_system:
             self.drive_auto_post_system.stop()
-            page.snack_bar = ft.SnackBar(content=ft.Text("🛑 드라이브 자동 포스팅 중지됨"))
-            page.snack_bar.open = True
-            
+            if page:
+                page.snack_bar = ft.SnackBar(content=ft.Text("🛑 드라이브 자동 포스팅 중지됨"))
+                page.snack_bar.open = True
+
             # UI 업데이트 로직 추가
             if hasattr(self, 'drive_auto_start_btn'):
                 self.drive_auto_start_btn.bgcolor = ft.Colors.TEAL_700
                 self.drive_auto_start_btn.text = "🚀 자동 감지 시작"
                 self.drive_auto_start_btn.disabled = False
-                
+
                 self.drive_auto_stop_btn.bgcolor = ft.Colors.GREY_500
                 self.drive_auto_stop_btn.disabled = True
-                
+
                 self.drive_auto_status_text.value = "상태: 정지됨"
                 self.drive_auto_status_text.color = ft.Colors.GREY_600
-                
-            page.update()
+
+            if page:
+                page.update()
 
 
     def _debug_log(self, hypothesis_id: str, location: str, message: str, data: dict | None = None, run_id: str = "run1"):
@@ -3279,7 +3285,6 @@ class BlogWriterApp:
                             
                     except Exception as post_err:
                         print(f"    ❌ 블로그 예약 중 오류: {post_err}")
-                        import traceback
                         traceback.print_exc()
                         continue
                 
@@ -3379,7 +3384,6 @@ class BlogWriterApp:
 
                     except Exception as e:
                         print(f"    ❌ 블로그 예약 중 오류: {e}")
-                        import traceback
                         traceback.print_exc()
                         task.last_status = 'failed'
                 else:

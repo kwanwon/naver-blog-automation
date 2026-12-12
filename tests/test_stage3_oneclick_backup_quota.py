@@ -370,6 +370,69 @@ class TestStage3OneClickBackupQuota(unittest.TestCase):
         self.assertEqual(q["videos_used"], 1)
         self.assertGreater(q["used"], 1)  # 1 photo + 3 traffic units for 600KB video = 4
 
+    def test_7_drive_watch_page_none_safety_and_button_not_locked_on_fail(self):
+        drive_dir = os.path.join(self.tmp_dir.name, "drive_fail_test")
+        os.makedirs(drive_dir, exist_ok=True)
+        start_btn = SimpleNamespace(bgcolor="", text="🚀 자동 감지 시작", disabled=False)
+        stop_btn = SimpleNamespace(bgcolor="", disabled=True)
+        status_txt = SimpleNamespace(value="상태: 정지됨", color="")
+        stub = SimpleNamespace(
+            settings={"drive_parent_folder": drive_dir},
+            drive_auto_post_system=SimpleNamespace(
+                is_running=False,
+                configure=MagicMock(),
+                scan_and_add_subfolders=MagicMock(return_value=[]),
+                start=MagicMock(return_value=False),
+                stop=MagicMock(),
+            ),
+            drive_auto_start_btn=start_btn,
+            drive_auto_stop_btn=stop_btn,
+            drive_auto_status_text=status_txt,
+        )
+        start_fn = BlogWriterApp._start_drive_auto_post.__get__(stub, SimpleNamespace)
+        stop_fn = BlogWriterApp._stop_drive_auto_post.__get__(stub, SimpleNamespace)
+
+        # 1) Empty subfolders -> page=None safe, start_btn stays unlocked
+        start_fn(None)
+        self.assertFalse(start_btn.disabled)
+        self.assertEqual(start_btn.text, "🚀 자동 감지 시작")
+
+        # 2) Non-empty subfolders, start() returns False -> start_btn stays unlocked
+        stub.drive_auto_post_system.scan_and_add_subfolders.return_value = [{"name": "1시부"}]
+        start_fn(None)
+        self.assertFalse(start_btn.disabled)
+
+        # 3) start() succeeds -> start_btn locks & stop(None) resets safely
+        stub.drive_auto_post_system.start.return_value = True
+        start_fn(None)
+        self.assertTrue(start_btn.disabled)
+        self.assertEqual(start_btn.text, "감시 중...")
+        stop_fn(None)
+        stub.drive_auto_post_system.stop.assert_called_once()
+        self.assertFalse(start_btn.disabled)
+
+    def test_8_cafe_title_input_and_scheduler_traceback_safety(self):
+        import ast
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "naver_cafe_auto.py"), "r", encoding="utf-8") as f:
+            cafe_src = f.read()
+        self.assertIn("title_input = None", cafe_src)
+        self.assertIn("if title_input is None:", cafe_src)
+
+        with open(os.path.join(repo_root, "blog_writer_app.py"), "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        handler_node = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "handle_scheduled_task":
+                handler_node = node
+                break
+        self.assertIsNotNone(handler_node)
+        local_traceback_imports = [
+            n for n in ast.walk(handler_node)
+            if isinstance(n, ast.Import) and any(a.name == "traceback" for a in n.names)
+        ]
+        self.assertEqual(local_traceback_imports, [])
+
 
 if __name__ == "__main__":
     unittest.main()

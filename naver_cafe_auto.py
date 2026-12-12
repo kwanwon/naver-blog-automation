@@ -463,6 +463,7 @@ class NaverCafeAutomation:
             
             # 2. 제목 입력
             print("⌨️ 제목 입력 중...")
+            title_input = None
             try:
                 title_input = WebDriverWait(self.driver, 15).until(
                     EC.presence_of_element_located((By.CSS_SELECTOR, "textarea.Editor_title__textarea, input.input_title, textarea.textarea_input"))
@@ -474,6 +475,19 @@ class NaverCafeAutomation:
                 title_input.send_keys(Keys.BACKSPACE)
             except Exception as e:
                 print(f"⚠️ 제목 JS 입력 실패, 일반 입력 시도: {e}")
+                if title_input is None:
+                    try:
+                        title_input = WebDriverWait(self.driver, 10).until(
+                            EC.presence_of_element_located((
+                                By.CSS_SELECTOR,
+                                "textarea.Editor_title__textarea, input.input_title, textarea.textarea_input, textarea[placeholder*='제목'], input[placeholder*='제목']"
+                            ))
+                        )
+                    except Exception as find_err:
+                        print(f"❌ [CafeTitle] 제목 입력창을 찾지 못했습니다: {find_err}")
+                        raise
+                title_input.click()
+                time.sleep(0.3)
                 title_input.send_keys(title)
             time.sleep(1)
             

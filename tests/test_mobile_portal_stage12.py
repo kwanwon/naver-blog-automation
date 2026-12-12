@@ -259,6 +259,24 @@ class TestMobilePortalStage12(unittest.TestCase):
         self.assertIn("껐", self.client._dispatch_command("start_scheduler", {"action": "stop_drive_watch"}))
         self.assertFalse(self.app.drive_auto_post_system.is_running)
 
+        # direct command_type dispatch (new official Supabase portal_create_command whitelist)
+        self.assertIn("켰", self.client._dispatch_command("start_drive_watch", {}))
+        self.assertTrue(self.app.drive_auto_post_system.is_running)
+        self.assertIn("껐", self.client._dispatch_command("stop_drive_watch", {}))
+        self.assertFalse(self.app.drive_auto_post_system.is_running)
+
+        self.app.scheduler.paused = False
+        self.assertIn("일시정지", self.client._dispatch_command("pause_scheduler", {}))
+        self.app.scheduler.paused = True
+        self.assertIn("재개", self.client._dispatch_command("resume_scheduler", {}))
+
+        with patch.object(self.client, "_retry_pending_photo_job", return_value="보관 재시도 완료") as mock_retry, \
+             patch.object(self.client, "_discard_pending_photo_job", return_value="보관 삭제 완료") as mock_discard:
+            self.assertEqual(self.client._dispatch_command("retry_pending", {"pending_id": "p9"}), "보관 재시도 완료")
+            mock_retry.assert_called_once_with("p9")
+            self.assertEqual(self.client._dispatch_command("discard_pending", {"pending_id": "p9"}), "보관 삭제 완료")
+            mock_discard.assert_called_once_with("p9")
+
         # idle activity command
         fake_reply_mod = types.ModuleType("naver_blog_comment_reply")
         fake_reply_cls = MagicMock()

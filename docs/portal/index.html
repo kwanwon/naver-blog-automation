@@ -476,11 +476,28 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
       gap: 10px;
     }
     .watch-quick-bar.on {
       border-color: #34d399;
       background: #ecfdf5;
+    }
+    .watch-btn-group {
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .watch-btn-group .btn {
+      width: auto;
+      min-width: 66px;
+      padding: 9px 11px;
+    }
+    .watch-btn-group .btn.btn-active-ring {
+      box-shadow: 0 0 0 2px rgba(15, 23, 42, 0.25);
+    }
+    .watch-btn-group .btn.btn-dim {
+      opacity: 0.55;
     }
     .thumb-video-badge {
       position: absolute;
@@ -815,7 +832,10 @@
               <div style="font-size:13px;font-weight:800;color:#0f172a;">📁 밴드 감시모드 (긴 영상·드라이브)</div>
               <div id="bandWatchRemoteSub" class="stat-sub" style="margin-top:2px;">꺼짐 ⚪ · 긴 영상 올릴 때 켜세요</div>
             </div>
-            <button id="btnToggleDriveWatch" type="button" class="btn btn-sm" style="width:auto;min-width:84px;background:#0f766e;color:#ffffff;" onclick="onToggleDriveWatchClick()">켜기</button>
+            <div class="watch-btn-group">
+              <button id="btnStartDriveWatch" type="button" class="btn btn-sm" style="background:#0f766e;color:#ffffff;" onclick="onStartDriveWatchClick()">▶ 켜기</button>
+              <button id="btnStopDriveWatch" type="button" class="btn btn-sm btn-dim" style="background:#dc2626;color:#ffffff;" onclick="onStopDriveWatchClick()">⏹ 끄기</button>
+            </div>
           </div>
 
           <details id="extraControlsBox" class="extra-details">
@@ -1000,7 +1020,10 @@
               <div style="font-size:12px;font-weight:800;color:#0f172a;">🎬 30MB 초과 긴 영상은 밴드 감시모드!</div>
               <div id="bandWatchPhotosSub" class="stat-sub" style="margin-top:2px;">구글 드라이브 폴더 감지: 꺼짐 ⚪</div>
             </div>
-            <button id="btnPhotosBandWatch" type="button" class="btn btn-sm" style="width:auto;min-width:84px;background:#0f766e;color:#ffffff;" onclick="onToggleDriveWatchClick()">켜기</button>
+            <div class="watch-btn-group">
+              <button id="btnPhotosBandWatchOn" type="button" class="btn btn-sm" style="background:#0f766e;color:#ffffff;" onclick="onStartDriveWatchClick()">▶ 켜기</button>
+              <button id="btnPhotosBandWatchOff" type="button" class="btn btn-sm btn-dim" style="background:#dc2626;color:#ffffff;" onclick="onStopDriveWatchClick()">⏹ 끄기</button>
+            </div>
           </div>
         </div>
       </section>
@@ -1285,8 +1308,8 @@
       if (effective === "stop_scheduler") return "⏹ 스케줄 중지";
       if (effective === "pause_scheduler") return "⏸️ 스케줄 일시정지";
       if (effective === "resume_scheduler") return "▶ 스케줄 재개";
-      if (effective === "start_drive_watch") return "📁 드라이브 폴더감지 켜기";
-      if (effective === "stop_drive_watch") return "🛑 드라이브 폴더감지 끄기";
+      if (effective === "start_drive_watch") return "📁 밴드 감시모드 켜기";
+      if (effective === "stop_drive_watch") return "🛑 밴드 감시모드 끄기";
       if (effective === "run_idle_activity") return "💬 이웃소통 · 답글 실행";
       if (effective === "post_blog_now") return "✨ 블로그 1개 즉시 발행";
       if (effective === "retry_pending") return "🔄 보관 현장 사진 재시도";
@@ -1416,9 +1439,13 @@
           ? "작동 중 🟢 · 드라이브 폴더 감시 중"
           : "꺼짐 ⚪ · 긴 영상 올릴 때 켜세요";
       }
-      if (els.btnToggleDriveWatch) {
-        els.btnToggleDriveWatch.textContent = state.driveWatching ? "끄기" : "켜기";
-        els.btnToggleDriveWatch.style.background = state.driveWatching ? "#dc2626" : "#0f766e";
+      if (els.btnStartDriveWatch) {
+        els.btnStartDriveWatch.classList.toggle("btn-active-ring", state.driveWatching);
+        els.btnStartDriveWatch.classList.remove("btn-dim");
+      }
+      if (els.btnStopDriveWatch) {
+        els.btnStopDriveWatch.classList.remove("btn-active-ring");
+        els.btnStopDriveWatch.classList.toggle("btn-dim", !state.driveWatching);
       }
 
       if (els.photosBandWatchBar) {
@@ -1429,9 +1456,13 @@
           ? "구글 드라이브 폴더 감지: 작동 중 🟢"
           : "구글 드라이브 폴더 감지: 꺼짐 ⚪";
       }
-      if (els.btnPhotosBandWatch) {
-        els.btnPhotosBandWatch.textContent = state.driveWatching ? "끄기" : "켜기";
-        els.btnPhotosBandWatch.style.background = state.driveWatching ? "#dc2626" : "#0f766e";
+      if (els.btnPhotosBandWatchOn) {
+        els.btnPhotosBandWatchOn.classList.toggle("btn-active-ring", state.driveWatching);
+        els.btnPhotosBandWatchOn.classList.remove("btn-dim");
+      }
+      if (els.btnPhotosBandWatchOff) {
+        els.btnPhotosBandWatchOff.classList.remove("btn-active-ring");
+        els.btnPhotosBandWatchOff.classList.toggle("btn-dim", !state.driveWatching);
       }
 
       els.extraSummaryHint.textContent = "일시정지 · 이웃소통";
@@ -1713,10 +1744,17 @@
 
     function sendActionCommand(action, label) {
       return sendRemoteRpcCommand(
-        "start_scheduler",
+        action,
         { action },
         label,
-        [els.btnPauseResumeSch, els.btnToggleDriveWatch, els.btnPhotosBandWatch, els.btnRunIdleActivity]
+        [
+          els.btnPauseResumeSch,
+          els.btnStartDriveWatch,
+          els.btnStopDriveWatch,
+          els.btnPhotosBandWatchOn,
+          els.btnPhotosBandWatchOff,
+          els.btnRunIdleActivity
+        ]
       );
     }
 
@@ -1732,11 +1770,19 @@
       }
     }
 
+    function onStartDriveWatchClick() {
+      sendActionCommand("start_drive_watch", "밴드 감시모드 켜기");
+    }
+
+    function onStopDriveWatchClick() {
+      sendActionCommand("stop_drive_watch", "밴드 감시모드 끄기");
+    }
+
     function onToggleDriveWatchClick() {
       if (state.driveWatching) {
-        sendActionCommand("stop_drive_watch", "드라이브 폴더감지 끄기");
+        onStopDriveWatchClick();
       } else {
-        sendActionCommand("start_drive_watch", "드라이브 폴더감지 켜기");
+        onStartDriveWatchClick();
       }
     }
 
@@ -1744,7 +1790,7 @@
       if (!pendingId) return;
       if (action === "retry") {
         return sendRemoteRpcCommand(
-          "instant_photo_post",
+          "retry_pending",
           { action: "retry_pending", pending_id: pendingId },
           "보관 사진 다시 올리기",
           []
@@ -1752,7 +1798,7 @@
       }
       if (action === "discard") {
         return sendRemoteRpcCommand(
-          "instant_photo_post",
+          "discard_pending",
           { action: "discard_pending", pending_id: pendingId },
           "보관 사진 삭제",
           []
@@ -2352,8 +2398,8 @@
         "statLastSeen", "pendingPhotosCard", "pendingPhotosBadge", "pendingPhotosList",
         "commandHistoryList", "btnStartSch", "btnStopSch",
         "btnPostBlogNow", "bandWatchQuickBar", "bandWatchRemoteSub", "extraControlsBox", "extraSummaryHint",
-        "btnPauseResumeSch", "btnToggleDriveWatch", "btnRunIdleActivity",
-        "photosBandWatchBar", "bandWatchPhotosSub", "btnPhotosBandWatch",
+        "btnPauseResumeSch", "btnStartDriveWatch", "btnStopDriveWatch", "btnRunIdleActivity",
+        "photosBandWatchBar", "bandWatchPhotosSub", "btnPhotosBandWatchOn", "btnPhotosBandWatchOff",
         "cafeLimitHint", "reporterCard", "reporterOptions",
         "reporterModeBadge", "quickMemoBox", "quickMemoSelect", "memoInput", "photoCountLabel", "photoFileInput",
         "photoQuotaBox", "photoQuotaText", "photoQuotaSub", "photoQuotaBar", "quotaExhaustedBanner", "btnQuotaDriveWatch",
