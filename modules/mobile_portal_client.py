@@ -21,7 +21,7 @@ from urllib.parse import quote
 import flet as ft
 import requests
 
-from utils.path_utils import get_config_dir, get_data_dir, get_user_settings_path
+from utils.path_utils import get_app_data_dir, get_config_dir, get_data_dir, get_user_settings_path
 from utils.security_utils import deobfuscate_dict_fields, obfuscate_dict_fields
 
 PORTAL_WEB_BASE_URL = "https://kwanwon.github.io/naver-blog-automation/portal/"
@@ -39,6 +39,9 @@ PLATFORM_LABELS = {
     "blog": "블로그",
     "band": "밴드",
     "cafe": "카페",
+    "youtube": "유튜브",
+    "instagram": "인스타",
+    "facebook": "페이스북",
     "wait": "시간대기",
     "blog_reply": "블로그답글",
     "band_reply": "밴드답글",
@@ -63,6 +66,7 @@ class MobilePortalClient:
         self._exec_lock = threading.Lock()
         self._quota_lock = threading.Lock()
         self._worker_thread: Optional[threading.Thread] = None
+        self._last_digest_check_ts = 0.0
         self.last_heartbeat_ok = False
         self.last_error = ""
 
@@ -431,6 +435,17 @@ class MobilePortalClient:
         drive_sys = getattr(self.app, "drive_auto_post_system", None) if self.app else None
         drive_watching = bool(getattr(drive_sys, "is_running", False))
         pending_photos = self._list_pending_photo_jobs()
+        shorts_summary: Dict[str, Any] = {
+            "pending_shorts": [],
+            "band_daily_pool_count": 0,
+            "band_digest_created": False,
+        }
+        try:
+            from modules.sns.two_track_automator import get_pending_shorts_summary
+
+            shorts_summary = get_pending_shorts_summary()
+        except Exception:
+            pass
 
         return {
             "gym_name": self._read_gym_name(),
@@ -442,6 +457,11 @@ class MobilePortalClient:
             "today_post_count": self._read_today_post_count(),
             "next_task_summary": next_task_summary,
             "pending_photos": pending_photos,
+            "pending_shorts": shorts_summary.get("pending_shorts", []),
+            "band_daily_pool_count": int(shorts_summary.get("band_daily_pool_count", 0) or 0),
+            "band_digest_created": bool(shorts_summary.get("band_digest_created", False)),
+            "band_digest_hour": int(shorts_summary["band_digest_hour"]) if shorts_summary.get("band_digest_hour") is not None else 22,
+            "band_digest_enabled": bool(shorts_summary.get("band_digest_enabled", True)),
             "monthly_photo_quota": self.get_monthly_photo_quota(),
             "os_platform": platform.system(),
             "app_version": self._read_app_version(),
@@ -538,6 +558,16 @@ class MobilePortalClient:
                 self.last_heartbeat_ok = False
                 self.last_error = str(ex)
                 print(f"[Step 2] [MobilePortal] 폴링 오류: {ex}")
+
+            now_ts = time.time()
+            if now_ts - float(getattr(self, "_last_digest_check_ts", 0.0)) >= 60.0:
+                self._last_digest_check_ts = now_ts
+                try:
+                    from modules.sns.two_track_automator import maybe_run_9pm_band_digest
+
+                    threading.Thread(target=maybe_run_9pm_band_digest, daemon=True).start()
+                except Exception:
+                    pass
 
             self._stop_event.wait(POLL_INTERVAL_SECONDS)
 
@@ -648,6 +678,76 @@ class MobilePortalClient:
         except Exception as ex:
             print(f"[Step 2] [MobilePortal] 임시 사진 삭제 중 오류 (상태: 실패) - {ex}")
 
+    def _transcode_and_upload_shorts_preview(self, local_mp4: str, draft_id: str) -> str:
+        """Transcode a lightweight 540p MP4 preview and upload temporarily for phone playback."""
+        if not local_mp4 or not os.path.isfile(local_mp4):
+            raise FileNotFoundError(f"미리보기 변환용 영상 파일이 없습니다: {local_mp4}")
+        if not self.is_configured():
+            raise RuntimeError("모바일 포탈 서버 설정이 완료되지 않았습니다.")
+
+        from modules.sns.media_utils import find_ffmpeg, run_subprocess_safe
+
+        ffmpeg = find_ffmpeg()
+        serial = str(self.get_serial_number() or "").strip()
+        token = str(self.portal_token or "").strip()
+        if not serial or not token:
+            raise RuntimeError("모바일 포탈 기기 인증 정보(시리얼/토큰)가 없습니다.")
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(draft_id or "draft"))[:48] or "draft"
+        storage_path = f"{serial}/{token}/shorts_previews/{safe_id}.mp4"
+
+        fd, preview_tmp = tempfile.mkstemp(prefix="lion_portal_prev_", suffix=".mp4")
+        os.close(fd)
+        try:
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                local_mp4,
+                "-vf",
+                "scale=540:960:force_original_aspect_ratio=decrease,pad=540:960:(ow-iw)/2:(oh-ih)/2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "28",
+                "-movflags",
+                "+faststart",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-ac",
+                "2",
+                preview_tmp,
+            ]
+            proc = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=120)
+            upload_src = preview_tmp if (proc.returncode == 0 and os.path.isfile(preview_tmp) and os.path.getsize(preview_tmp) > 1024) else local_mp4
+            with open(upload_src, "rb") as f:
+                data = f.read()
+
+            encoded = "/".join(quote(seg, safe="") for seg in storage_path.split("/"))
+            up_url = f"{self.supabase_url}/storage/v1/object/{STORAGE_BUCKET}/{encoded}"
+            headers = {
+                **self._auth_headers(include_content_type=False),
+                "Content-Type": "video/mp4",
+                "x-upsert": "true",
+            }
+            resp = requests.post(up_url, headers=headers, data=data, timeout=90)
+            if resp.status_code not in (200, 201):
+                raise RuntimeError(f"포탈 미리보기 영상 업로드 실패 ({resp.status_code}): {resp.text[:160]}")
+            print(f"[Step 2] [MobilePortal] 폰 미리보기 영상 업로드 완료 ({len(data) // 1024}KB -> {storage_path}) (상태: 성공)")
+            return storage_path
+        finally:
+            if os.path.isfile(preview_tmp):
+                try:
+                    os.remove(preview_tmp)
+                except OSError:
+                    pass
+
     def _handle_command(self, cmd: Dict[str, Any]) -> None:
         cmd_id = str(cmd.get("id", ""))
         cmd_type = str(cmd.get("command_type", ""))
@@ -746,12 +846,106 @@ class MobilePortalClient:
         return f"이웃소통 완료 (답글 {reply_count}건 · {visit_txt})"
 
     def _dispatch_command(self, cmd_type: str, payload: Dict[str, Any], cmd_id: str = "") -> str:
-        if not self.app:
-            raise RuntimeError("PC 앱 인스턴스가 연결되지 않았습니다.")
-
         payload = payload if isinstance(payload, dict) else {}
         action = str(payload.get("action") or "").strip()
         effective_cmd = action or cmd_type
+
+        if effective_cmd == "render_shorts_preview":
+            from modules.sns.blog_to_shorts import load_draft_queue, update_draft_preview_info
+            from modules.sns.models import ShortsStoryboard
+            from modules.sns.shorts_pipeline import render_storyboard
+
+            draft_id = str(payload.get("draft_id") or "").strip()
+            if not draft_id:
+                raise ValueError("미리보기를 만들 숏츠 초안 ID가 없습니다.")
+            items = load_draft_queue()
+            target = next((it for it in items if it.get("draft_id") == draft_id), None)
+            if target is None:
+                raise ValueError(f"숏츠 초안을 찾을 수 없습니다: {draft_id}")
+
+            sb = ShortsStoryboard.from_dict(target.get("storyboard") or {})
+            mp4_path = str(target.get("output_mp4") or "").strip()
+            if not mp4_path or not os.path.isfile(mp4_path):
+                out_dir = os.path.join(get_app_data_dir(), "sns_outputs")
+                os.makedirs(out_dir, exist_ok=True)
+                mp4_path = render_storyboard(sb, os.path.join(out_dir, f"{draft_id}.mp4"))
+            thumb_cand = f"{os.path.splitext(mp4_path)[0]}_thumb.jpg"
+            if not os.path.isfile(thumb_cand):
+                thumb_cand = str(target.get("thumbnail_path") or "")
+
+            storage_path = self._transcode_and_upload_shorts_preview(mp4_path, draft_id)
+            update_draft_preview_info(
+                draft_id,
+                preview_storage_path=storage_path,
+                output_mp4=mp4_path,
+                thumbnail_path=thumb_cand,
+            )
+            return "🎬 미리보기 영상 준비 완료! 지금 [▶️ 폰에서 영상 재생] 버튼을 눌러 확인하세요."
+
+        if effective_cmd == "approve_shorts_draft":
+            from modules.sns.blog_to_shorts import approve_and_publish_draft, load_draft_queue, update_draft_preview_info
+            from modules.sns.token_store import get_connection_status
+
+            draft_id = str(payload.get("draft_id") or "").strip()
+            if not draft_id:
+                raise ValueError("승인할 숏츠 초안 ID가 없습니다.")
+            cur_items = load_draft_queue()
+            cur_target = next((it for it in cur_items if it.get("draft_id") == draft_id), None) or {}
+            prev_storage_path = str(cur_target.get("preview_storage_path") or "").strip()
+
+            req_plats = payload.get("platforms")
+            if isinstance(req_plats, list) and req_plats:
+                platforms = [str(p).strip().lower() for p in req_plats if str(p).strip()]
+            else:
+                st_map = get_connection_status()
+                platforms = [p for p in ("youtube", "instagram", "facebook") if st_map.get(p, {}).get("connected")]
+            if not platforms:
+                raise RuntimeError("연결된 SNS 계정(유튜브·인스타·페북)이 없습니다.")
+            pub_res = approve_and_publish_draft(
+                draft_id,
+                platforms=platforms,
+                youtube_privacy=str(payload.get("youtube_privacy") or "public"),
+            )
+            if prev_storage_path:
+                self._delete_storage_objects([prev_storage_path])
+                update_draft_preview_info(draft_id, preview_storage_path="")
+            msgs = list(pub_res.get("success_msgs") or []) + list(pub_res.get("failure_msgs") or [])
+            return " | ".join(msgs) or "숏츠 업로드를 완료했습니다."
+
+        if effective_cmd == "dismiss_shorts_draft":
+            from modules.sns.blog_to_shorts import dismiss_draft, load_draft_queue
+
+            draft_id = str(payload.get("draft_id") or "").strip()
+            if not draft_id:
+                raise ValueError("삭제할 숏츠 초안 ID가 없습니다.")
+            cur_items = load_draft_queue()
+            cur_target = next((it for it in cur_items if it.get("draft_id") == draft_id), None) or {}
+            prev_storage_path = str(cur_target.get("preview_storage_path") or "").strip()
+            ok = dismiss_draft(draft_id)
+            if prev_storage_path:
+                self._delete_storage_objects([prev_storage_path])
+            return "승인 대기 숏츠 초안을 삭제했습니다." if ok else "이미 삭제되었거나 초안을 찾을 수 없습니다."
+
+        if effective_cmd == "generate_band_daily_shorts":
+            from modules.sns.two_track_automator import build_daily_band_digest_draft
+
+            draft = build_daily_band_digest_draft(force=True)
+            if not draft:
+                return "오늘 수집된 오후 밴드 현장 사진이 없습니다."
+            return f"오늘의 도장 하이라이트 숏츠 초안 생성 완료: {draft.get('title', '')}"
+
+        if effective_cmd == "set_band_digest_hour":
+            from modules.sns.two_track_automator import save_band_digest_settings
+
+            raw_h = payload.get("hour", 22)
+            enabled = bool(payload.get("enabled", True))
+            saved_cfg = save_band_digest_settings(int(raw_h), enabled=enabled)
+            h_val = int(saved_cfg["hour"])
+            lbl = f"{'오후' if h_val < 21 else '밤'} {h_val - 12}시({h_val:02d}:00)" if h_val > 12 else f"{h_val:02d}:00"
+            return f"밴드 자동 숏츠 생성 시각을 {lbl}로 설정했습니다." if saved_cfg["enabled"] else "밴드 자동 숏츠 생성을 껐습니다."
+
+        if not self.app:
+            raise RuntimeError("PC 앱 인스턴스가 연결되지 않았습니다.")
 
         if effective_cmd == "start_scheduler":
             act = getattr(self.app, "_start_scheduler_action", None)
@@ -1011,9 +1205,10 @@ class MobilePortalClient:
         """Execute instant photo posting across selected platforms with upfront login pre-check."""
         from modules.onboarding_helper import _is_naver_driver_alive
 
-        ordered_platforms = [p for p in ("blog", "band", "cafe") if p in platforms]
-        if not ordered_platforms:
-            ordered_platforms = ["blog"]
+        naver_platforms = [p for p in ("blog", "band", "cafe") if p in platforms]
+        sns_platforms = [p for p in ("youtube", "instagram", "facebook") if p in platforms]
+        if not naver_platforms and not sns_platforms:
+            naver_platforms = ["blog"]
         target_task_type = "reporter" if reporter_mode else "detection"
         topic = memo or ("오늘 체육관 행사 현장" if reporter_mode else "오늘 체육관 현장 소식")
 
@@ -1025,166 +1220,201 @@ class MobilePortalClient:
         success_msgs: List[str] = []
         failure_msgs: List[str] = []
 
-        with self._acquire_browser_session():
-            if not _is_naver_driver_alive(self.app):
-                return [], list(ordered_platforms), [], ["PC 네이버 로그인이 필요합니다."]
-
-            for plat in ordered_platforms:
-                try:
-                    if plat == "blog":
-                        blog_target_dir: Optional[str] = target_dir if image_files else None
-                        blog_img_dir: Optional[str] = None
+        if naver_platforms:
+            with self._acquire_browser_session():
+                if not _is_naver_driver_alive(self.app):
+                    failed_plats.extend(naver_platforms)
+                    failure_msgs.append("PC 네이버 로그인이 필요합니다.")
+                else:
+                    for plat in naver_platforms:
                         try:
-                            if video_files and image_files:
-                                blog_img_dir = os.path.join(target_dir, "_blog_images_only")
-                                os.makedirs(blog_img_dir, exist_ok=True)
-                                for img_p in image_files:
-                                    shutil.copy2(img_p, os.path.join(blog_img_dir, os.path.basename(img_p)))
-                                blog_target_dir = blog_img_dir
-                            msg = self._run_blog_now(
-                                topic=topic,
-                                target_folder=blog_target_dir,
-                                is_detection_mode=bool(image_files),
-                                task_type=target_task_type,
-                                event_type=event_type,
-                                event_stage=event_stage,
-                            )
-                        finally:
-                            if blog_img_dir and os.path.isdir(blog_img_dir):
-                                shutil.rmtree(blog_img_dir, ignore_errors=True)
-                        succeeded_plats.append("blog")
-                        success_msgs.append(f"블로그 ✅ ({msg})")
-
-                    elif plat == "band":
-                        from naver_band_auto import NaverBandAutomation
-
-                        band_url = self.app.settings.get("band_url", "")
-                        if not band_url:
-                            raise RuntimeError("PC 앱에 밴드 URL이 설정되지 않았습니다.")
-
-                        if reporter_mode:
-                            band_topic = topic
-                            band_platform = "band"
-                            band_task_type = "reporter"
-                        else:
-                            raw_memo = (memo or "").strip()
-                            curriculum = self._resolve_today_band_curriculum()
-                            if not raw_memo:
-                                band_topic = f"수련내용: {curriculum}" if curriculum else topic
-                            elif re.match(r'^[\w가-힣]{1,6}부$', raw_memo):
-                                band_topic = (
-                                    f"[{raw_memo}] 오늘의 수련\n수련내용: {curriculum}"
-                                    if curriculum else f"[{raw_memo}] 오늘의 수련"
-                                )
-                            else:
-                                band_topic = (
-                                    f"{raw_memo}\n수련내용: {curriculum}"
-                                    if curriculum and curriculum not in raw_memo else raw_memo
-                                )
-                            band_platform = "drive_auto"
-                            band_task_type = "detection"
-
-                        band_res = self.app.ai_handler.generate_platform_content(
-                            band_topic,
-                            platform=band_platform,
-                            task_type=band_task_type,
-                            target_time=None,
-                            event_type=event_type,
-                            event_stage=event_stage,
-                        )
-                        if not band_res or not band_res.get("content"):
-                            raise RuntimeError("AI 밴드 글 생성 실패")
-                        band_media_files = image_files + video_files
-                        driver = self.app.get_or_create_driver()
-                        ok = NaverBandAutomation(driver).post_to_band(
-                            band_url,
-                            band_res["content"],
-                            image_paths=band_media_files,
-                            reservation_time=None,
-                        )
-                        if not ok:
-                            raise RuntimeError("밴드 발행 실패")
-                        band_pub_url = self._extract_published_url(driver, "band", fallback_url=band_url)
-                        succeeded_plats.append("band")
-                        if video_files and image_files:
-                            band_cnt_label = f"사진 {len(image_files)}장 · 영상 {len(video_files)}개"
-                        elif video_files:
-                            band_cnt_label = f"영상 {len(video_files)}개"
-                        else:
-                            band_cnt_label = f"{len(image_files)}장"
-                        success_msgs.append(f"밴드 ✅ ({band_cnt_label})" + (f" {band_pub_url}" if band_pub_url else ""))
-
-                    elif plat == "cafe":
-                        from naver_cafe_auto import NaverCafeAutomation
-
-                        cafe_url = self.app.settings.get("cafe_url", "")
-                        menu_id = self.app.settings.get("cafe_menu_id", "")
-                        if not cafe_url or not menu_id:
-                            raise RuntimeError("PC 앱에 카페 URL/메뉴 ID가 설정되지 않았습니다.")
-                        cafe_res = self.app.ai_handler.generate_platform_content(
-                            topic,
-                            platform="cafe",
-                            task_type=target_task_type,
-                            target_time=None,
-                            event_type=event_type,
-                            event_stage=event_stage,
-                        )
-                        if not cafe_res or not cafe_res.get("content"):
-                            raise RuntimeError("AI 카페 글 생성 실패")
-
-                        cafe_upload_files = list(image_files)
-                        cafe_img_handler = None
-                        if cafe_upload_files:
-                            try:
-                                from modules.news_poster.image_handler import ImageHandler
-                                cafe_img_handler = ImageHandler(getattr(self.app, "settings", None))
-                                cafe_img_handler.cleanup()
-                                processed_folder = cafe_img_handler.process_and_watermark(cafe_upload_files)
-                                if processed_folder and os.path.exists(processed_folder):
-                                    valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
-                                    processed_list = sorted(
-                                        os.path.join(processed_folder, fn)
-                                        for fn in os.listdir(processed_folder)
-                                        if os.path.splitext(fn)[1].lower() in valid_exts and not fn.startswith(".")
-                                    )
-                                    if processed_list:
-                                        cafe_upload_files = processed_list
-                                        print(f"[Step 2] [MobilePortal] 카페 이미지 중복 회피 후처리 완료 ({len(cafe_upload_files)}장) (상태: 성공)")
-                            except Exception as img_err:
-                                print(f"[Step 2] [MobilePortal] 카페 이미지 후처리 오류(원본 사용): {img_err}")
-
-                        cafe_pub_url = ""
-                        try:
-                            driver = self.app.get_or_create_driver()
-                            cafe_title = cafe_res.get("title") or topic[:40]
-                            ok = NaverCafeAutomation(driver).post_to_cafe(
-                                cafe_url,
-                                menu_id,
-                                cafe_title,
-                                cafe_res["content"],
-                                image_paths=cafe_upload_files,
-                            )
-                            if not ok:
-                                raise RuntimeError("카페 발행 실패")
-                            cafe_pub_url = self._extract_published_url(driver, "cafe")
-                        finally:
-                            if cafe_img_handler is not None:
+                            if plat == "blog":
+                                blog_target_dir: Optional[str] = target_dir if image_files else None
+                                blog_img_dir: Optional[str] = None
                                 try:
-                                    cafe_img_handler.cleanup()
-                                except Exception:
-                                    pass
-                        succeeded_plats.append("cafe")
-                        success_msgs.append(f"카페 ✅ ({len(image_files)}장)" + (f" {cafe_pub_url}" if cafe_pub_url else ""))
-                except Exception as plat_err:
-                    print(f"[Step 2] [MobilePortal] {plat} 발행 오류 (다음 플랫폼 계속 진행): {plat_err}")
-                    failed_plats.append(plat)
-                    plat_lbl = PLATFORM_LABELS.get(plat, plat)
-                    failure_msgs.append(f"{plat_lbl} ❌ ({plat_err})")
-                finally:
-                    try:
-                        self._cleanup_extra_browser_tabs(getattr(self.app, "browser_driver", None))
-                    except Exception:
-                        pass
+                                    if video_files and image_files:
+                                        blog_img_dir = os.path.join(target_dir, "_blog_images_only")
+                                        os.makedirs(blog_img_dir, exist_ok=True)
+                                        for img_p in image_files:
+                                            shutil.copy2(img_p, os.path.join(blog_img_dir, os.path.basename(img_p)))
+                                        blog_target_dir = blog_img_dir
+                                    msg = self._run_blog_now(
+                                        topic=topic,
+                                        target_folder=blog_target_dir,
+                                        is_detection_mode=bool(image_files),
+                                        task_type=target_task_type,
+                                        event_type=event_type,
+                                        event_stage=event_stage,
+                                    )
+                                finally:
+                                    if blog_img_dir and os.path.isdir(blog_img_dir):
+                                        shutil.rmtree(blog_img_dir, ignore_errors=True)
+                                succeeded_plats.append("blog")
+                                success_msgs.append(f"블로그 ✅ ({msg})")
+
+                            elif plat == "band":
+                                from naver_band_auto import NaverBandAutomation
+
+                                band_url = self.app.settings.get("band_url", "")
+                                if not band_url:
+                                    raise RuntimeError("PC 앱에 밴드 URL이 설정되지 않았습니다.")
+
+                                if reporter_mode:
+                                    band_topic = topic
+                                    band_platform = "band"
+                                    band_task_type = "reporter"
+                                else:
+                                    raw_memo = (memo or "").strip()
+                                    curriculum = self._resolve_today_band_curriculum()
+                                    if not raw_memo:
+                                        band_topic = f"수련내용: {curriculum}" if curriculum else topic
+                                    elif re.match(r'^[\w가-힣]{1,6}부$', raw_memo):
+                                        band_topic = (
+                                            f"[{raw_memo}] 오늘의 수련\n수련내용: {curriculum}"
+                                            if curriculum else f"[{raw_memo}] 오늘의 수련"
+                                        )
+                                    else:
+                                        band_topic = (
+                                            f"{raw_memo}\n수련내용: {curriculum}"
+                                            if curriculum and curriculum not in raw_memo else raw_memo
+                                        )
+                                    band_platform = "drive_auto"
+                                    band_task_type = "detection"
+
+                                band_res = self.app.ai_handler.generate_platform_content(
+                                    band_topic,
+                                    platform=band_platform,
+                                    task_type=band_task_type,
+                                    target_time=None,
+                                    event_type=event_type,
+                                    event_stage=event_stage,
+                                )
+                                if not band_res or not band_res.get("content"):
+                                    raise RuntimeError("AI 밴드 글 생성 실패")
+                                band_media_files = image_files + video_files
+                                driver = self.app.get_or_create_driver()
+                                ok = NaverBandAutomation(driver).post_to_band(
+                                    band_url,
+                                    band_res["content"],
+                                    image_paths=band_media_files,
+                                    reservation_time=None,
+                                )
+                                if not ok:
+                                    raise RuntimeError("밴드 발행 실패")
+                                band_pub_url = self._extract_published_url(driver, "band", fallback_url=band_url)
+                                succeeded_plats.append("band")
+                                if not reporter_mode and band_media_files:
+                                    try:
+                                        from modules.sns.two_track_automator import record_band_field_media
+
+                                        record_band_field_media(
+                                            band_media_files,
+                                            memo=memo,
+                                            task_type=band_task_type,
+                                            is_morning=False,
+                                        )
+                                    except Exception as _band_pool_err:
+                                        print(f"⚠️ [TwoTrack] 밴드 현장 사진 수집 건너뜀: {_band_pool_err}")
+                                if video_files and image_files:
+                                    band_cnt_label = f"사진 {len(image_files)}장 · 영상 {len(video_files)}개"
+                                elif video_files:
+                                    band_cnt_label = f"영상 {len(video_files)}개"
+                                else:
+                                    band_cnt_label = f"{len(image_files)}장"
+                                success_msgs.append(f"밴드 ✅ ({band_cnt_label})" + (f" {band_pub_url}" if band_pub_url else ""))
+
+                            elif plat == "cafe":
+                                from naver_cafe_auto import NaverCafeAutomation
+
+                                cafe_url = self.app.settings.get("cafe_url", "")
+                                menu_id = self.app.settings.get("cafe_menu_id", "")
+                                if not cafe_url or not menu_id:
+                                    raise RuntimeError("PC 앱에 카페 URL/메뉴 ID가 설정되지 않았습니다.")
+                                cafe_res = self.app.ai_handler.generate_platform_content(
+                                    topic,
+                                    platform="cafe",
+                                    task_type=target_task_type,
+                                    target_time=None,
+                                    event_type=event_type,
+                                    event_stage=event_stage,
+                                )
+                                if not cafe_res or not cafe_res.get("content"):
+                                    raise RuntimeError("AI 카페 글 생성 실패")
+
+                                cafe_upload_files = list(image_files)
+                                cafe_img_handler = None
+                                if cafe_upload_files:
+                                    try:
+                                        from modules.news_poster.image_handler import ImageHandler
+                                        cafe_img_handler = ImageHandler(getattr(self.app, "settings", None))
+                                        cafe_img_handler.cleanup()
+                                        processed_folder = cafe_img_handler.process_and_watermark(cafe_upload_files)
+                                        if processed_folder and os.path.exists(processed_folder):
+                                            valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+                                            processed_list = sorted(
+                                                os.path.join(processed_folder, fn)
+                                                for fn in os.listdir(processed_folder)
+                                                if os.path.splitext(fn)[1].lower() in valid_exts and not fn.startswith(".")
+                                            )
+                                            if processed_list:
+                                                cafe_upload_files = processed_list
+                                                print(f"[Step 2] [MobilePortal] 카페 이미지 중복 회피 후처리 완료 ({len(cafe_upload_files)}장) (상태: 성공)")
+                                    except Exception as img_err:
+                                        print(f"[Step 2] [MobilePortal] 카페 이미지 후처리 오류(원본 사용): {img_err}")
+
+                                cafe_pub_url = ""
+                                try:
+                                    driver = self.app.get_or_create_driver()
+                                    cafe_title = cafe_res.get("title") or topic[:40]
+                                    ok = NaverCafeAutomation(driver).post_to_cafe(
+                                        cafe_url,
+                                        menu_id,
+                                        cafe_title,
+                                        cafe_res["content"],
+                                        image_paths=cafe_upload_files,
+                                    )
+                                    if not ok:
+                                        raise RuntimeError("카페 발행 실패")
+                                    cafe_pub_url = self._extract_published_url(driver, "cafe")
+                                finally:
+                                    if cafe_img_handler is not None:
+                                        try:
+                                            cafe_img_handler.cleanup()
+                                        except Exception:
+                                            pass
+                                succeeded_plats.append("cafe")
+                                success_msgs.append(f"카페 ✅ ({len(image_files)}장)" + (f" {cafe_pub_url}" if cafe_pub_url else ""))
+                        except Exception as plat_err:
+                            print(f"[Step 2] [MobilePortal] {plat} 발행 오류 (다음 플랫폼 계속 진행): {plat_err}")
+                            failed_plats.append(plat)
+                            plat_lbl = PLATFORM_LABELS.get(plat, plat)
+                            failure_msgs.append(f"{plat_lbl} ❌ ({plat_err})")
+                        finally:
+                            try:
+                                self._cleanup_extra_browser_tabs(getattr(self.app, "browser_driver", None))
+                            except Exception:
+                                pass
+
+        if sns_platforms:
+            try:
+                from modules.sns.sns_dispatcher import publish_portal_media_to_sns
+
+                sns_ok, sns_fail, sns_ok_msgs, sns_fail_msgs = publish_portal_media_to_sns(
+                    local_files=local_files,
+                    platforms=sns_platforms,
+                    memo=memo,
+                    reporter_mode=reporter_mode,
+                )
+                succeeded_plats.extend(sns_ok)
+                failed_plats.extend(sns_fail)
+                success_msgs.extend(sns_ok_msgs)
+                failure_msgs.extend(sns_fail_msgs)
+            except Exception as sns_err:
+                print(f"[Step 2] [MobilePortal] SNS 업로드 오류: {sns_err}")
+                for sp in sns_platforms:
+                    if sp not in succeeded_plats and sp not in failed_plats:
+                        failed_plats.append(sp)
+                        failure_msgs.append(f"{PLATFORM_LABELS.get(sp, sp)} ❌ ({sns_err})")
 
         return succeeded_plats, failed_plats, success_msgs, failure_msgs
 
@@ -1203,7 +1433,7 @@ class MobilePortalClient:
         job_dir = os.path.join(self._get_pending_root(), pending_id)
         os.makedirs(job_dir, exist_ok=True)
 
-        ordered_platforms = [p for p in ("blog", "band", "cafe") if p in (platforms or [])] or ["blog"]
+        ordered_platforms = [p for p in ("blog", "band", "cafe", "youtube", "instagram", "facebook") if p in (platforms or [])] or ["blog"]
 
         try:
             local_files = self._download_photos_safely(photo_paths, job_dir)

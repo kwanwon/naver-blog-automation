@@ -6369,6 +6369,70 @@ class BlogWriterApp:
 
 
 
+    def _trigger_blog_shorts_popup(
+        self,
+        target_page,
+        final_title,
+        content_str,
+        custom_images_folder,
+        images_available,
+        effective_is_field,
+        is_detection_mode,
+        shared_illustration_path="",
+    ):
+        """Auto-plan 1..2 ~1-min Shorts from an informative blog post and show interactive series popup."""
+        if effective_is_field or is_detection_mode:
+            return
+        try:
+            from modules.sns.media_utils import IMAGE_EXTS, VIDEO_EXTS
+            from modules.sns.shorts_editor_window import open_blog_shorts_series_popup
+            from modules.sns.two_track_automator import on_informative_blog_published
+
+            blog_used_images = None
+            if images_available and custom_images_folder and os.path.isdir(custom_images_folder):
+                supported = IMAGE_EXTS | VIDEO_EXTS
+                collected = [
+                    os.path.join(custom_images_folder, f)
+                    for f in sorted(os.listdir(custom_images_folder))
+                    if not f.startswith(".")
+                    and f != "z_99_guide_card.jpg"
+                    and os.path.isfile(os.path.join(custom_images_folder, f))
+                    and os.path.splitext(f)[1].lower() in supported
+                ]
+                if collected:
+                    blog_used_images = collected
+
+            ctrl = getattr(self, "_shorts_studio_ctrl", None) or {}
+            refresh_fn = ctrl.get("refresh_drafts") if isinstance(ctrl, dict) else None
+            ui_page = target_page or getattr(self, "page", None) or getattr(self, "page_ref", None)
+
+            def _on_shorts_ready(created, plan_info):
+                if callable(refresh_fn):
+                    try:
+                        refresh_fn()
+                    except Exception:
+                        pass
+                if ui_page is not None and created:
+                    open_blog_shorts_series_popup(
+                        ui_page,
+                        created,
+                        plan_info,
+                        on_drafts_changed=refresh_fn,
+                    )
+
+            on_informative_blog_published(
+                title=final_title,
+                content=content_str,
+                image_paths=blog_used_images,
+                is_field_post=effective_is_field,
+                is_detection_mode=is_detection_mode,
+                async_run=True,
+                on_completed=_on_shorts_ready,
+                shared_illustration_path=shared_illustration_path,
+            )
+        except Exception as _sns_blog_err:
+            print(f"⚠️ [TwoTrack] 블로그 숏츠 자동 초안 건너뜀: {_sns_blog_err}")
+
     def _execute_unified_blog_posting(self, page, topic, content_str, target_folder=None, reservation_time=None, ai_tags=None, title=None, is_detection_mode=False, skip_greeting_slogan=False, event_type="", is_field_post=None, blog_category=None):
         """
         [핵심 통합 파이프라인]
@@ -6535,6 +6599,29 @@ class BlogWriterApp:
                 except Exception as e:
                     print(f"⚠️ 이미지 후처리 중 오류 발생: {e}")
 
+            # --- 4.5. 정보성 블로그 1분 홈팁 가이드 카드 (+ 주간 AI 일러스트 공유) ---
+            shared_blog_illust = ""
+            _is_field_for_visual = bool(is_field_post) if is_field_post is not None else bool(
+                is_detection_mode or skip_greeting_slogan or (event_type or "").strip()
+            )
+            if not _is_field_for_visual and not is_detection_mode and custom_images_folder and os.path.isdir(custom_images_folder):
+                try:
+                    from modules.sns.visual_cards import prepare_blog_visual_asset
+
+                    vis_res = prepare_blog_visual_asset(
+                        title=final_title,
+                        content=content_str,
+                        output_dir=custom_images_folder,
+                    )
+                    shared_blog_illust = str(vis_res.get("illustration_path") or "")
+                    if vis_res.get("blog_card_path"):
+                        print(
+                            f"🎨 [VisualCards] 블로그 가이드 카드 추가 완료 "
+                            f"(AI 일러스트={'사용' if vis_res.get('used_ai') else '0원 인포카드'})"
+                        )
+                except Exception as _vis_err:
+                    print(f"⚠️ 블로그 가이드 카드 생성 건너뜀: {_vis_err}")
+
 
             # --- 5. 블로그 자동화 인스턴스 초기화 ---
             naver_id = self._resolve_naver_blog_id(driver)
@@ -6619,13 +6706,35 @@ class BlogWriterApp:
                 # write_post가 skip_publish 처리했으므로, 여기서 예약 시간 세팅 후 예약발행
                 res_ok = finisher.set_reservation_time(reservation_time)
                 if res_ok:
-                    return finisher.click_final_publish_button(is_reservation=True)
+                    res_pub_ok = finisher.click_final_publish_button(is_reservation=True)
+                    if res_pub_ok:
+                        self._trigger_blog_shorts_popup(
+                            page,
+                            final_title,
+                            content_str,
+                            custom_images_folder,
+                            images_available,
+                            effective_is_field,
+                            is_detection_mode,
+                            shared_illustration_path=shared_blog_illust,
+                        )
+                    return res_pub_ok
                 else:
                     print("❌ 예약 시간 설정 실패로 발행 보류")
                     return False
             else:
                 # 일반 모드 - 설정에 따라 이미 발행되었거나 대기 중임
                 if not blog_auto.skip_final_publish:
+                    self._trigger_blog_shorts_popup(
+                        page,
+                        final_title,
+                        content_str,
+                        custom_images_folder,
+                        images_available,
+                        effective_is_field,
+                        is_detection_mode,
+                        shared_illustration_path=shared_blog_illust,
+                    )
                     return True # write_post에서 이미 처리 완료됨
                 else:
                     print("⏸️ '자동 발행'이 꺼져 있어 1차 발행 패널 상태에서 멈춥니다.")
@@ -12776,6 +12885,24 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             expand=True
         )
 
+        # v2.0 숏츠 스튜디오 독립 탭 등록 (기존 네이버 탭 0~12 인덱스 100% 유지)
+        self._shorts_studio_ctrl = {}
+        shorts_tab_index = None
+        try:
+            from modules.sns.shorts_studio_ui import build_shorts_studio_tab
+
+            shorts_tab_index = len(tabs.tabs)
+            tabs.tabs.append(
+                ft.Tab(
+                    text="🎬 숏츠 스튜디오",
+                    icon=ft.Icons.MOVIE_CREATION,
+                    content=build_shorts_studio_tab(page, controller=self._shorts_studio_ctrl),
+                )
+            )
+        except Exception as _sns_tab_err:
+            shorts_tab_index = None
+            print(f"⚠️ [ShortsStudio] 탭 로드 건너뜀 (기존 기능 영향 없음): {_sns_tab_err}")
+
         # 시리얼 인증 상태 정보 가져오기
         serial_status = self.get_serial_status()
         
@@ -12894,6 +13021,31 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             on_one_click_start=lambda _: self._run_one_click_automation_start(page),
         )
 
+        def _jump_to_shorts_studio(_e):
+            if shorts_tab_index is None:
+                return
+            tabs.selected_index = shorts_tab_index
+            refresh_fn = (self._shorts_studio_ctrl or {}).get("refresh_drafts")
+            if callable(refresh_fn):
+                try:
+                    refresh_fn()
+                except Exception:
+                    pass
+            page.update()
+
+        shorts_studio_button = ft.ElevatedButton(
+            text="🎬 숏츠 스튜디오",
+            icon=ft.Icons.VIDEO_LIBRARY,
+            on_click=_jump_to_shorts_studio,
+            bgcolor=ft.Colors.DEEP_ORANGE_600,
+            color=ft.Colors.WHITE,
+            style=ft.ButtonStyle(
+                shape=ft.RoundedRectangleBorder(radius=8)
+            ),
+            tooltip="v2.0 유튜브 숏츠 · 인스타 릴스 · 페북 자동화 스튜디오로 바로 이동합니다",
+            visible=(shorts_tab_index is not None),
+        )
+
         # 상단 헤더 (시계 + 시리얼 상태 + 기능 버튼 + 준비 상태 신호등)
         top_header_row = ft.Row([
             # 왼쪽: 시리얼 상태
@@ -12905,8 +13057,9 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
             # 중앙: 시계
             self.clock_text,
             
-            # 오른쪽: 기능 버튼들 (모바일 연결, 백업/이전, 간편 설정, 설명서, 로그, 업데이트)
+            # 오른쪽: 기능 버튼들 (숏츠 스튜디오, 모바일 연결, 백업/이전, 간편 설정, 설명서, 로그, 업데이트)
             ft.Row([
+                shorts_studio_button,
                 mobile_portal_button,
                 backup_button,
                 wizard_button,

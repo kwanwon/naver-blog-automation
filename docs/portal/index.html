@@ -2544,8 +2544,12 @@
       const filesSnapshot = state.files.slice();
       const videoCount = filesSnapshot.filter((f) => f.isVideo).length;
       const photoCount = filesSnapshot.length - videoCount;
-      if (videoCount > 0 && !state.platforms.has("band")) {
-        showToast("🎬 짧은 영상은 밴드 선택 시에만 업로드됩니다. (밴드를 선택해 주세요)");
+      const allowsVideo = state.platforms.has("band")
+        || state.platforms.has("youtube")
+        || state.platforms.has("instagram")
+        || state.platforms.has("facebook");
+      if (videoCount > 0 && !allowsVideo) {
+        showToast("🎬 짧은 영상은 밴드·유튜브·인스타·페북 선택 시 업로드됩니다.");
         return;
       }
 

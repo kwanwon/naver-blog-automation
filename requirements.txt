@@ -76,3 +76,11 @@ wsproto==1.2.0
 google-generativeai
 openpyxl
 pdfplumber
+opencv-python-headless
+scipy
+edge-tts
+imageio-ffmpeg
+google-api-python-client
+google-auth-oauthlib
+google-auth-httplib2
+httplib2

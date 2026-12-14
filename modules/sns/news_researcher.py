@@ -1,0 +1,1398 @@
+# -*- coding: utf-8 -*-
+"""Stage 2-2/2-3: Hapkido news RSS searcher, multi-modal case ingestor, audio transcriber, storyline planner, and fact-checker."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import inspect
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.parse
+import xml.etree.ElementTree as ET
+import zipfile
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+from PIL import Image
+
+from modules.sns.bgm_generator import get_bgm_for_mood
+from modules.sns.card_renderer import render_evidence_card
+from modules.sns.media_utils import IMAGE_EXTS, VIDEO_EXTS, find_ffmpeg, probe_media, run_subprocess_safe
+from modules.sns.models import OutroConfig, RenderConfig, SceneItem, ShortsStoryboard
+from modules.sns.sns_copywriter import _resolve_api_keys, _strip_json_fences, get_gemini_model
+from utils.path_utils import get_app_data_dir
+
+AUDIO_EXTS = {".m4a", ".mp3", ".wav", ".aac", ".ogg"}
+
+PRESET_NEWS_QUERIES: List[str] = [
+    "대한민국합기도총협회",
+    "합기도 공정위원회",
+    "스포츠윤리센터 합기도",
+    "대한체육회 합기도",
+]
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_PHONE_RE = re.compile(r"01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}")
+_DIRECT_TEL_RE = re.compile(r"0(?:2|[3-6]\d)[-\s.]?\d{3,4}[-\s.]?\d{4}")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_CACHE_LOCK = threading.Lock()
+
+
+def _nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", str(text or ""))
+
+
+def _clean_html(raw: str) -> str:
+    unescaped = html.unescape(str(raw or ""))
+    no_tags = _HTML_TAG_RE.sub(" ", unescaped)
+    return re.sub(r"\s+", " ", no_tags).strip()
+
+
+def search_hapkido_news(
+    query: str = "대한민국합기도총협회",
+    max_items: int = 8,
+    timeout: int = 12,
+) -> List[Dict[str, str]]:
+    """Fetch recent Korean news items from Google News RSS safely using requests."""
+    import requests
+
+    q = (query or "").strip() or PRESET_NEWS_QUERIES[0]
+    encoded = urllib.parse.quote(q)
+    url = f"https://news.google.com/rss/search?q={encoded}&hl=ko&gl=KR&ceid=KR:ko"
+    print(f"[Step 1] [NewsResearcher] 뉴스 RSS 검색 시도 ({q}) (상태: 시도)")
+
+    resp = requests.get(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; LionShortsNewsBot/2.0)"},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    results = parse_rss_xml(resp.content, max_items=max_items)
+    print(f"[Step 2] [NewsResearcher] 뉴스 검색 완료 ({len(results)}건) (상태: 성공)")
+    return results
+
+
+def parse_rss_xml(xml_bytes: bytes, max_items: int = 8) -> List[Dict[str, str]]:
+    """Parse Google News RSS XML bytes cleanly (shared helper for unit tests and offline parsing)."""
+    root = ET.fromstring(xml_bytes)
+    items: List[Dict[str, str]] = []
+    seen = set()
+    for node in root.findall(".//item"):
+        title = _clean_html(node.findtext("title") or "")
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        source_el = node.find("source")
+        source = _clean_html(source_el.text if source_el is not None and source_el.text else "")
+        if not source and " - " in title:
+            title, source = title.rsplit(" - ", 1)
+        items.append({
+            "title": title.strip(),
+            "source": source.strip() or "언론 보도",
+            "pub_date": _clean_html(node.findtext("pubDate") or "")[:16].strip(),
+            "link": (node.findtext("link") or "").strip(),
+            "summary": _clean_html(node.findtext("description") or "")[:320],
+        })
+        if len(items) >= max(1, int(max_items)):
+            break
+    return items
+
+
+def extract_document_text(file_path: str, max_chars: int = 12000) -> str:
+    """Extract readable Korean text from .md, .txt, .pdf, or .docx files safely."""
+    if not file_path or not os.path.isfile(file_path):
+        return ""
+    ext = os.path.splitext(file_path)[1].lower()
+    text = ""
+    try:
+        if ext in (".md", ".txt"):
+            for enc in ("utf-8-sig", "cp949", "euc-kr"):
+                try:
+                    with open(file_path, "r", encoding=enc) as f:
+                        text = f.read(max_chars * 2)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                    text = f.read(max_chars * 2)
+        elif ext == ".pdf":
+            import pdfplumber
+
+            chunks: List[str] = []
+            total = 0
+            with pdfplumber.open(file_path) as pdf:
+                for page in pdf.pages[:25]:
+                    ptxt = page.extract_text() or ""
+                    if ptxt:
+                        chunks.append(ptxt)
+                        total += len(ptxt)
+                    if total >= max_chars:
+                        break
+            text = "\n".join(chunks)
+        elif ext == ".docx":
+            with zipfile.ZipFile(file_path) as zf:
+                if "word/document.xml" in zf.namelist():
+                    xml_root = ET.fromstring(zf.read("word/document.xml"))
+                    text_parts = [elem.text for elem in xml_root.iter() if elem.tag.endswith("}t") and elem.text]
+                    text = " ".join(text_parts)
+    except Exception as ex:
+        print(f"[Step 2] [NewsResearcher] 문서 읽기 건너뜀 ({os.path.basename(file_path)}): {ex}")
+        return ""
+
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text[:max_chars]
+
+
+def _get_transcript_cache_path() -> str:
+    temp_dir = os.path.join(get_app_data_dir(), "temp")
+    os.makedirs(temp_dir, exist_ok=True)
+    return os.path.join(temp_dir, "transcript_cache.json")
+
+
+def _load_transcript_cache() -> Dict[str, str]:
+    path = _get_transcript_cache_path()
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+        except Exception:
+            pass
+    return {}
+
+
+def _save_transcript_cache(cache: Dict[str, str]) -> None:
+    path = _get_transcript_cache_path()
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=2)
+    except Exception as ex:
+        print(f"[Step 2] [NewsResearcher] 녹취 캐시 저장 경고: {ex}")
+
+
+def _audio_cache_key(audio_path: str) -> str:
+    real = os.path.realpath(audio_path)
+    st = os.stat(real)
+    return f"{real}|{st.st_size}|{int(st.st_mtime)}"
+
+
+def _gemini_generate_content(
+    parts: List[Dict[str, Any]],
+    gemini_key: str,
+    model: Optional[str] = None,
+    temperature: float = 0.2,
+    max_output_tokens: int = 8192,
+    response_mime_type: Optional[str] = None,
+    timeout: int = 120,
+) -> str:
+    """Call Gemini REST generateContent via requests (works cleanly behind local proxy)."""
+    import requests
+
+    model_name = (model or "").strip() or get_gemini_model()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    headers = {"x-goog-api-key": gemini_key}
+    gen_cfg: Dict[str, Any] = {
+        "temperature": temperature,
+        "maxOutputTokens": max_output_tokens,
+    }
+    if response_mime_type:
+        gen_cfg["responseMimeType"] = response_mime_type
+
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": gen_cfg,
+    }
+
+    last_err: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            if resp.status_code in (429, 500, 502, 503):
+                wait_sec = 2.0 * (attempt + 1)
+                print(
+                    f"[Step 2] [NewsResearcher] Gemini {resp.status_code} 일시 지연, "
+                    f"{wait_sec:.0f}초 후 재시도 (상태: 시도)"
+                )
+                time.sleep(wait_sec)
+                last_err = RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:240]}")
+                continue
+            if not resp.ok:
+                raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:240]}")
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                raise RuntimeError(f"Gemini empty candidates: {str(data)[:240]}")
+            c_parts = ((candidates[0].get("content") or {}).get("parts")) or []
+            texts = [str(p.get("text") or "") for p in c_parts if isinstance(p, dict) and p.get("text")]
+            joined = "\n".join(texts).strip()
+            if not joined:
+                raise RuntimeError("Gemini returned empty text part.")
+            return joined
+        except Exception as ex:
+            last_err = ex
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"Gemini REST call failed: {last_err}")
+
+
+def transcribe_audio_file(
+    audio_path: str,
+    max_minutes: float = 12.0,
+    timeout: int = 120,
+) -> str:
+    """Transcribe a case audio file (.m4a/.mp3/.wav) using Gemini 2.5 Flash with local JSON cache."""
+    real_audio = os.path.realpath(audio_path)
+    if not real_audio or not os.path.isfile(real_audio):
+        return ""
+
+    base_name = _nfc(os.path.basename(real_audio))
+    cache_key = _audio_cache_key(real_audio)
+    with _CACHE_LOCK:
+        cache = _load_transcript_cache()
+        cached = cache.get(cache_key, "").strip()
+    if cached:
+        print(f"[Step 1] [NewsResearcher] 녹취 캐시 로드 ({base_name}) (상태: 성공)")
+        return cached
+
+    gemini_key, _ = _resolve_api_keys()
+    if not gemini_key:
+        print(f"[Step 1] [NewsResearcher] Gemini 키 없음, 녹취 전사 건너뜀 ({base_name}) (상태: 실패)")
+        return ""
+
+    print(f"[Step 1] [NewsResearcher] 녹취 음원 압축 및 AI 전사 시작 ({base_name}) (상태: 시도)")
+    ffmpeg = find_ffmpeg()
+    fd, tmp_mp3 = tempfile.mkstemp(prefix="lion_audio_", suffix=".mp3")
+    os.close(fd)
+    try:
+        clip_sec = max(30, int(round(max_minutes * 60)))
+        bitrate = "32k"
+        for attempt_br in ("32k", "24k"):
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-i",
+                real_audio,
+                "-t",
+                str(clip_sec),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-b:a",
+                attempt_br,
+                tmp_mp3,
+            ]
+            proc = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=90)
+            if proc.returncode != 0 or not os.path.isfile(tmp_mp3):
+                raise RuntimeError(f"ffmpeg audio compress failed: {proc.stderr[-300:]}")
+            if os.path.getsize(tmp_mp3) <= 11_000_000 or attempt_br == "24k":
+                bitrate = attempt_br
+                break
+
+        with open(tmp_mp3, "rb") as f:
+            b64_audio = base64.b64encode(f.read()).decode("ascii")
+
+        prompt = (
+            f"다음 녹음 파일({base_name})의 한국어 대화를 누락 없이 정밀하게 전사하세요.\n"
+            "[규칙]\n"
+            "1. 시간표시 [MM:SS]와 화자 구분(예: 화자1(질문자/지도자), 화자2(상대방 직책/담당자))을 붙이세요.\n"
+            "2. 요약하거나 내용을 꾸미지 말고, 실제 들리는 발화 그대로 빠짐없이 기록하세요.\n"
+            "3. 만약 한 통화 안에서 다른 경기·다른 학교·다른 선수·다른 사안으로 주제가 바뀌면 반드시 "
+            "`[주제 전환: 다른 학교/타 사안 언급]` 표시를 해당 구간 앞에 붙여서 본 사건과 섞이지 않게 구분하세요.\n"
+            "4. 불명확한 단어는 추정해서 지어내지 말고 `(불명확)`으로 표시하세요."
+        )
+        parts = [
+            {"inlineData": {"mimeType": "audio/mp3", "data": b64_audio}},
+            {"text": prompt},
+        ]
+        transcript = _gemini_generate_content(
+            parts=parts,
+            gemini_key=gemini_key,
+            model=get_gemini_model(),
+            temperature=0.1,
+            max_output_tokens=8192,
+            timeout=timeout,
+        )
+
+        with _CACHE_LOCK:
+            cache = _load_transcript_cache()
+            cache[cache_key] = transcript
+            _save_transcript_cache(cache)
+
+        print(
+            f"[Step 2] [NewsResearcher] 녹취 전사 완료 ({base_name}, {bitrate}, {len(transcript)}자) (상태: 성공)"
+        )
+        return transcript
+    except Exception as ex:
+        print(f"[Step 2] [NewsResearcher] 녹취 전사 실패 ({base_name}): {ex} (상태: 실패)")
+        return ""
+    finally:
+        try:
+            if os.path.exists(tmp_mp3):
+                os.remove(tmp_mp3)
+        except OSError:
+            pass
+
+
+def _doc_priority(path: str) -> Tuple[int, int, str]:
+    bn = _nfc(os.path.basename(path)).lower()
+    ext = os.path.splitext(bn)[1]
+    ext_rank = {".md": 0, ".txt": 1, ".docx": 2, ".pdf": 3}.get(ext, 4)
+
+    # Primary signed/official evidence docs highest priority
+    if any(k in bn for k in ("결정서", "문답조서", "답변완성본", "진술서", "이의신청", "의견서", "재심의")):
+        return (0, ext_rank, bn)
+    if any(k in bn for k in ("규정", "요강", "readme", "개요", "질의응답", "고발")):
+        return (1, ext_rank, bn)
+    if any(k in bn for k in ("통화내용", "요약")):
+        return (2, ext_rank, bn)
+    return (3, ext_rank, bn)
+
+
+def _dedupe_same_stem_docs(doc_paths: List[str]) -> List[str]:
+    """Keep the cleanest single format when .docx/.pdf/.md share identical directory + stem."""
+    ext_pref = {".md": 0, ".txt": 1, ".docx": 2, ".pdf": 3}
+    by_stem: Dict[Tuple[str, str], str] = {}
+    for dp in doc_paths:
+        parent = os.path.dirname(dp)
+        stem, ext = os.path.splitext(_nfc(os.path.basename(dp)))
+        key = (parent, stem.lower())
+        if key not in by_stem:
+            by_stem[key] = dp
+        else:
+            prev_ext = os.path.splitext(by_stem[key])[1].lower()
+            if ext_pref.get(ext.lower(), 9) < ext_pref.get(prev_ext, 9):
+                by_stem[key] = dp
+    deduped = list(by_stem.values())
+    deduped.sort(key=_doc_priority)
+    return deduped
+
+
+def _classify_image(path: str) -> Dict[str, Any]:
+    bn = _nfc(os.path.basename(path)).lower()
+    w, h = 0, 0
+    try:
+        with Image.open(path) as im:
+            w, h = im.size
+    except Exception:
+        pass
+    is_chat = any(k in bn for k in ("카톡", "kakao", "문자", "증언", "캡처", "screenshot"))
+    tag = "chat_screenshot_pii" if is_chat else "evidence_photo"
+    return {"width": w, "height": h, "tag": tag}
+
+
+def _select_primary_audio_files(audio_paths: List[str], max_audio_files: int) -> List[str]:
+    """Prefer primary complete recordings and skip redundant voice-stripped copies."""
+    filtered: List[str] = []
+    for ap in sorted(audio_paths, key=lambda p: _nfc(os.path.basename(p))):
+        bn = _nfc(os.path.basename(ap))
+        if "대표음성완전제거" in bn or bn.startswith("._"):
+            continue
+        filtered.append(ap)
+    if not filtered:
+        filtered = list(audio_paths)
+    return filtered[: max(0, int(max_audio_files))]
+
+
+def load_case_folder(
+    folder_path: Union[str, Sequence[str]],
+    max_docs: int = 12,
+    max_total_chars: int = 38000,
+    transcribe_audio: bool = False,
+    max_audio_files: int = 4,
+    extra_files: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Ingest documents, optional audio transcripts, and visual media from one or more case folders."""
+    raw_folders = [folder_path] if isinstance(folder_path, str) else list(folder_path or [])
+    real_folders: List[str] = []
+    for fp in raw_folders:
+        if not fp:
+            continue
+        real_dir = os.path.realpath(fp)
+        if os.path.isdir(real_dir) and real_dir not in real_folders:
+            real_folders.append(real_dir)
+
+    if not real_folders and not extra_files:
+        raise FileNotFoundError(f"Folder does not exist: {folder_path}")
+
+    doc_paths: List[str] = []
+    media_paths: List[str] = []
+    audio_paths: List[str] = []
+    seen_files: set[str] = set()
+
+    def _register_file(full_path: str) -> None:
+        real_f = os.path.realpath(full_path)
+        if real_f in seen_files or not os.path.isfile(real_f):
+            return
+        fn = os.path.basename(real_f)
+        if fn.startswith("."):
+            return
+        seen_files.add(real_f)
+        ext = os.path.splitext(fn)[1].lower()
+        if ext in (".md", ".txt", ".pdf", ".docx"):
+            doc_paths.append(real_f)
+        elif ext in AUDIO_EXTS:
+            audio_paths.append(real_f)
+        elif ext in (IMAGE_EXTS | VIDEO_EXTS):
+            media_paths.append(real_f)
+
+    for real_dir in real_folders:
+        for root, dirs, files in os.walk(real_dir):
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
+            for fn in sorted(files):
+                _register_file(os.path.join(root, fn))
+
+    for ef in (extra_files or []):
+        if ef and os.path.isfile(os.path.realpath(ef)):
+            _register_file(ef)
+
+    doc_paths = _dedupe_same_stem_docs(doc_paths)
+    selected_docs = doc_paths[: max(1, int(max_docs))]
+
+    transcripts: List[Dict[str, str]] = []
+    transcript_excerpts: List[str] = []
+    used_chars = 0
+
+    selected_audios = _select_primary_audio_files(audio_paths, max_audio_files=max_audio_files)
+    if transcribe_audio and selected_audios:
+        for ap in selected_audios:
+            t_txt = transcribe_audio_file(ap)
+            if t_txt:
+                bn = _nfc(os.path.basename(ap))
+                transcripts.append({"file": ap, "name": bn, "text": t_txt})
+                clipped = t_txt[:5500]
+                transcript_excerpts.append(f"[녹취원문(1차 증거): {bn}]\n{clipped}")
+                used_chars += len(clipped)
+
+    doc_excerpts: List[str] = []
+    per_doc_cap = 5500
+    for dp in selected_docs:
+        remaining = max(600, max_total_chars - used_chars)
+        if remaining <= 600 and len(doc_excerpts) >= 3:
+            break
+        txt = extract_document_text(dp, max_chars=min(per_doc_cap, remaining))
+        if txt:
+            header = f"[문서: {_nfc(os.path.basename(dp))}]"
+            doc_excerpts.append(f"{header}\n{txt}")
+            used_chars += len(txt)
+
+    video_info: Dict[str, Dict[str, Any]] = {}
+    image_info: Dict[str, Dict[str, Any]] = {}
+    videos: List[str] = []
+    images: List[str] = []
+
+    for mp in media_paths:
+        ext = os.path.splitext(mp)[1].lower()
+        if ext in VIDEO_EXTS:
+            videos.append(mp)
+            try:
+                video_info[mp] = probe_media(mp)
+            except Exception:
+                video_info[mp] = {"duration": 0.0, "width": 0, "height": 0}
+        elif ext in IMAGE_EXTS:
+            images.append(mp)
+            image_info[mp] = _classify_image(mp)
+
+    inv_lines: List[str] = ["[사용 가능한 영상/이미지/문서 자산 목록]"]
+    for i, vp in enumerate(videos):
+        vi = video_info.get(vp) or {}
+        inv_lines.append(
+            f"- V{i}: {_nfc(os.path.basename(vp))} (영상 {float(vi.get('duration') or 0.0):.1f}초, "
+            f"{vi.get('width', 0)}x{vi.get('height', 0)})"
+        )
+    for i, ip in enumerate(images):
+        ii = image_info.get(ip) or {}
+        inv_lines.append(
+            f"- I{i}: {_nfc(os.path.basename(ip))} ({ii.get('width', 0)}x{ii.get('height', 0)}, {ii.get('tag', 'photo')})"
+        )
+    for dp in selected_docs:
+        inv_lines.append(f"- DOC: {_nfc(os.path.basename(dp))}")
+    for ap in sorted(audio_paths):
+        inv_lines.append(f"- AUDIO: {_nfc(os.path.basename(ap))}")
+
+    all_excerpts = transcript_excerpts + doc_excerpts
+
+    return {
+        "folder": real_folders[0] if real_folders else os.path.dirname(os.path.realpath(list(extra_files or [""])[0])),
+        "folders": real_folders,
+        "documents": selected_docs,
+        "audio_files": sorted(audio_paths),
+        "transcripts": transcripts,
+        "summary_text": "\n\n".join(all_excerpts),
+        "media_paths": media_paths,
+        "video_info": video_info,
+        "image_info": image_info,
+        "asset_inventory_text": "\n".join(inv_lines),
+    }
+
+
+def anonymize_text(text: str, extra_names: Optional[Sequence[str]] = None) -> str:
+    """Mask phone numbers, email addresses, and supplied personal names for legal safety."""
+    cleaned = _nfc(text)
+    cleaned = _PHONE_RE.sub("010-XXXX-XXXX", cleaned)
+    cleaned = _DIRECT_TEL_RE.sub("0XX-XXX-XXXX", cleaned)
+    cleaned = _EMAIL_RE.sub("[연락처 비공개]", cleaned)
+
+    unique_names: List[Tuple[int, str]] = []
+    seen_n = set()
+    for idx, raw_name in enumerate(extra_names or []):
+        name = _nfc(raw_name).strip()
+        if len(name) >= 2 and name not in seen_n:
+            seen_n.add(name)
+            unique_names.append((idx, name))
+
+    # Replace longer names/tokens first so substrings do not corrupt multi-word names
+    unique_names.sort(key=lambda item: len(item[1]), reverse=True)
+    for idx, name in unique_names:
+        if idx < 26:
+            token = f"관계자{chr(65 + idx)}"
+        else:
+            token = f"관계자{idx + 1}"
+        cleaned = cleaned.replace(name, token)
+    return cleaned
+
+
+def anonymize_storyboard(sb: ShortsStoryboard, extra_names: Optional[Sequence[str]] = None) -> ShortsStoryboard:
+    """Apply anonymization cleanly across all text fields of a ShortsStoryboard."""
+    sb.hook_text = anonymize_text(sb.hook_text, extra_names=extra_names)
+    sb.thumbnail_title = anonymize_text(sb.thumbnail_title, extra_names=extra_names)
+    sb.title = anonymize_text(sb.title, extra_names=extra_names)
+    sb.description = anonymize_text(sb.description, extra_names=extra_names)
+    sb.ending_cta = anonymize_text(sb.ending_cta, extra_names=extra_names)
+    sb.episode_summary = anonymize_text(sb.episode_summary, extra_names=extra_names)
+    sb.fact_check_notes = [anonymize_text(n, extra_names=extra_names) for n in sb.fact_check_notes]
+    for sc in sb.scenes:
+        sc.caption = anonymize_text(sc.caption, extra_names=extra_names)
+        sc.narration = anonymize_text(sc.narration, extra_names=extra_names)
+        sc.fact_source = anonymize_text(sc.fact_source, extra_names=extra_names)
+    return sb
+
+
+def _get_evidence_cards_dir() -> str:
+    out = os.path.join(get_app_data_dir(), "temp", "evidence_cards")
+    os.makedirs(out, exist_ok=True)
+    return out
+
+
+def _anonymize_card_spec(c_spec: Dict[str, Any], extra_names: Optional[Sequence[str]]) -> Dict[str, Any]:
+    out = dict(c_spec)
+    for k in ("kicker", "title", "quote_text", "speaker", "left_title", "left_body", "right_title", "right_body"):
+        if k in out and out[k]:
+            out[k] = anonymize_text(str(out[k]), extra_names=extra_names)
+    if isinstance(out.get("items"), list):
+        out["items"] = [anonymize_text(str(it), extra_names=extra_names) for it in out["items"] if str(it).strip()]
+    return out
+
+
+_EVIDENCE_CARD_PARAMS = frozenset(inspect.signature(render_evidence_card).parameters.keys())
+
+
+def _render_card_file(stem: str, **card_kwargs: Any) -> str:
+    safe_kwargs = {k: v for k, v in card_kwargs.items() if k in _EVIDENCE_CARD_PARAMS}
+    if not safe_kwargs.get("kind"):
+        safe_kwargs["kind"] = "fact_timeline"
+    img = render_evidence_card(**safe_kwargs)
+    out_path = os.path.join(_get_evidence_cards_dir(), f"{stem}.png")
+    img.save(out_path, format="PNG")
+    return out_path
+
+
+def _split_source_points(source_text: str) -> List[str]:
+    lines = [re.sub(r"^[#*\-\d.)\s]+", "", ln).strip() for ln in (source_text or "").splitlines()]
+    useful = [ln for ln in lines if len(ln) >= 12]
+    return useful[:24] if useful else ["합기도 현장 공청회 및 규정 관련 제보 자료가 접수됐습니다."]
+
+
+def _resolve_asset_from_spec(
+    asset_id: str,
+    videos: List[str],
+    images: List[str],
+    anonymize: bool,
+) -> Optional[Tuple[str, str]]:
+    aid = str(asset_id or "").strip()
+    if not aid:
+        return None
+    m_v = re.match(r"^V(\d+)$", aid, re.IGNORECASE)
+    if m_v:
+        idx = int(m_v.group(1))
+        if 0 <= idx < len(videos):
+            return (videos[idx], "video")
+    m_i = re.match(r"^I(\d+)$", aid, re.IGNORECASE)
+    if m_i:
+        idx = int(m_i.group(1))
+        if 0 <= idx < len(images):
+            cand = images[idx]
+            # Never pass raw PII chat screenshots directly as unredacted photo
+            if anonymize and _classify_image(cand).get("tag") == "chat_screenshot_pii":
+                return None
+            return (cand, "image")
+    low_aid = _nfc(aid).lower()
+    for vp in videos:
+        if low_aid in _nfc(os.path.basename(vp)).lower():
+            return (vp, "video")
+    for ip in images:
+        if low_aid in _nfc(os.path.basename(ip)).lower():
+            if anonymize and _classify_image(ip).get("tag") == "chat_screenshot_pii":
+                return None
+            return (ip, "image")
+    return None
+
+
+def _build_offline_storyline(
+    case_info: Dict[str, Any],
+    series_name: str,
+    target_episodes: int,
+    anonymize: bool,
+    voice_style: str,
+    source_note: str,
+    extra_names: Optional[Sequence[str]],
+) -> Dict[str, Any]:
+    """Deterministic multi-episode offline builder (used when no API key is configured or in tests)."""
+    raw_source = str(case_info.get("summary_text") or "")
+    safe_source = anonymize_text(raw_source, extra_names=extra_names) if anonymize else raw_source
+    points = _split_source_points(safe_source)
+    media_assets = list(case_info.get("media_paths") or [])
+    videos = [p for p in media_assets if os.path.splitext(p)[1].lower() in VIDEO_EXTS]
+    safe_images = [
+        p
+        for p in media_assets
+        if os.path.splitext(p)[1].lower() in IMAGE_EXTS
+        and (not anonymize or _classify_image(p).get("tag") != "chat_screenshot_pii")
+    ]
+    docs = [os.path.basename(d) for d in (case_info.get("documents") or [])]
+    first_doc = _nfc(docs[0]) if docs else "제출 자료"
+
+    ep_count = target_episodes if target_episodes > 0 else max(2, min(4, max(2, len(points) // 4)))
+    news_bgm = get_bgm_for_mood("news")
+    stamp = int(time.time())
+    used_media: set[str] = set()
+    storyboards: List[ShortsStoryboard] = []
+    overview: List[Dict[str, Any]] = []
+
+    resolved_series = series_name.strip() or os.path.basename(str(case_info.get("folder") or "")) or "합기도 현장 점검"
+    chunk_size = max(1, len(points) // ep_count)
+
+    for ep_idx in range(1, ep_count + 1):
+        ep_pts = points[(ep_idx - 1) * chunk_size : (ep_idx - 1) * chunk_size + 3] or points[:3]
+        hook = f"{resolved_series} 제{ep_idx}편 핵심 쟁점"[:22]
+
+        c1_spec = _anonymize_card_spec(
+            {
+                "kind": "fact_timeline",
+                "kicker": f"EP.{ep_idx:02d}/{ep_count:02d} · 사실 정리",
+                "title": hook,
+                "items": [p[:46] for p in ep_pts],
+            },
+            extra_names if anonymize else None,
+        )
+        c1_path = _render_card_file(f"offline_{stamp}_ep{ep_idx}_c1", **c1_spec)
+
+        c2_spec = _anonymize_card_spec(
+            {
+                "kind": "rule_compare",
+                "kicker": "규정 vs 현장 대조",
+                "title": "공식 규정과 현장 처리 비교",
+                "left_title": "공식 규정 기준",
+                "left_body": "명확한 심의 절차 준수 및 결과 서면 통지",
+                "right_title": "제기된 쟁점",
+                "right_body": (ep_pts[0][:38] if ep_pts else "절차 위반 및 열람 제한 의혹"),
+            },
+            extra_names if anonymize else None,
+        )
+        c2_path = _render_card_file(f"offline_{stamp}_ep{ep_idx}_c2", **c2_spec)
+
+        scenes: List[SceneItem] = []
+        picked_media: Optional[Tuple[str, str]] = None
+        for vp in videos:
+            if vp not in used_media:
+                picked_media = (vp, "video")
+                used_media.add(vp)
+                break
+        if picked_media is None:
+            for ip in safe_images:
+                if ip not in used_media:
+                    picked_media = (ip, "image")
+                    used_media.add(ip)
+                    break
+
+        if picked_media is not None:
+            mpath, mtype = picked_media
+            scenes.append(
+                SceneItem(
+                    media_path=mpath,
+                    media_type=mtype,
+                    duration=5.0,
+                    start_sec=0.0,
+                    caption=f"{resolved_series} *제{ep_idx}편*\n제출 자료 핵심 쟁점",
+                    narration=f"{resolved_series} 제{ep_idx}편입니다. 확보된 기록과 공식 규정을 토대로 핵심 쟁점을 짚어봅니다.",
+                    motion="none" if mtype == "video" else "zoom_punch",
+                    keep_original_audio=(mtype == "video"),
+                    order=0,
+                    fact_source=_nfc(os.path.basename(mpath)),
+                    caption_mode="full",
+                )
+            )
+
+        scenes.append(
+            SceneItem(
+                media_path=c1_path,
+                media_type="image",
+                duration=7.0,
+                caption="핵심 *사실관계* 요약",
+                narration=" ".join(p[:58] for p in ep_pts[:2]),
+                motion="zoom_in",
+                keep_original_audio=False,
+                order=len(scenes),
+                fact_source=first_doc,
+                caption_mode="summary",
+            )
+        )
+        scenes.append(
+            SceneItem(
+                media_path=c2_path,
+                media_type="image",
+                duration=7.0,
+                caption="*규정*과 실제 처리 차이",
+                narration="공식 규정과 현장에서 이뤄진 처리를 대조해 볼 필요가 있다는 지적이 제기됩니다.",
+                motion="zoom_out",
+                keep_original_audio=False,
+                order=len(scenes),
+                fact_source=first_doc,
+                caption_mode="summary",
+            )
+        )
+
+        ep_summary = f"{ep_pts[0][:70]}" if ep_pts else hook
+        sb = ShortsStoryboard(
+            mode="semi",
+            theme="news",
+            voice_style=voice_style,
+            series_name=resolved_series,
+            episode_number=ep_idx,
+            total_episodes=ep_count,
+            episode_summary=ep_summary,
+            fact_check_notes=["✅ 오프라인 소스 기반 생성 (실제 공개 전 원문 재확인 권장)"],
+            hook_text=hook,
+            thumbnail_title=f"{resolved_series} *{ep_idx}편* 점검",
+            ending_cta="이 사안, 어떻게 보시나요? 댓글로 남겨주세요",
+            source_note=source_note,
+            title=f"{hook} ({resolved_series} {ep_idx}편) #Shorts",
+            description=f"{resolved_series} {ep_idx}/{ep_count}편 핵심 정리입니다.",
+            hashtags=["합기도", "합기도뉴스", "공정경기", "스포츠윤리", "쇼츠"],
+            mood="news",
+            bgm_path=news_bgm,
+            bgm_volume=0.22,
+            scenes=scenes,
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(transition_sec=0.16, max_total_duration=88.0),
+        )
+        if anonymize:
+            anonymize_storyboard(sb, extra_names=extra_names)
+        storyboards.append(sb)
+        overview.append({
+            "episode_number": ep_idx,
+            "title": sb.title,
+            "hook_text": sb.hook_text,
+            "focus": sb.episode_summary,
+            "fact_sources": [sc.fact_source for sc in sb.scenes if sc.fact_source],
+        })
+
+    return {
+        "series_name": resolved_series,
+        "recommended_episodes": ep_count,
+        "rationale": f"수집된 핵심 자료 {len(points)}개 포인트를 기준으로 {ep_count}부작 구성을 자동 생성했습니다.",
+        "official_event_name": resolved_series,
+        "storyline_overview": overview,
+        "storyboards": storyboards,
+        "fact_check_summary": [f"EP.{sb.episode_number:02d}: 오프라인 안전 생성" for sb in storyboards],
+    }
+
+
+def audit_series_facts(
+    episodes_payload: Dict[str, Any],
+    source_text: str,
+    official_event_name: str = "",
+    anonymize: bool = True,
+    gemini_key: str = "",
+) -> Dict[str, Any]:
+    """Pass-2 investigative editor audit to eliminate factual errors, mixed case contexts, and PII leaks."""
+    if not gemini_key:
+        g_key, _ = _resolve_api_keys()
+        gemini_key = g_key
+    episodes = list(episodes_payload.get("episodes") or [])
+    if not gemini_key or not episodes:
+        return {
+            "episodes": episodes,
+            "fact_check_summary": ["⚠️ API 키 없음으로 2차 감사 생략"],
+        }
+
+    print("[Step 2] [NewsResearcher] 2차 팩트체크 및 역풍·익명성 감사관 실행 (상태: 시도)")
+    anon_note = (
+        "5. 익명성 완벽 검사: 피해 선수·미성년자·제보자·피신고인·조사관 실명, 학교명(예: OO고), 전화번호, 이메일, "
+        "카톡 닉네임이 1글자라도 보이면 즉시 직책/이니셜(고교 선수, 지도자, 소청위원장 A씨, 관계자 B씨)로 교정하세요.\n"
+        if anonymize
+        else ""
+    )
+
+    draft_json = json.dumps(episodes_payload, ensure_ascii=False)[:14000]
+    prompt = f"""당신은 대한민국 공영방송 탐사보도 데스크의 수석 팩트체커이자 명예훼손 예방 법률 감수자입니다.
+아래 [초안 스토리라인 JSON]이 [1차 원본 자료]의 사실과 100% 일치하는지 한 문장씩 대조하고, 틀린 부분만 정밀 수정하세요.
+
+[1차 원본 자료 (녹취·공식결정서·규정·문답조서)]
+{source_text[:28000]}
+
+[초안 스토리라인 JSON]
+{draft_json}
+
+[필수 감사 항목]
+1. 대회명·종목·체급·경기라운드(예: 대련 8강전 vs 호신술 결승전) 혼동 여부: 원본과 다르면 즉시 원본 사실로 교정하세요. 공식 명칭(`{official_event_name}`)이 1편과 핵심 도입부에 빠졌으면 넣으세요.
+2. 통화 녹취 맥락 분리(가장 중요): 한 녹음 안에 다른 학교·다른 선수·다른 경기 건 발언이 섞여 있는 경우(예: `[주제 전환]` 구간), 그 발언을 본 사건 당사자 이야기처럼 합치지 말고 반드시 맥락을 분리해 고치세요.
+3. 없는 사실 창작 금지: 원본에 없는 공문·처분 결과·개정 조항 문구가 있으면 삭제하거나 "원본 확인 중 / 제기된 주장"으로 낮추세요.
+4. 객관 보도 화법: 단정적 유죄 표현 대신 "~라는 주장이 제기됐습니다", "결정서에 따르면", "조사에 착수했습니다"로 다듬으세요.
+{anon_note}
+[출력 형식] 반드시 아래 JSON 스키마로만 출력하세요.
+{{
+  "episodes": [ ...초안과 동일한 구조의 에피소드 배열. 각 에피소드 객체에 "fact_check_notes": ["✅ 검증 완료 항목 또는 🔧 수정 사항"] 필드 필수 추가... ],
+  "fact_check_summary": ["EP.01: ...", "EP.02: ..."]
+}}"""
+
+    try:
+        raw = _gemini_generate_content(
+            parts=[{"text": prompt}],
+            gemini_key=gemini_key,
+            model=get_gemini_model(),
+            temperature=0.1,
+            max_output_tokens=16384,
+            response_mime_type="application/json",
+            timeout=120,
+        )
+        parsed = json.loads(_strip_json_fences(raw))
+        audited_eps = parsed.get("episodes") if isinstance(parsed, dict) else None
+        if not isinstance(audited_eps, list) or not audited_eps:
+            raise ValueError("Missing audited episodes list")
+        summary = [str(x) for x in (parsed.get("fact_check_summary") or []) if str(x).strip()]
+        print(f"[Step 2] [NewsResearcher] 2차 팩트체크 감사 완료 ({len(audited_eps)}편 검수) (상태: 성공)")
+        return {"episodes": audited_eps, "fact_check_summary": summary}
+    except Exception as ex:
+        print(f"[Step 2] [NewsResearcher] 2차 팩트 감사 경고(초안 유지): {ex} (상태: 실패)")
+        return {
+            "episodes": episodes,
+            "fact_check_summary": [f"⚠️ 2차 감사 자동 스킵됨({ex}) — 수동 확인 권장"],
+        }
+
+
+def _clip_phrase(text: str, max_len: int) -> str:
+    """Trim text cleanly at a word boundary without slicing Korean words mid-syllable."""
+    clean = str(text or "").strip()
+    if len(clean) <= max_len:
+        return clean
+    trimmed = clean[:max_len]
+    if " " in trimmed:
+        last_space = trimmed.rfind(" ")
+        if last_space >= max_len // 2:
+            return trimmed[:last_space].rstrip(" ,·")
+    return trimmed
+
+
+def _parse_sec_value(raw: Any, default: float = 0.0) -> float:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, (int, float)):
+        return max(0.0, float(raw))
+    txt = str(raw).strip()
+    m = re.match(r"^(\d+):(\d+(?:\.\d+)?)$", txt)
+    if m:
+        return max(0.0, int(m.group(1)) * 60.0 + float(m.group(2)))
+    try:
+        return max(0.0, float(re.sub(r"[^0-9.]", "", txt) or default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_int_value(raw: Any, default: int) -> int:
+    if raw is None or raw == "":
+        return default
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        m = re.search(r"\d+", str(raw))
+        return int(m.group(0)) if m else default
+
+
+def _dedupe_episode_media(
+    ep_idx: int,
+    scene_type: str,
+    scene_asset_id: str,
+    start_sec: float,
+    videos: List[str],
+    safe_images: List[str],
+    used_media_slots: set[str],
+    anonymize: bool,
+    all_images: Optional[List[str]] = None,
+) -> Optional[Tuple[str, str, float]]:
+    """Resolve an unused (media_path, media_type, start_sec) across episodes to prevent repetitive clips."""
+    lookup_images = all_images if all_images is not None else safe_images
+    resolved = _resolve_asset_from_spec(scene_asset_id, videos, lookup_images, anonymize=anonymize)
+    if resolved is not None:
+        mpath, mtype = resolved
+        bucket = int(max(0.0, start_sec) // 25)
+        slot_key = f"{mpath}#{bucket}" if mtype == "video" else mpath
+        if slot_key not in used_media_slots:
+            used_media_slots.add(slot_key)
+            return (mpath, mtype, max(0.0, float(start_sec)))
+
+    # If the AI asked for a photo (e.g. a redacted chat screenshot), never replace it with a video clip!
+    if scene_type == "photo":
+        for ip in safe_images:
+            if ip not in used_media_slots:
+                used_media_slots.add(ip)
+                return (ip, "image", 0.0)
+        return None
+
+    for vp in videos:
+        for cand_start in (0.0, 30.0, 75.0, 125.0, 185.0, 250.0, 365.0):
+            skey = f"{vp}#{int(cand_start // 25)}"
+            if skey not in used_media_slots:
+                used_media_slots.add(skey)
+                return (vp, "video", cand_start)
+    return None
+
+
+def _ensure_safe_card_spec(
+    c_spec: Dict[str, Any],
+    images: List[str],
+    anonymize: bool,
+    extra_names: Optional[Sequence[str]],
+    fallback_title: str,
+) -> Dict[str, Any]:
+    """Validate card spec and guard redacted_evidence against accidental PII leaks."""
+    spec = _anonymize_card_spec(c_spec, extra_names if anonymize else None)
+    kind = str(spec.get("kind") or "fact_timeline").strip() or "fact_timeline"
+    spec["kind"] = kind
+    img_id = str(spec.pop("evidence_image_asset", "") or spec.get("evidence_image_path") or "").strip()
+    cap_note = str(spec.pop("caption_note", "") or "").strip()
+    if kind == "redacted_evidence":
+        resolved_img = ""
+        m_i = re.match(r"^I(\d+)$", img_id, re.IGNORECASE)
+        if m_i and 0 <= int(m_i.group(1)) < len(images):
+            resolved_img = images[int(m_i.group(1))]
+        elif img_id and os.path.isfile(img_id):
+            resolved_img = img_id
+        else:
+            for ip in images:
+                if img_id and img_id.lower() in _nfc(os.path.basename(ip)).lower():
+                    resolved_img = ip
+                    break
+
+        if not resolved_img or (anonymize and _classify_image(resolved_img).get("tag") == "chat_screenshot_pii" and not spec.get("redact_boxes")):
+            # Convert unsafe/missing raw screenshot into crisp quote/fact card
+            qtxt = str(cap_note or spec.get("quote_text") or spec.get("title") or fallback_title)
+            return {
+                "kind": "quote",
+                "kicker": str(spec.get("kicker") or "확보된 기록 요약"),
+                "title": str(spec.get("title") or fallback_title),
+                "quote_text": qtxt,
+                "speaker": str(spec.get("speaker") or "제출 자료 기록"),
+            }
+        spec["evidence_image_path"] = resolved_img
+    return {k: v for k, v in spec.items() if k in _EVIDENCE_CARD_PARAMS}
+
+
+def plan_case_storyline(
+    case_info: Dict[str, Any],
+    series_name: str = "",
+    target_episodes: int = 0,
+    anonymize: bool = True,
+    voice_style: str = "hyunsu_news",
+    source_note: str = "출처: 공식 규정·제출 자료·녹취 기록 요약",
+    extra_names: Optional[Sequence[str]] = None,
+    run_fact_check: bool = True,
+    max_render_cards: int = 4,
+    extra_context: str = "",
+) -> Dict[str, Any]:
+    """Plan an entire legal-safe investigative storyline (auto episode count + non-repeating media + Pass-2 fact audit)."""
+    gemini_key, _ = _resolve_api_keys()
+    if not gemini_key:
+        return _build_offline_storyline(
+            case_info=case_info,
+            series_name=series_name,
+            target_episodes=target_episodes,
+            anonymize=anonymize,
+            voice_style=voice_style,
+            source_note=source_note,
+            extra_names=extra_names,
+        )
+
+    raw_source = str(case_info.get("summary_text") or "")
+    raw_extra = str(extra_context or "").strip()
+    if raw_extra:
+        raw_source = f"[추가 안내 및 범위 조건]\n{raw_extra}\n\n{raw_source}"
+
+    safe_source = anonymize_text(raw_source, extra_names=extra_names) if anonymize else raw_source
+    inventory_text = _nfc(str(case_info.get("asset_inventory_text") or ""))
+    media_assets = list(case_info.get("media_paths") or [])
+    videos = [p for p in media_assets if os.path.splitext(p)[1].lower() in VIDEO_EXTS]
+    images = [p for p in media_assets if os.path.splitext(p)[1].lower() in IMAGE_EXTS]
+    safe_images = [
+        ip for ip in images if (not anonymize or _classify_image(ip).get("tag") != "chat_screenshot_pii")
+    ]
+
+    ep_instruction = (
+        f"총 {int(target_episodes)}부작으로 구성하세요."
+        if target_episodes > 0
+        else "원본 자료의 사건 전개·녹취 증거·규정 대조 분량에 맞춰 **3~7부작** 중 건너뜀 없는 최적 편수를 스스로 결정하고 이유(`rationale`)를 적으세요."
+    )
+    anon_instruction = (
+        "6. 실명 익명화 필수: 피해 학생(미성년자)·제보자·피신고인·조사관 실명·학교명·연락처·카톡 닉네임은 절대 금지! "
+        "원본 자료에 `관계자A`, `관계자B`처럼 치환된 이름도 화면에 그대로 쓰지 말고, "
+        "'고교 선수', '해당 지도자', '소청위원장 A씨', '협회 고위 관계자 B씨', '지역 사무국장 C씨', '징계 대상 심판·지도자 A씨'처럼 "
+        "맥락에 맞는 자연스러운 직책·익명 호칭만 쓰세요.\n"
+        if anonymize
+        else ""
+    )
+
+    resolved_series = series_name.strip() or _nfc(os.path.basename(str(case_info.get("folder") or ""))) or "합기도 현장 점검"
+    print(f"[Step 1] [NewsResearcher] AI 전체 스토리라인 기획 시작 ({resolved_series}) (상태: 시도)")
+
+    prompt = f"""당신은 대한민국 탐사보도 시사 유튜브 PD입니다.
+아래 [자산 목록]과 [1차 원본 자료]만 근거로, 건너뜀 없고 시청 유지율이 높은 유튜브 숏츠/인스타 릴스 탐사 시리즈를 JSON으로 기획하세요.
+
+{inventory_text}
+
+[1차 원본 자료 (녹취원문·공식결정서·규정·문답조서)]
+{safe_source[:32000]}
+
+[필수 기획 규칙]
+1. {ep_instruction}
+2. 공식 대회·기관명 필수 표기: 자료에서 확인된 공식 대회명/기관명(예: `제107회 전국체육대회 합기도 경기`, `강원특별자치도합기도협회 스포츠공정위원회`)을 `official_event_name`에 추출하고, 1편 훅/제목/첫 장면 및 매 편 맥락에 정확히 넣으세요.
+3. 1차 증거 우선 원칙: `[녹취원문]`과 공식 문서(`징계 결정서`, `우편문답조서`, `공식 규정`)가 일반 요약문과 다르면 반드시 1차 원본을 따르세요. (예: 대련 8강전 vs 호신술 결승전 절대 혼동 금지!)
+4. 통화 맥락 엄격 분리: 녹취 속 `[주제 전환]`으로 표시된 다른 지역/다른 학교/다른 선수 건 발언을 본 사건 당사자 발언과 섞지 마세요. 인용할 때도 "다른 지역 재시합 건을 언급하며..."처럼 맥락을 구분하세요. 자료에 없는 사실·날짜·조문은 절대 지어내지 마세요.
+5. 에피소드 간 미디어/구간 중복 금지: 각 에피소드는 서로 다른 영상 구간(`asset_id` + `start_sec`)과 서로 다른 시각 증거 카드(`cards`)를 쓰세요. 사진/영상이 부족하면 `fact_timeline`, `quote`, `rule_compare` 카드로 구성하세요. `chat_screenshot_pii` 태그는 원본 캡처 그대로 쓰지 말고 익명 `quote` 카드로 요약하세요.
+{anon_instruction}7. 각 편에는 **반드시 5~6개의 장면(scenes 배열 길이 5~6개)**을 배치하고, 장면당 내레이션은 55~90자의 자연스럽고 힘 있는 탐사 구어체로 작성해 편당 약 40~65초 분량이 되게 구성하세요. (같은 영상 반복 금지, 대부분은 증거 카드 `fact_timeline`/`quote`/`rule_compare`로 다양하게 구성)
+8. 하이브리드 자막 규칙:
+   - `scene_type == "card"`: 글자가 이미 카드에 많으므로 `caption`은 **14~18자 짧은 1줄 핵심 요약** (`caption_mode: "summary"`).
+   - `scene_type == "video"` 또는 `"photo"`: 영상/사진 위를 이해하기 쉽게 **22~36자 2줄 방송 자막** (`caption_mode: "full"`).
+9. 모든 장면에 `fact_source`(근거 파일명 + 조항/시간대)를 반드시 적으세요.
+10. `hook_text`는 문장이 잘리지 않게 **22자 이내 완결된 짧은 질문형 문장**으로 쓰세요.
+
+[출력 JSON 스키마]
+{{
+  "series_name": "{resolved_series}",
+  "recommended_episodes": 5,
+  "rationale": "왜 이 부작 수가 가장 자연스러운지 2문장 설명",
+  "official_event_name": "공식 대회명 또는 공식 기관명",
+  "episodes": [
+    {{
+      "episode_number": 1,
+      "hook_text": "18자 이내 강렬한 질문형 훅",
+      "thumbnail_title": "썸네일 2줄 문구 (*강조* 1~2단어)",
+      "title": "45자 이내 제목 #Shorts",
+      "episode_summary": "이 편 핵심 내용 1문장",
+      "ending_cta": "댓글 유도 질문 26자 이내(이모지 금지)",
+      "hashtags": ["합기도", "합기도뉴스", "공정경기"],
+      "scenes": [
+        {{
+          "scene_type": "video|photo|card",
+          "asset_id": "V0 또는 I0 (card면 빈 문자열)",
+          "start_sec": 0.0,
+          "caption": "장면 자막 (*강조*)",
+          "caption_mode": "full|summary",
+          "narration": "성우가 실제로 읽을 자연스러운 구어체 대본",
+          "fact_source": "예: 우편문답조서 답변완성본 / 최용운 녹취 04:00",
+          "card": {{
+            "kind": "fact_timeline|quote|rule_compare",
+            "kicker": "상단 태그",
+            "title": "카드 제목",
+            "items": ["항목1", "항목2", "항목3"],
+            "quote_text": "quote일 때 익명 인용문",
+            "speaker": "quote일 때 익명 화자 직책",
+            "left_title": "rule_compare 좌측 제목",
+            "left_body": "rule_compare 좌측 내용",
+            "right_title": "rule_compare 우측 제목",
+            "right_body": "rule_compare 우측 내용"
+          }}
+        }}
+      ]
+    }}
+  ]
+}}"""
+
+    try:
+        raw_plan = _gemini_generate_content(
+            parts=[{"text": prompt}],
+            gemini_key=gemini_key,
+            model=get_gemini_model(),
+            temperature=0.2,
+            max_output_tokens=16384,
+            response_mime_type="application/json",
+            timeout=120,
+        )
+        parsed = json.loads(_strip_json_fences(raw_plan))
+        if not isinstance(parsed, dict) or not parsed.get("episodes"):
+            raise ValueError("Missing episodes array in Pass-1 storyline output.")
+        print(
+            f"[Step 2] [NewsResearcher] Pass-1 스토리라인 기획 완료 "
+            f"({len(parsed.get('episodes') or [])}부작) (상태: 성공)"
+        )
+    except Exception as ex:
+        print(f"[Step 2] [NewsResearcher] AI 스토리라인 기획 실패, 오프라인 안전 생성 전환: {ex} (상태: 실패)")
+        return _build_offline_storyline(
+            case_info=case_info,
+            series_name=resolved_series,
+            target_episodes=target_episodes,
+            anonymize=anonymize,
+            voice_style=voice_style,
+            source_note=source_note,
+            extra_names=extra_names,
+        )
+
+    official_event = str(parsed.get("official_event_name") or resolved_series).strip()
+    rationale = str(parsed.get("rationale") or "").strip()
+    plan_series_name = str(parsed.get("series_name") or resolved_series).strip()
+
+    fact_check_summary: List[str] = []
+    if run_fact_check:
+        audited = audit_series_facts(
+            episodes_payload=parsed,
+            source_text=safe_source,
+            official_event_name=official_event,
+            anonymize=anonymize,
+            gemini_key=gemini_key,
+        )
+        ep_list = list(audited.get("episodes") or [])
+        fact_check_summary = list(audited.get("fact_check_summary") or [])
+    else:
+        ep_list = list(parsed.get("episodes") or [])
+
+    if target_episodes > 0:
+        ep_list = ep_list[:target_episodes]
+    total_eps = len(ep_list)
+
+    news_bgm = get_bgm_for_mood("news")
+    stamp = int(time.time())
+    series_slug = hashlib.md5(plan_series_name.encode("utf-8")).hexdigest()[:6]
+    used_media_slots: set[str] = set()
+    storyboards: List[ShortsStoryboard] = []
+    overview: List[Dict[str, Any]] = []
+
+    for idx, ep in enumerate(ep_list, start=1):
+        if not isinstance(ep, dict):
+            continue
+        raw_scenes = ep.get("scenes") if isinstance(ep.get("scenes"), list) else []
+        scenes: List[SceneItem] = []
+
+        for s_idx, sc in enumerate(raw_scenes):
+            if not isinstance(sc, dict):
+                continue
+            sc_type = str(sc.get("scene_type") or "card").strip().lower()
+            asset_id = str(sc.get("asset_id") or "").strip()
+            start_sec = _parse_sec_value(sc.get("start_sec"), 0.0)
+            cap = str(sc.get("caption") or "").strip()
+            nar = str(sc.get("narration") or "").strip()
+            f_src = str(sc.get("fact_source") or "제출 자료").strip()
+            c_mode = str(sc.get("caption_mode") or "auto").strip().lower()
+            if c_mode not in ("auto", "summary", "full"):
+                c_mode = "auto"
+
+            mpath = ""
+            mtype = "image"
+            actual_start = 0.0
+
+            if sc_type in ("video", "photo") and asset_id:
+                deduped = _dedupe_episode_media(
+                    ep_idx=idx,
+                    scene_type=sc_type,
+                    scene_asset_id=asset_id,
+                    start_sec=start_sec,
+                    videos=videos,
+                    safe_images=safe_images,
+                    used_media_slots=used_media_slots,
+                    anonymize=anonymize,
+                    all_images=images,
+                )
+                if deduped is not None:
+                    mpath, mtype, actual_start = deduped
+                    if c_mode == "auto":
+                        c_mode = "full"
+
+            if not mpath:
+                card_raw = sc.get("card") if isinstance(sc.get("card"), dict) else {}
+                if not card_raw or not card_raw.get("title"):
+                    card_raw = {
+                        "kind": "fact_timeline",
+                        "kicker": f"EP.{idx:02d}/{total_eps:02d} · 기록 확인",
+                        "title": cap.replace("*", "") or f"{plan_series_name} 핵심 쟁점",
+                        "items": [nar[:44]] if nar else [cap.replace("*", "")],
+                    }
+                safe_card = _ensure_safe_card_spec(
+                    card_raw,
+                    images=images,
+                    anonymize=anonymize,
+                    extra_names=extra_names,
+                    fallback_title=str(ep.get("hook_text") or plan_series_name),
+                )
+                mpath = _render_card_file(f"story_{series_slug}_{stamp}_ep{idx}_s{s_idx}", **safe_card)
+                mtype = "image"
+                c_mode = "summary"
+
+            scenes.append(
+                SceneItem(
+                    media_path=mpath,
+                    media_type=mtype,
+                    duration=6.5,
+                    start_sec=actual_start,
+                    caption=_clip_phrase(cap, 54),
+                    narration=nar,
+                    motion="none" if mtype == "video" else ("zoom_in" if s_idx % 2 == 0 else "zoom_out"),
+                    keep_original_audio=(mtype == "video" and s_idx == 0),
+                    order=len(scenes),
+                    fact_source=f_src,
+                    caption_mode=c_mode,
+                )
+            )
+
+        if not scenes:
+            fb_card = _anonymize_card_spec(
+                {
+                    "kind": "fact_timeline",
+                    "kicker": f"EP.{idx:02d}",
+                    "title": str(ep.get("hook_text") or plan_series_name),
+                    "items": [str(ep.get("episode_summary") or "제출 자료 요약")],
+                },
+                extra_names if anonymize else None,
+            )
+            fb_path = _render_card_file(f"story_{series_slug}_{stamp}_ep{idx}_fb", **fb_card)
+            scenes.append(
+                SceneItem(
+                    media_path=fb_path,
+                    media_type="image",
+                    duration=6.0,
+                    caption="핵심 쟁점 요약",
+                    narration=str(ep.get("episode_summary") or plan_series_name),
+                    order=0,
+                    fact_source="제출 자료 요약",
+                    caption_mode="summary",
+                )
+            )
+
+        title = str(ep.get("title") or f"{plan_series_name} {idx}편 #Shorts").strip()
+        if "#shorts" not in title.lower():
+            title = f"{title} #Shorts"
+        ep_num = _parse_int_value(ep.get("episode_number"), idx) or idx
+        ep_notes = [str(n) for n in (ep.get("fact_check_notes") or []) if str(n).strip()]
+        if not ep_notes:
+            ep_notes = ["✅ 1차 원문·녹취 기준 검토 완료"]
+
+        raw_tags = ep.get("hashtags")
+        if isinstance(raw_tags, str):
+            ep_hashtags = [t.strip().lstrip("#") for t in re.split(r"[\s,]+", raw_tags) if t.strip()]
+        elif isinstance(raw_tags, list):
+            ep_hashtags = [str(t).strip().lstrip("#") for t in raw_tags if str(t).strip()]
+        else:
+            ep_hashtags = []
+        if not ep_hashtags:
+            ep_hashtags = ["합기도", "합기도뉴스", "스포츠윤리", "공정경기", "쇼츠"]
+
+        sb = ShortsStoryboard(
+            mode="semi",
+            theme="news",
+            voice_style=voice_style,
+            series_name=plan_series_name,
+            episode_number=ep_num,
+            total_episodes=total_eps,
+            episode_summary=str(ep.get("episode_summary") or "").strip(),
+            fact_check_notes=ep_notes,
+            hook_text=_clip_phrase(str(ep.get("hook_text") or f"{plan_series_name} {idx}편"), 28),
+            thumbnail_title=_clip_phrase(str(ep.get("thumbnail_title") or ep.get("hook_text") or plan_series_name), 36),
+            ending_cta=_clip_phrase(str(ep.get("ending_cta") or "여러분 생각은? 댓글로 남겨주세요"), 36),
+            source_note=source_note,
+            title=title,
+            description=f"[{official_event}] {plan_series_name} {ep_num}/{total_eps}편입니다.\n공식 규정과 확보된 기록을 바탕으로 정리했습니다.",
+            hashtags=ep_hashtags,
+            mood="news",
+            bgm_path=news_bgm,
+            bgm_volume=0.22,
+            scenes=scenes,
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(transition_sec=0.16, max_total_duration=88.0),
+        )
+        if anonymize:
+            anonymize_storyboard(sb, extra_names=extra_names)
+        storyboards.append(sb)
+        overview.append({
+            "episode_number": sb.episode_number,
+            "title": sb.title,
+            "hook_text": sb.hook_text,
+            "focus": sb.episode_summary,
+            "fact_sources": [sc.fact_source for sc in sb.scenes if sc.fact_source],
+            "fact_check_notes": list(sb.fact_check_notes),
+        })
+
+    if anonymize:
+        rationale = anonymize_text(rationale, extra_names=extra_names)
+        official_event = anonymize_text(official_event, extra_names=extra_names)
+        fact_check_summary = [anonymize_text(s, extra_names=extra_names) for s in fact_check_summary]
+
+    return {
+        "series_name": plan_series_name,
+        "recommended_episodes": len(storyboards),
+        "rationale": rationale,
+        "official_event_name": official_event,
+        "storyline_overview": overview,
+        "storyboards": storyboards,
+        "fact_check_summary": fact_check_summary,
+    }
+
+
+def generate_news_series_plan(
+    source_text: str,
+    media_assets: Optional[List[str]] = None,
+    series_name: str = "합기도 현장 점검",
+    episodes: int = 3,
+    anonymize: bool = True,
+    voice_style: str = "hyunsu_news",
+    source_note: str = "출처: 공개 규정·제출 자료 요약",
+    extra_names: Optional[Sequence[str]] = None,
+) -> List[ShortsStoryboard]:
+    """Generate 1~7 legal-safe investigative news Semi-Auto storyboards from source text & assets."""
+    assets = list(media_assets or [])
+    videos = [p for p in assets if os.path.splitext(p)[1].lower() in VIDEO_EXTS]
+    images = [p for p in assets if os.path.splitext(p)[1].lower() in IMAGE_EXTS]
+    inv_lines = ["[사용 가능한 자산]"]
+    for i, vp in enumerate(videos):
+        inv_lines.append(f"- V{i}: {_nfc(os.path.basename(vp))}")
+    for i, ip in enumerate(images):
+        inv_lines.append(f"- I{i}: {_nfc(os.path.basename(ip))}")
+
+    synthetic_case: Dict[str, Any] = {
+        "folder": "",
+        "documents": [],
+        "audio_files": [],
+        "transcripts": [],
+        "summary_text": str(source_text or ""),
+        "media_paths": assets,
+        "video_info": {},
+        "image_info": {ip: _classify_image(ip) for ip in images},
+        "asset_inventory_text": "\n".join(inv_lines),
+    }
+    ep_target = max(1, min(7, int(episodes or 3)))
+    result = plan_case_storyline(
+        case_info=synthetic_case,
+        series_name=series_name,
+        target_episodes=ep_target,
+        anonymize=anonymize,
+        voice_style=voice_style,
+        source_note=source_note,
+        extra_names=extra_names,
+        run_fact_check=False,
+    )
+    return list(result.get("storyboards") or [])

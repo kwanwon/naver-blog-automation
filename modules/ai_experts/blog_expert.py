@@ -23,6 +23,112 @@ import random
 
 logger = logging.getLogger(__name__)
 
+_HOME_TIP_DOMAIN_CLUSTERS = (
+    (
+        ("대련", "반응", "민첩", "균형", "밸런스", "낙법", "발차기", "코어", "중심", "하체", "순발력"),
+        ("T자 밸런스 버티기", "암 워킹", "깊은 복식 호흡", "벽 스쿼트 버티기", "발목 포인/플렉스", "뒤꿈치 들기", "버드독 스트레칭", "데드버그 훈련"),
+    ),
+    (
+        ("거북목", "목", "어깨", "자세", "척추", "구부정", "등", "스마트폰", "공부", "책상", "라운드"),
+        ("벽 슬라이드", "목 및 승모근 스트레칭", "수건 목 스트레칭", "견갑골 조이기", "의자 앉아 상체 비틀기", "눈 8자 굴리기"),
+    ),
+    (
+        ("유연성", "골반", "다리", "키성장", "성장판", "스트레칭", "허리", "고관절", "종아리"),
+        ("개구리 자세", "와이퍼 자세", "사이드 런지 스트레칭", "벽 짚고 종아리 늘리기", "골반 걷기", "무릎 가슴으로 당기기"),
+    ),
+    (
+        ("집중", "감정", "스트레스", "호흡", "수면", "인성", "침착", "긴장", "뇌", "피로", "눈"),
+        ("깊은 복식 호흡", "눈 8자 굴리기", "두통 완화 뒷목 지압", "L자 다리 올리기"),
+    ),
+    (
+        ("줄넘기", "손목", "팔", "체력", "지구력", "심폐"),
+        ("뒤꿈치 들기", "발목 포인/플렉스", "손목 굴곡근 스트레칭", "수건 이용한 어깨 회전", "사이드 벤드 측면 늘리기"),
+    ),
+)
+
+
+def _select_topic_matched_home_tip(topic: str, home_tips: list, state_file: str) -> dict:
+    """Select the 1-minute home tip best aligned with the blog topic while avoiding recent repeats."""
+    import os
+
+    if not home_tips:
+        return {"name": "깊은 복식 호흡", "desc": "편안히 앉아 호흡을 가다듬는 1분 루틴"}
+
+    tip_index = 0
+    recent_tips: list = []
+    try:
+        if state_file and os.path.exists(state_file):
+            with open(state_file, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                tip_index = int(saved.get("tip_index", 0) or 0)
+                raw_recent = saved.get("recent_tips")
+                if isinstance(raw_recent, list):
+                    recent_tips = [str(x) for x in raw_recent if str(x).strip()]
+    except Exception:
+        pass
+
+    clean_topic = str(topic or "").strip()
+    topic_words = [w for w in re.findall(r"[가-힣A-Za-z0-9]{2,}", clean_topic)]
+
+    scored: list = []
+    for idx, tip in enumerate(home_tips):
+        name = str(tip.get("name") or "")
+        desc = str(tip.get("desc") or "")
+        haystack = f"{name} {desc}"
+        score = 0
+
+        for trigger_words, preferred_names in _HOME_TIP_DOMAIN_CLUSTERS:
+            if any(tw in clean_topic for tw in trigger_words):
+                for p_rank, pref in enumerate(preferred_names):
+                    if pref in name:
+                        score += 30 - p_rank
+                        break
+
+        for tw in topic_words:
+            if tw in haystack:
+                score += 2
+
+        scored.append((score, idx, tip))
+
+    positive = [row for row in scored if row[0] > 0]
+    if positive:
+        fresh = [row for row in positive if str(row[2].get("name") or "") not in recent_tips]
+        pool = fresh or positive
+        pool.sort(key=lambda row: (-row[0], row[1]))
+        selected_tip = pool[0][2]
+    else:
+        fresh_seq = [
+            home_tips[(tip_index + offset) % len(home_tips)]
+            for offset in range(len(home_tips))
+            if str(home_tips[(tip_index + offset) % len(home_tips)].get("name") or "") not in recent_tips
+        ]
+        selected_tip = fresh_seq[0] if fresh_seq else home_tips[tip_index % len(home_tips)]
+
+    sel_name = str(selected_tip.get("name") or "")
+    new_recent = [x for x in recent_tips if x != sel_name]
+    if sel_name:
+        new_recent.append(sel_name)
+    new_recent = new_recent[-5:]
+
+    try:
+        if state_file:
+            os.makedirs(os.path.dirname(state_file), exist_ok=True)
+            with open(state_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "tip_index": (tip_index + 1) % len(home_tips),
+                        "recent_tips": new_recent,
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+    except Exception:
+        pass
+
+    return selected_tip
+
+
 class BlogExpert(BaseAIExpert):
     def __init__(self, use_dummy=False):
         super().__init__(use_dummy)
@@ -248,31 +354,14 @@ class BlogExpert(BaseAIExpert):
                 {"name": "깊은 복식 호흡 (자율신경 안정 및 스트레스 해소)", "desc": "편안히 앉아 코로 숨을 깊게 들이마시며 배를 내밀고 입으로 길게 내뱉으며 자율신경을 안정시키고 마음을 이완하는 호흡법"}
             ]
             
-            # 홈케어 팁 순환 상태 관리 (파일 기반 글로벌 인덱스)
-            import os, json
+            # 홈케어 팁 주제-매칭 + 최근 중복 회피 상태 관리
+            import os
             from utils.path_utils import get_config_dir
-            
+
             state_file = os.path.join(get_config_dir(), 'home_care_state.json')
-            tip_index = 0
-            try:
-                if os.path.exists(state_file):
-                    with open(state_file, 'r', encoding='utf-8') as f:
-                        state = json.load(f)
-                        tip_index = state.get('tip_index', 0)
-            except Exception:
-                pass
-                
-            selected_tip = home_tips[tip_index % len(home_tips)]
-            
-            # 다음 팁 인덱스 저장
-            try:
-                os.makedirs(os.path.dirname(state_file), exist_ok=True)
-                with open(state_file, 'w', encoding='utf-8') as f:
-                    json.dump({'tip_index': (tip_index + 1) % len(home_tips)}, f)
-            except Exception:
-                pass
-            
-            print(f"✨ [BlogExpert] Sequential rotation active: Global Index {tip_index} (Selected tip: {selected_tip['name']})")
+            selected_tip = _select_topic_matched_home_tip(topic, home_tips, state_file)
+
+            print(f"✨ [BlogExpert] Topic-matched home tip active (Topic: {topic[:20]} -> Selected tip: {selected_tip['name']})")
             
             smart_spice_prompt += f"""\n\n[🏠 1분 홈 케어 팁 (Home Tip) - 다정한 연결 다리(Bridge) 및 팁 지침 ⭐⭐⭐⭐⭐]
 오늘 포스팅의 본문 마지막 마무리 문단 뒤에 독자가 집에서 1분 안에 손쉽게 실천할 수 있는 [1분 홈케어 팁]을 반드시 이어서 작성하십시오.

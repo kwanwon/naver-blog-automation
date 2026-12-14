@@ -199,12 +199,35 @@ def get_data_dir() -> str:
     return path
 
 def get_resource_path(relative_path: str) -> str:
-    """ReadOnly resources inside the bundle/project"""
-    try:
-        base_path = sys._MEIPASS
-    except Exception:
-        base_path = os.path.abspath(".")
-    return os.path.join(base_path, relative_path)
+    """Resolve read-only resources across macOS .app Resources, Windows onedir, PyInstaller _MEIPASS, and dev mode."""
+    rel = str(relative_path or "").lstrip("/\\")
+    candidates = []
+
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        if sys.platform == "darwin" and "Contents/MacOS" in exe_dir:
+            candidates.append(os.path.join(os.path.dirname(exe_dir), "Resources"))
+        candidates.append(exe_dir)
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            candidates.append(meipass)
+    else:
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        candidates.append(project_root)
+        candidates.append(os.path.abspath("."))
+
+    deduped = []
+    for base in candidates:
+        if base and base not in deduped:
+            deduped.append(base)
+
+    for base in deduped:
+        full = os.path.join(base, rel) if rel else base
+        if os.path.exists(full):
+            return full
+
+    primary = deduped[0] if deduped else os.path.abspath(".")
+    return os.path.join(primary, rel) if rel else primary
 
 def get_app_settings_path() -> str:
     """Returns the path to the main application settings file."""
