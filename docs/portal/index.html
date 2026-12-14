@@ -539,6 +539,42 @@
       color: var(--muted);
       margin-top: 2px;
     }
+    .shorts-script-box {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      font-size: 12px;
+    }
+    .shorts-script-box summary {
+      font-weight: 700;
+      color: #0f172a;
+      cursor: pointer;
+      outline: none;
+    }
+    .shorts-script-lines {
+      margin-top: 6px;
+      color: #334155;
+      line-height: 1.5;
+      white-space: pre-line;
+    }
+    .shorts-video-player {
+      width: 100%;
+      max-height: 440px;
+      border-radius: 12px;
+      background: #0f172a;
+      margin-top: 8px;
+    }
+    .shorts-privacy-select {
+      padding: 6px 8px;
+      border-radius: 8px;
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      font-size: 12px;
+      font-weight: 700;
+      color: #0f172a;
+    }
 
     .helper-note {
       font-size: 12px;
@@ -1332,8 +1368,10 @@
       if (effective === "retry_pending") return "🔄 보관 현장 사진 재시도";
       if (effective === "discard_pending") return "🗑️ 보관 현장 사진 삭제";
       if (effective === "approve_shorts_draft") return "🚀 승인 숏츠 SNS 업로드";
+      if (effective === "render_shorts_preview") return "🎬 숏츠 미리보기 영상 준비";
       if (effective === "dismiss_shorts_draft") return "🗑️ 숏츠 초안 삭제";
       if (effective === "generate_band_daily_shorts") return "🌙 오늘 밴드 하이라이트 숏츠 생성";
+      if (effective === "set_band_digest_hour") return "⏰ 밴드 자동 숏츠 시각 변경";
       if (effective === "instant_photo_post") {
         const plats = (payload && payload.platforms) ? payload.platforms.join(", ") : "블로그";
         const pCnt = (payload && payload.photo_count) ? Number(payload.photo_count) : 0;
@@ -1436,12 +1474,92 @@
       }).join("");
     }
 
-    function renderPendingShorts(drafts, poolCount, digestCreated) {
+    const shortsPreviewBlobs = {};
+
+    function revokeShortsPreviewBlob(draftId) {
+      if (shortsPreviewBlobs[draftId]) {
+        try { URL.revokeObjectURL(shortsPreviewBlobs[draftId]); } catch (e) {}
+        delete shortsPreviewBlobs[draftId];
+      }
+    }
+
+    async function loadShortsPreviewVideo(draftId, storagePath, btnEl) {
+      const slot = document.getElementById(`shortsPreviewSlot_${draftId}`);
+      if (!slot || !storagePath) return;
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = "⏳ 영상 불러오는 중...";
+      }
+      try {
+        const cfg = window.PORTAL_CONFIG || {};
+        const bucket = cfg.STORAGE_BUCKET || "portal-temp-photos";
+        const encoded = String(storagePath).split("/").map(encodeURIComponent).join("/");
+        const headers = {
+          "apikey": state.supaKey,
+          "Authorization": `Bearer ${state.supaKey}`
+        };
+        const urls = [
+          `${state.supaUrl}/storage/v1/object/authenticated/${bucket}/${encoded}`,
+          `${state.supaUrl}/storage/v1/object/${bucket}/${encoded}`
+        ];
+        let blob = null;
+        for (const u of urls) {
+          try {
+            const res = await fetchWithTimeout(u, { method: "GET", headers }, 60000);
+            if (res.ok) {
+              blob = await res.blob();
+              break;
+            }
+          } catch (e) {}
+        }
+        if (!blob || blob.size < 1024) {
+          throw new Error("미리보기 영상을 가져오지 못했습니다. [다시 만들기]를 눌러주세요.");
+        }
+        revokeShortsPreviewBlob(draftId);
+        const blobUrl = URL.createObjectURL(blob);
+        shortsPreviewBlobs[draftId] = blobUrl;
+        slot.innerHTML = `<video class="shorts-video-player" controls playsinline preload="metadata" src="${blobUrl}"></video>`;
+        const vid = slot.querySelector("video");
+        if (vid && vid.play) {
+          vid.play().catch(() => {});
+        }
+      } catch (err) {
+        showToast(err && err.message ? err.message : "미리보기 로드 오류");
+      } finally {
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = "▶️ 폰에서 영상 재생";
+        }
+      }
+    }
+
+    function sendSetBandDigestHour(valStr) {
+      const raw = String(valStr || "22");
+      if (raw === "off") {
+        return sendRemoteRpcCommand(
+          "run_idle_activity",
+          { action: "set_band_digest_hour", hour: 22, enabled: false },
+          "밴드 자동 숏츠 생성 끄기",
+          []
+        );
+      }
+      const hour = Math.max(18, Math.min(23, parseInt(raw, 10) || 22));
+      return sendRemoteRpcCommand(
+        "run_idle_activity",
+        { action: "set_band_digest_hour", hour, enabled: true },
+        `밴드 자동 숏츠 생성 시각 변경 (${hour}시)`,
+        []
+      );
+    }
+
+    function renderPendingShorts(drafts, poolCount, digestCreated, digestHour, digestEnabled) {
       if (!els.pendingShortsCard) return;
       const list = Array.isArray(drafts) ? drafts : [];
       const pCount = Number(poolCount || 0);
       const dCreated = Boolean(digestCreated);
-      const sig = `${JSON.stringify(list)}|${pCount}|${dCreated}`;
+      const effHour = Number(digestHour !== undefined && digestHour !== null ? digestHour : 22);
+      const effEnabled = digestEnabled !== undefined ? Boolean(digestEnabled) : true;
+      const sig = `${JSON.stringify(list)}|${pCount}|${dCreated}|${effHour}|${effEnabled}`;
       if (lastRender.pendingShortsSig === sig) return;
       lastRender.pendingShortsSig = sig;
 
@@ -1456,17 +1574,32 @@
       els.pendingShortsCard.classList.remove("hidden");
       els.pendingShortsBadge.textContent = `${list.length}건`;
       if (els.bandDailyPoolBar) {
+        const hourOpts = [
+          [18, "오후 6시"],
+          [19, "오후 7시"],
+          [20, "오후 8시"],
+          [21, "밤 9시"],
+          [22, "밤 10시"],
+          [23, "밤 11시"],
+        ];
+        const selectHtml = `
+          <select class="shorts-privacy-select" style="padding:3px 6px;font-size:11px;" onchange="sendSetBandDigestHour(this.value)">
+            ${hourOpts.map(([h, lbl]) => `<option value="${h}"${effEnabled && effHour === h ? " selected" : ""}>⏰ ${lbl} 자동생성</option>`).join("")}
+            <option value="off"${!effEnabled ? " selected" : ""}>⏸️ 자동생성 끄기</option>
+          </select>
+        `;
+        const hLabel = effHour <= 20 ? `오후 ${effHour - 12}시` : `밤 ${effHour - 12}시`;
         if (pCount > 0 && !dCreated) {
-          els.bandDailyPoolBar.innerHTML = `📸 오늘 오후 밴드 사진 ${pCount}개 대기 중 (밤 9시 자동 생성 · 또는 <button type="button" class="btn btn-sm" style="background:#0f766e;color:#fff;padding:4px 8px;font-size:11px;" onclick="sendGenerateBandShortsNow()">✨ 지금 바로 만들기</button>)`;
+          els.bandDailyPoolBar.innerHTML = `📸 오늘 오후 밴드 사진 ${pCount}개 대기 중 (${effEnabled ? `${hLabel} 자동 생성` : "수동 생성"} · ${selectHtml} <button type="button" class="btn btn-sm" style="background:#0f766e;color:#fff;padding:4px 8px;font-size:11px;" onclick="sendGenerateBandShortsNow()">✨ 지금 바로 만들기</button>)`;
         } else if (pCount > 0 && dCreated) {
-          els.bandDailyPoolBar.textContent = `✅ 오늘 밴드 하이라이트(${pCount}컷 기반) 초안 생성됨`;
+          els.bandDailyPoolBar.innerHTML = `✅ 오늘 밴드 하이라이트(${pCount}컷 기반) 초안 생성됨 · ${selectHtml}`;
         } else {
-          els.bandDailyPoolBar.textContent = "블로그 정보성 글·밴드 요약 초안을 여기서 바로 승인할 수 있어요.";
+          els.bandDailyPoolBar.innerHTML = `블로그 정보성 글·밴드 요약 초안을 확인 후 바로 업로드할 수 있어요. · ${selectHtml}`;
         }
       }
 
       if (!list.length) {
-        els.pendingShortsList.innerHTML = `<div class="helper-note" style="margin:0;">아직 생성된 숏츠 초안이 없습니다. 밤 9시에 자동 생성되거나 위 버튼으로 바로 만들 수 있어요.</div>`;
+        els.pendingShortsList.innerHTML = `<div class="helper-note" style="margin:0;">아직 생성된 숏츠 초안이 없습니다. 설정 시각에 자동 생성되거나 위 버튼으로 바로 만들 수 있어요.</div>`;
         return;
       }
 
@@ -1477,12 +1610,28 @@
         const title = escapeHtml(d.title || "라이온 숏츠 초안");
         const sc = Number(d.scene_count || 0);
         const err = d.last_error ? `<div class="cmd-msg" style="color:#b45309;">사유: ${escapeHtml(d.last_error)}</div>` : "";
+        const scriptLines = Array.isArray(d.script_lines) ? d.script_lines : [];
+        const scriptHtml = scriptLines.length
+          ? `<details class="shorts-script-box"><summary>📄 성우 대본 미리보기 (${scriptLines.length}장면)</summary><div class="shorts-script-lines">${scriptLines.map((ln) => escapeHtml(ln)).join("\n")}</div></details>`
+          : "";
+        const prevPath = String(d.preview_storage_path || "").trim();
+        const prevButtons = prevPath
+          ? `<button type="button" class="btn btn-sm" style="background:#0284c7;color:#fff;" data-shorts-action="play_preview" data-draft-id="${did}" data-storage-path="${escapeAttr(prevPath)}">▶️ 폰에서 영상 재생</button>
+             <button type="button" class="btn btn-sm" style="background:#e2e8f0;color:#334155;" data-shorts-action="render_preview" data-draft-id="${did}">🔄 미리보기 재생성</button>`
+          : `<button type="button" class="btn btn-sm" style="background:#0284c7;color:#fff;" data-shorts-action="render_preview" data-draft-id="${did}">🎬 미리보기 영상 만들기</button>`;
         return `
           <div class="pending-item" style="border-color:#99f6e4;">
             <div class="cmd-name">${srcBadge}${epTag} · ${title}</div>
             <div class="cmd-msg">장면 ${sc}컷 · 9:16 숏츠 (유튜브·인스타·페북 동시 게시)</div>
             ${err}
-            <div class="pending-actions">
+            ${scriptHtml}
+            <div id="shortsPreviewSlot_${did}"></div>
+            <div class="pending-actions" style="flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px;">
+              ${prevButtons}
+              <select class="shorts-privacy-select" data-shorts-privacy="${did}">
+                <option value="public" selected>🌍 유튜브 전체공개 (추천)</option>
+                <option value="unlisted">🔒 일부공개 (테스트)</option>
+              </select>
               <button type="button" class="btn btn-green btn-sm" data-shorts-action="approve" data-draft-id="${did}">🚀 승인 & SNS 업로드</button>
               <button type="button" class="btn btn-sm" style="background:#e2e8f0;color:#334155;" data-shorts-action="dismiss" data-draft-id="${did}">🗑️ 삭제</button>
             </div>
@@ -1667,7 +1816,7 @@
 
       syncExtraControlsUI(st);
       renderPendingPhotos(st.pending_photos);
-      renderPendingShorts(st.pending_shorts, st.band_daily_pool_count, st.band_digest_created);
+      renderPendingShorts(st.pending_shorts, st.band_daily_pool_count, st.band_digest_created, st.band_digest_hour, st.band_digest_enabled);
       renderPhotoQuota(st.monthly_photo_quota);
 
       const cmds = data.recent_commands || [];
@@ -1890,13 +2039,27 @@
       }
     }
 
-    function sendShortsDraftAction(action, draftId) {
+    function sendShortsDraftAction(action, draftId, btnEl) {
       if (!draftId) return;
+      if (action === "play_preview") {
+        const spath = btnEl && btnEl.dataset ? btnEl.dataset.storagePath : "";
+        return loadShortsPreviewVideo(draftId, spath, btnEl);
+      }
+      if (action === "render_preview") {
+        return sendRemoteRpcCommand(
+          "run_idle_activity",
+          { action: "render_shorts_preview", draft_id: draftId },
+          "폰 미리보기 영상 제작 (약 30~60초 소요)",
+          []
+        );
+      }
       if (action === "approve") {
+        const sel = document.querySelector(`[data-shorts-privacy="${CSS.escape(draftId)}"]`);
+        const privacy = sel ? String(sel.value || "public") : "public";
         return sendRemoteRpcCommand(
           "retry_pending",
-          { action: "approve_shorts_draft", draft_id: draftId },
-          "숏츠 승인 및 연결된 SNS 업로드",
+          { action: "approve_shorts_draft", draft_id: draftId, youtube_privacy: privacy },
+          `숏츠 승인 및 SNS 업로드 (${privacy === "public" ? "전체공개" : "일부공개"})`,
           []
         );
       }
@@ -2537,7 +2700,7 @@
         els.pendingShortsList.addEventListener("click", (e) => {
           const actBtn = e.target.closest("[data-shorts-action][data-draft-id]");
           if (!actBtn) return;
-          sendShortsDraftAction(actBtn.dataset.shortsAction, actBtn.dataset.draftId);
+          sendShortsDraftAction(actBtn.dataset.shortsAction, actBtn.dataset.draftId, actBtn);
         });
       }
 
@@ -2557,6 +2720,7 @@
               item.thumbUrl = null;
             }
           });
+          Object.keys(shortsPreviewBlobs).forEach(revokeShortsPreviewBlob);
         }
       });
 
