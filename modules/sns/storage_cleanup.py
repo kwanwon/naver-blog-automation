@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
 import time
 import unicodedata
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from utils.path_utils import get_app_data_dir
 
@@ -31,6 +32,116 @@ _SNS_TEMP_PREFIXES = (
 
 _DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DRAFT_STEM_RE = re.compile(r"^(draft_\d+_[0-9a-fA-F]+)(?:_|$)")
+_DRAFT_ID_HEX_RE = re.compile(r"^draft_\d+_([0-9a-fA-F]{6,})$")
+_NON_DRAFT_TS_RE = re.compile(r"_(?:\d{4}|\d{8})_\d{6}(?:_thumb|_plan)?$")
+_DATE_ONLY_SUFFIX_RE = re.compile(r"_\d{8}(?:_thumb|_plan)?$")
+_READABLE_DRAFT_PREFIXED_RE = re.compile(r"_d([0-9a-fA-F]{6,})(?:_thumb|_plan)?$")
+_READABLE_DRAFT_SUFFIX_RE = re.compile(r"_([0-9a-fA-F]{6,})(?:_thumb|_plan)?$")
+_WIN_RESERVED_STEMS = {
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+
+
+def _canonical_draft_token(draft_id: str) -> str:
+    """Return a deterministic lowercase hex token for any draft_id."""
+    clean = str(draft_id or "").strip()
+    if not clean:
+        return ""
+    m_hex = _DRAFT_ID_HEX_RE.match(clean)
+    if m_hex:
+        return m_hex.group(1).lower()
+    return hashlib.sha1(clean.encode("utf-8")).hexdigest()[:8]
+
+
+def _extract_draft_group_key(stem: str) -> str:
+    """Return a canonical draft group key shared by legacy draft_<ts>_<hex> and readable Korean *_d<hex> stems."""
+    clean = str(stem or "").strip()
+    if not clean:
+        return ""
+    m_leg = _DRAFT_STEM_RE.match(clean)
+    if m_leg:
+        base_id = m_leg.group(1)
+        m_hex = _DRAFT_ID_HEX_RE.match(base_id)
+        return m_hex.group(1).lower() if m_hex else base_id.lower()
+    if _NON_DRAFT_TS_RE.search(clean):
+        return ""
+    m_pref = _READABLE_DRAFT_PREFIXED_RE.search(clean)
+    if m_pref:
+        return m_pref.group(1).lower()
+    if _DATE_ONLY_SUFFIX_RE.search(clean):
+        return ""
+    m_suf = _READABLE_DRAFT_SUFFIX_RE.search(clean)
+    if m_suf:
+        return m_suf.group(1).lower()
+    return ""
+
+
+def build_readable_output_filename(
+    storyboard: Any = None,
+    draft_id: str = "",
+    title: str = "",
+    episode_number: int = 0,
+    total_episodes: int = 0,
+    fallback_ts: str = "",
+) -> str:
+    """Build an OS-safe, Finder-friendly Korean MP4 filename (e.g. '1부_아이_대련이_두뇌를_깨우는_a39bae.mp4')."""
+    raw_candidates = [
+        getattr(storyboard, "title", "") if storyboard is not None else "",
+        getattr(storyboard, "hook_text", "") if storyboard is not None else "",
+        getattr(storyboard, "series_name", "") if storyboard is not None else "",
+        title or "",
+    ]
+    chosen = ""
+    for cand in raw_candidates:
+        txt = unicodedata.normalize("NFC", str(cand or "")).strip()
+        if not txt:
+            continue
+        txt = re.sub(r"#(?:shorts|쇼츠|reels|릴스)\b", "", txt, flags=re.I)
+        txt = re.sub(r"[\(\[\{]\s*\d+\s*(?:/\s*\d+\s*)?부\s*[\)\]\}]", "", txt)
+        txt = re.sub(r"[*<>:\"/\\|?]+", " ", txt)
+        txt = re.sub(r"[^가-힣0-9A-Za-z()\s_-]+", " ", txt)
+        txt = re.sub(r"\(\s*\)", " ", txt)
+        txt = re.sub(r"\s+", " ", txt).strip(" _-")
+        if txt.count("(") != txt.count(")"):
+            txt = txt.replace("(", "").replace(")", "").strip(" _-")
+        if txt:
+            chosen = txt
+            break
+
+    ep_num = int(episode_number or (getattr(storyboard, "episode_number", 0) if storyboard is not None else 0) or 0)
+    if ep_num > 0 and chosen:
+        chosen = re.sub(rf"^{ep_num}\s*부[\s:·_-]*", "", chosen).strip(" _-")
+
+    # Trim on word boundary to <= 22 chars
+    words = [w for w in re.split(r"[\s_]+", chosen) if w]
+    slug_parts: List[str] = []
+    cur_len = 0
+    for w in words:
+        add_len = len(w) + (1 if slug_parts else 0)
+        if cur_len + add_len <= 22:
+            slug_parts.append(w)
+            cur_len += add_len
+        else:
+            break
+    slug = "_".join(slug_parts) if slug_parts else (chosen[:22].replace(" ", "_").strip("_-") or "라이온_숏츠")
+    slug = re.sub(r"_+", "_", slug).strip("._-") or "라이온_숏츠"
+
+    prefix = f"{ep_num}부_" if ep_num > 0 else ""
+
+    clean_did = str(draft_id or "").strip()
+    if clean_did:
+        tok = _canonical_draft_token(clean_did)
+        suffix = f"_d{tok}" if tok else ""
+    else:
+        ts_part = re.sub(r"[^0-9A-Za-z_-]+", "", str(fallback_ts or ""))[:20] or time.strftime("%m%d_%H%M%S")
+        suffix = f"_{ts_part}"
+
+    stem = f"{prefix}{slug}{suffix}".rstrip(". ")
+    if stem.upper() in _WIN_RESERVED_STEMS or slug.upper() in _WIN_RESERVED_STEMS and not prefix and not suffix:
+        stem = f"lion_{stem}"
+    return f"{stem}.mp4"
 
 
 def _norm_path(path: str) -> str:
@@ -86,9 +197,22 @@ def get_sns_storage_stats(app_data_dir: Optional[str] = None) -> Dict[str, Any]:
     }
 
 
+def _is_path_inside_dir(target_path: str, root_dir: str) -> bool:
+    """Return True strictly when target_path resolves inside root_dir (never equal to root_dir)."""
+    norm_root = _norm_path(root_dir)
+    norm_target = _norm_path(target_path)
+    if not norm_root or not norm_target or norm_target == norm_root:
+        return False
+    try:
+        return os.path.commonpath([norm_root, norm_target]) == norm_root
+    except ValueError:
+        return False
+
+
 def _collect_protected_targets(
     base_dir: str,
     queue_path: Optional[str] = None,
+    exclude_draft_id: str = "",
 ) -> Tuple[Set[str], Set[str]]:
     """Collect normalized file paths and daily-pool dirs referenced by active/failed Shorts drafts."""
     from modules.sns.blog_to_shorts import load_draft_queue
@@ -96,13 +220,16 @@ def _collect_protected_targets(
     protected_files: Set[str] = set()
     protected_dirs: Set[str] = set()
     norm_pool_root = _norm_path(os.path.join(base_dir, "sns_daily_pool"))
+    skip_did = str(exclude_draft_id or "").strip()
 
     for entry in load_draft_queue(queue_path=queue_path):
-        if entry.get("status") not in ("pending_approval", "failed"):
+        if entry.get("status") not in ("pending_approval", "scheduled", "publishing", "failed", "partial_failed"):
+            continue
+        if skip_did and str(entry.get("draft_id") or "").strip() == skip_did:
             continue
         for key in ("output_mp4", "thumbnail_path"):
             val = str(entry.get(key) or "").strip()
-            if val:
+            if val and os.path.isfile(val):
                 np = _norm_path(val)
                 if np:
                     protected_files.add(np)
@@ -199,24 +326,24 @@ def _cleanup_outputs_dir(
         norm_thumb = _norm_path(thumb_path)
 
         if norm_mp4 in protected_files:
-            m = _DRAFT_STEM_RE.match(stem)
-            if m:
-                seen_draft_prefixes.add(m.group(1))
+            d_key = _extract_draft_group_key(stem)
+            if d_key:
+                seen_draft_prefixes.add(d_key)
             continue
 
         should_delete = False
         age_days = _file_age_days(mp4_path, now_ts)
-        m = _DRAFT_STEM_RE.match(stem)
-        if aggressive and m:
-            d_prefix = m.group(1)
+        d_key = _extract_draft_group_key(stem)
+        if d_key:
             has_protected_same_draft = any(
-                os.path.basename(pf).startswith(f"{d_prefix}_") and pf.lower().endswith(".mp4")
+                pf.lower().endswith(".mp4")
+                and _extract_draft_group_key(os.path.splitext(os.path.basename(pf))[0]) == d_key
                 for pf in protected_files
             )
-            if has_protected_same_draft or d_prefix in seen_draft_prefixes:
+            if has_protected_same_draft or d_key in seen_draft_prefixes:
                 should_delete = True
             else:
-                seen_draft_prefixes.add(d_prefix)
+                seen_draft_prefixes.add(d_key)
 
         if not should_delete:
             if kept_non_protected >= max_non_protected:
@@ -228,10 +355,16 @@ def _cleanup_outputs_dir(
             dc, fb = _safe_remove_file(mp4_path)
             deleted_files += dc
             freed_bytes += fb
-            if os.path.isfile(thumb_path) and norm_thumb not in protected_files:
-                dc2, fb2 = _safe_remove_file(thumb_path)
-                deleted_files += dc2
-                freed_bytes += fb2
+            if dc > 0:
+                if os.path.isfile(thumb_path) and norm_thumb not in protected_files:
+                    dc2, fb2 = _safe_remove_file(thumb_path)
+                    deleted_files += dc2
+                    freed_bytes += fb2
+                plan_path = os.path.join(outputs_dir, f"{stem}_plan.json")
+                if os.path.isfile(plan_path) and _norm_path(plan_path) not in protected_files:
+                    dc3, fb3 = _safe_remove_file(plan_path)
+                    deleted_files += dc3
+                    freed_bytes += fb3
         else:
             kept_non_protected += 1
 
@@ -386,6 +519,7 @@ def cleanup_sns_storage(
     daily_pool_keep_days: int = 3,
     cache_keep_days: int = 7,
     aggressive: bool = False,
+    keep_paths: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Safely prune stale SNS outputs/temp/caches while strictly protecting active drafts and source photos."""
     base = os.path.abspath(app_data_dir) if app_data_dir else get_app_data_dir()
@@ -394,6 +528,19 @@ def cleanup_sns_storage(
     )
     now_ts = time.time()
     protected_files, protected_dirs = _collect_protected_targets(base, queue_path=eff_queue)
+    for kp in (keep_paths or ()):
+        clean_kp = str(kp or "").strip()
+        if not clean_kp:
+            continue
+        nkp = _norm_path(clean_kp)
+        if nkp:
+            protected_files.add(nkp)
+        if clean_kp.lower().endswith(".mp4"):
+            k_stem = os.path.splitext(clean_kp)[0]
+            for sib in (f"{k_stem}_thumb.jpg", f"{k_stem}_plan.json"):
+                nsib = _norm_path(sib)
+                if nsib:
+                    protected_files.add(nsib)
 
     total_deleted_files = 0
     total_deleted_dirs = 0
@@ -461,3 +608,84 @@ def cleanup_sns_storage(
         "freed_mb": round(total_freed_bytes / (1024 * 1024), 2),
         "protected_count": len(protected_files),
     }
+
+
+def remove_managed_output_artifacts(
+    mp4_path: str = "",
+    thumb_path: str = "",
+    draft_id: str = "",
+    keep_mp4: str = "",
+    app_data_dir: Optional[str] = None,
+    queue_path: Optional[str] = None,
+) -> int:
+    """Safely delete managed MP4/thumbnail/plan files strictly inside sns_outputs/.
+
+    External user files outside sns_outputs/ and files referenced by other active drafts
+    are never removed.
+    """
+    base = os.path.abspath(app_data_dir) if app_data_dir else get_app_data_dir()
+    outputs_dir = os.path.join(base, "sns_outputs")
+    if not os.path.isdir(outputs_dir):
+        return 0
+
+    clean_did = str(draft_id or "").strip()
+    eff_queue = queue_path if queue_path is not None else (
+        os.path.join(base, "config", "sns_draft_queue.json") if app_data_dir else None
+    )
+    protected_files, _ = _collect_protected_targets(
+        base,
+        queue_path=eff_queue,
+        exclude_draft_id=clean_did,
+    )
+
+    keep_set: Set[str] = set()
+    clean_keep = str(keep_mp4 or "").strip()
+    if clean_keep:
+        keep_set.add(_norm_path(clean_keep))
+        k_stem = os.path.splitext(clean_keep)[0]
+        keep_set.add(_norm_path(f"{k_stem}_thumb.jpg"))
+        keep_set.add(_norm_path(f"{k_stem}_plan.json"))
+
+    candidates: List[str] = []
+    clean_mp4 = str(mp4_path or "").strip()
+    if clean_mp4:
+        candidates.append(clean_mp4)
+        m_stem = os.path.splitext(clean_mp4)[0]
+        candidates.append(f"{m_stem}_thumb.jpg")
+        candidates.append(f"{m_stem}_plan.json")
+    clean_thumb = str(thumb_path or "").strip()
+    if clean_thumb:
+        candidates.append(clean_thumb)
+    if clean_did:
+        m_hex = _DRAFT_ID_HEX_RE.match(clean_did)
+        legacy_hex_tok = m_hex.group(1).lower() if m_hex else ""
+        prefixed_tok = _canonical_draft_token(clean_did)
+        for name in _safe_listdir(outputs_dir):
+            if name.startswith(f"{clean_did}.") or name.startswith(f"{clean_did}_"):
+                candidates.append(os.path.join(outputs_dir, name))
+                continue
+            stem_low = os.path.splitext(name)[0].lower()
+            if _NON_DRAFT_TS_RE.search(stem_low):
+                continue
+            if prefixed_tok and stem_low.endswith(
+                (f"_d{prefixed_tok}", f"_d{prefixed_tok}_thumb", f"_d{prefixed_tok}_plan")
+            ):
+                candidates.append(os.path.join(outputs_dir, name))
+            elif legacy_hex_tok and not _DATE_ONLY_SUFFIX_RE.search(stem_low) and stem_low.endswith(
+                (f"_{legacy_hex_tok}", f"_{legacy_hex_tok}_thumb", f"_{legacy_hex_tok}_plan")
+            ):
+                candidates.append(os.path.join(outputs_dir, name))
+
+    removed = 0
+    seen_norms: Set[str] = set()
+    for cand in candidates:
+        nc = _norm_path(cand)
+        if not nc or nc in seen_norms or nc in keep_set or nc in protected_files:
+            continue
+        seen_norms.add(nc)
+        if not _is_path_inside_dir(cand, outputs_dir):
+            continue
+        if os.path.isfile(cand):
+            dc, _ = _safe_remove_file(cand)
+            removed += dc
+    return removed

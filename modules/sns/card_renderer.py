@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 import re
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
@@ -17,6 +17,7 @@ _THEME_HIGHLIGHT_COLORS = {
     "news": (253, 224, 71, 255),     # breaking yellow
     "kids": (103, 232, 249, 255),    # bright cyan
     "series": (251, 191, 36, 255),   # warm gold
+    "reel": (253, 224, 71, 255),     # crisp warm gold
 }
 
 _THEME_STROKE_COLORS = {
@@ -24,6 +25,7 @@ _THEME_STROKE_COLORS = {
     "news": (0, 0, 0, 250),
     "kids": (15, 23, 42, 245),
     "series": (15, 23, 42, 245),
+    "reel": (15, 23, 42, 225),
 }
 
 _THEME_ACCENT_BAR_COLORS = {
@@ -31,6 +33,7 @@ _THEME_ACCENT_BAR_COLORS = {
     "news": (220, 38, 38, 255),      # breaking red
     "kids": (20, 184, 166, 255),     # bright teal
     "series": (245, 158, 11, 255),   # warm gold
+    "reel": (251, 191, 36, 255),     # editorial gold
 }
 
 TOP_TICKER_Y = 52
@@ -65,6 +68,13 @@ _THEME_TICKER_STYLES = {
         "star": (253, 224, 71, 255),
         "stroke": (0, 0, 0, 220),
     },
+    "reel": {
+        "bg": (15, 23, 42, 220),
+        "rail": (251, 191, 36, 220),
+        "text": (255, 255, 255, 255),
+        "star": (253, 224, 71, 255),
+        "stroke": (0, 0, 0, 180),
+    },
 }
 
 _NARRATION_STOPWORDS = frozenset({
@@ -84,7 +94,16 @@ def _load_font(size: int, bold: bool = True, preferred_path: str = "") -> ImageF
         font_path, font_index = resolve_korean_font(bold=bold, preferred_path=preferred_path)
         return ImageFont.truetype(font_path, size=size, index=font_index)
     except (FileNotFoundError, OSError):
-        return ImageFont.load_default()
+        if preferred_path:
+            try:
+                fb_path, fb_index = resolve_korean_font(bold=bold, preferred_path="")
+                return ImageFont.truetype(fb_path, size=size, index=fb_index)
+            except (FileNotFoundError, OSError):
+                pass
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:
+            return ImageFont.load_default()
 
 
 def _rounded_mask(size: Tuple[int, int], radius: int) -> Image.Image:
@@ -270,7 +289,18 @@ def _fit_single_line_font(
     return _load_font(size=min_size, bold=True, preferred_path=font_path)
 
 
-_EMOJI_STRIP_RE = re.compile(r"[\U00010000-\U0010FFFF\u2600-\u27BF\uFE0F\u200D]+")
+_EMOJI_STRIP_RE = re.compile(
+    r"[\U00010000-\U0010FFFF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\u20E3\u203C\u2049\u2139\u3030\u303D\u3297\u3299]+"
+)
+
+
+def _ellipsize_to_width(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int) -> str:
+    if not text or _measure_text_width(draw, text, font) <= max_width:
+        return text
+    cur = text
+    while len(cur) > 1 and _measure_text_width(draw, cur + "…", font) > max_width:
+        cur = cur[:-1]
+    return (cur.rstrip() + "…") if cur else text[:1]
 
 
 def _clean_render_text(text: str) -> str:
@@ -496,11 +526,14 @@ def _draw_pill_badge(
     pad_x: int = 34,
     pad_y: int = 16,
     radius: int = 999,
+    max_pill_w: int = 940,
 ) -> int:
-    bb = draw.textbbox((0, 0), text, font=font)
+    max_text_w = max(80, max_pill_w - pad_x * 2)
+    draw_text = _ellipsize_to_width(draw, text, font, max_text_w)
+    bb = draw.textbbox((0, 0), draw_text, font=font)
     tw = bb[2] - bb[0]
     th = bb[3] - bb[1]
-    pw = min(940, tw + pad_x * 2)
+    pw = min(max_pill_w, tw + pad_x * 2)
     ph = th + pad_y * 2
     x0 = int(round(center_x - pw / 2.0))
     y0 = y
@@ -513,7 +546,7 @@ def _draw_pill_badge(
     )
     tx = x0 + (pw - tw) // 2 - bb[0]
     ty = y0 + (ph - th) // 2 - bb[1]
-    draw.text((tx, ty), text, font=font, fill=text_fill)
+    draw.text((tx, ty), draw_text, font=font, fill=text_fill)
     return y0 + ph
 
 
@@ -527,32 +560,40 @@ def _draw_top_headline_2line(
     top_y_2line: int = 168,
     top_y_1line: int = 224,
     stroke_width: int = 12,
+    max_bottom_y: int = 414,
 ) -> int:
-    """Render a giant, thumbnail-grade 2-line Korean top headline cleanly above y=414."""
+    """Render a giant, thumbnail-grade 2-line Korean top headline cleanly above max_bottom_y."""
     clean = _clean_render_text(text)
     if not clean:
         return top_y_1line
 
-    total_words = len(_parse_highlight_words(clean))
+    parsed_toks = _parse_highlight_words(clean)
+    total_words = len(parsed_toks)
+    total_chars = sum(len(w) for w, _ in parsed_toks)
     max_w = width - 72
     line_gap = 20
     chosen_font = _load_font(size=start_sizes[-1], bold=True, preferred_path=font_path)
     chosen_lines = _wrap_rich_lines(draw, clean, chosen_font, max_width=max_w, max_lines=2)
 
+    def _estimate_lines_h(lines_arg: List[List[Tuple[str, bool]]], fnt: ImageFont.FreeTypeFont) -> int:
+        eh = 0
+        for li, ln in enumerate(lines_arg):
+            plain = " ".join(w for w, _ in ln)
+            lbb = draw.textbbox((0, 0), plain, font=fnt)
+            eh += (lbb[3] - lbb[1])
+            if li + 1 < len(lines_arg):
+                eh += line_gap
+        return eh
+
     for sz in start_sizes:
         cand_font = _load_font(size=sz, bold=True, preferred_path=font_path)
         cand_lines = _wrap_rich_lines(draw, clean, cand_font, max_width=max_w, max_lines=2)
-        rendered_words = sum(len(ln) for ln in cand_lines)
-        if not (cand_lines and rendered_words >= total_words):
+        rendered_chars = sum(len(w) for ln in cand_lines for w, _ in ln)
+        if not (cand_lines and rendered_chars >= total_chars):
             continue
-        est_h = 0
-        for li, ln in enumerate(cand_lines):
-            plain = " ".join(w for w, _ in ln)
-            lbb = draw.textbbox((0, 0), plain, font=cand_font)
-            est_h += (lbb[3] - lbb[1])
-            if li + 1 < len(cand_lines):
-                est_h += line_gap
-        if len(cand_lines) == 1 or est_h <= 242:
+        est_h = _estimate_lines_h(cand_lines, cand_font)
+        y_cand = top_y_2line if len(cand_lines) >= 2 else top_y_1line
+        if y_cand + est_h + stroke_width <= max_bottom_y:
             chosen_font = cand_font
             chosen_lines = cand_lines
             break
@@ -560,22 +601,25 @@ def _draw_top_headline_2line(
     if not chosen_lines:
         return top_y_1line
 
+    has_explicit_hl = any(hl for ln in chosen_lines for _, hl in ln)
+
     # Balance 1 overly wide line or 1-word trailing orphan into 2 even lines for designer-grade top framing
     if len(chosen_lines) == 1 and len(chosen_lines[0]) >= 4:
         toks = chosen_lines[0]
         mid = (len(toks) + 1) // 2
-        l1 = [(w, False) for w, _ in toks[:mid]]
-        l2 = [(w, True) for w, _ in toks[mid:]]
+        l1 = toks[:mid] if has_explicit_hl else [(w, False) for w, _ in toks[:mid]]
+        l2 = toks[mid:] if has_explicit_hl else [(w, True) for w, _ in toks[mid:]]
         if (
             _measure_text_width(draw, " ".join(w for w, _ in l1), chosen_font) <= max_w
             and _measure_text_width(draw, " ".join(w for w, _ in l2), chosen_font) <= max_w
+            and (top_y_2line + _estimate_lines_h([l1, l2], chosen_font) + stroke_width <= max_bottom_y)
         ):
             chosen_lines = [l1, l2]
     elif len(chosen_lines) == 2 and len(chosen_lines[1]) == 1 and total_words >= 4:
         flat = chosen_lines[0] + chosen_lines[1]
         mid = (len(flat) + 1) // 2
-        l1 = [(w, False) for w, _ in flat[:mid]]
-        l2 = [(w, True) for w, _ in flat[mid:]]
+        l1 = flat[:mid] if has_explicit_hl else [(w, False) for w, _ in flat[:mid]]
+        l2 = flat[mid:] if has_explicit_hl else [(w, True) for w, _ in flat[mid:]]
         if (
             _measure_text_width(draw, " ".join(w for w, _ in l1), chosen_font) <= max_w
             and _measure_text_width(draw, " ".join(w for w, _ in l2), chosen_font) <= max_w
@@ -716,6 +760,502 @@ def _draw_key_point_banner(
     return by0 + box_h
 
 
+def render_reel_finish_snapshot_card(
+    image_path: str,
+    closing_text: str = "",
+    date_label: str = "",
+    part_label: str = "",
+    width: int = 1080,
+    height: int = 1920,
+    font_path: str = "",
+) -> Image.Image:
+    """Render an authentic hand-edited training finish snapshot ending card (1080x1920 RGB)."""
+    from datetime import datetime as _dt
+
+    with Image.open(image_path) as raw_im:
+        src_rgb = ImageOps.exif_transpose(raw_im).convert("RGB")
+
+    # 1) Full-bleed atmospheric dark-film backdrop
+    bg = _cover_resize(src_rgb, width, height, y_bias=0.45).filter(ImageFilter.GaussianBlur(radius=26))
+    base = bg.convert("RGBA")
+    scrim = Image.new("RGBA", (width, height), (12, 16, 24, 152))
+    base = Image.alpha_composite(base, scrim)
+
+    # 2) Centered editorial film/Polaroid snapshot frame
+    frame_w = 880
+    frame_h = 1040
+    border_side = 22
+    border_top = 22
+    border_bottom = 86
+    fx0 = (width - frame_w) // 2
+    fy0 = 250
+
+    shadow_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    s_draw = ImageDraw.Draw(shadow_layer)
+    s_draw.rounded_rectangle(
+        [(fx0 + 10, fy0 + 18), (fx0 + frame_w + 10, fy0 + frame_h + 18)],
+        radius=22,
+        fill=(0, 0, 0, 155),
+    )
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=18))
+    base = Image.alpha_composite(base, shadow_layer)
+
+    draw = ImageDraw.Draw(base)
+    draw.rounded_rectangle(
+        [(fx0, fy0), (fx0 + frame_w, fy0 + frame_h)],
+        radius=20,
+        fill=(248, 250, 252, 255),
+        outline=(226, 232, 240, 255),
+        width=2,
+    )
+
+    inner_w = frame_w - border_side * 2
+    inner_h = frame_h - border_top - border_bottom
+    photo_crop = _cover_resize(src_rgb, inner_w, inner_h, y_bias=0.38).convert("RGBA")
+    mask = _rounded_mask((inner_w, inner_h), radius=10)
+    base.paste(photo_crop, (fx0 + border_side, fy0 + border_top), mask)
+    draw = ImageDraw.Draw(base)
+
+    # 3) Subtle film date stamp & dojo/part mark in the bottom Polaroid margin
+    stamp_date = _clean_render_text(date_label).strip() or _dt.now().strftime("%Y.%m.%d")
+    stamp_right = _clean_render_text(part_label).strip() or "LION HAPKIDO"
+    meta_font = _load_font(size=26, bold=True, preferred_path=font_path)
+    my = fy0 + frame_h - border_bottom + 24
+    draw.text((fx0 + border_side + 6, my), stamp_date, font=meta_font, fill=(71, 85, 105, 255))
+    rb = draw.textbbox((0, 0), stamp_right, font=meta_font)
+    rw = rb[2] - rb[0]
+    draw.text((fx0 + frame_w - border_side - rw - 6, my), stamp_right, font=meta_font, fill=(100, 116, 139, 255))
+
+    # 4) Clean editorial closing 1-2 lines safely inside Instagram UI safe zone (y=1340..1540)
+    close_clean = _clean_render_text(closing_text).replace("*", "").strip()
+    if close_clean:
+        max_w = 880
+        c_font = _load_font(size=52, bold=True, preferred_path=font_path)
+        c_lines = _wrap_rich_lines(draw, close_clean, c_font, max_width=max_w, max_lines=2, auto_highlight_last_line=False)
+        if not c_lines or sum(len(w) for ln in c_lines for w, _ in ln) < len(close_clean.replace(" ", "")):
+            c_font = _load_font(size=44, bold=True, preferred_path=font_path)
+            c_lines = _wrap_rich_lines(draw, close_clean, c_font, max_width=max_w, max_lines=2, auto_highlight_last_line=False)
+        cx = width // 2
+        cy = fy0 + frame_h + (44 if len(c_lines) >= 2 else 60)
+        end_y = _draw_stroked_rich_lines(
+            draw,
+            c_lines,
+            c_font,
+            center_x=cx,
+            start_y=cy,
+            normal_fill=(255, 255, 255, 255),
+            hl_fill=(253, 224, 71, 255),
+            stroke_fill=(0, 0, 0, 215),
+            stroke_width=5,
+            line_gap=14,
+        )
+        line_w = 240
+        draw.rounded_rectangle(
+            [(cx - line_w // 2, min(height - 340, end_y + 8)), (cx + line_w // 2, min(height - 334, end_y + 14))],
+            radius=3,
+            fill=(251, 191, 36, 240),
+        )
+
+    return base.convert("RGB")
+
+
+def render_score_popup_badge(
+    text: str,
+    side: str = "blue",
+    font_path: str = "",
+) -> Image.Image:
+    """Render a crisp RGBA broadcast score popup badge (+1점, +2점) with geometric upward chevron (zero emoji tofu)."""
+    clean = _clean_render_text(text).replace("*", "").strip() or "+1점"
+    norm_side = str(side or "blue").strip().lower()
+    is_big = "+2" in clean or "2점" in clean
+    font_sz = 62 if is_big else 56
+    font = _load_font(size=font_sz, bold=True, preferred_path=font_path)
+
+    tmp_draw = ImageDraw.Draw(Image.new("RGBA", (10, 10), (0, 0, 0, 0)))
+    tb = tmp_draw.textbbox((0, 0), clean, font=font)
+    tw = int(round(tb[2] - tb[0]))
+    th = int(round(tb[3] - tb[1]))
+
+    chev_w = 34
+    chev_gap = 14
+    pad_x = 34
+    pad_y = 20
+    pill_w = pad_x * 2 + chev_w + chev_gap + tw
+    pill_h = max(92, th + pad_y * 2)
+    margin = 18
+    canvas_w = pill_w + margin * 2
+    canvas_h = pill_h + margin * 2
+
+    if norm_side == "red":
+        fill_c = (220, 38, 38, 244)
+        rim_c = (254, 202, 202, 255) if not is_big else (250, 204, 21, 255)
+        glow_c = (239, 68, 68, 120)
+        chev_c = (254, 240, 138, 255)
+    elif norm_side == "gold":
+        fill_c = (217, 119, 6, 244)
+        rim_c = (254, 240, 138, 255)
+        glow_c = (245, 158, 11, 120)
+        chev_c = (255, 255, 255, 255)
+    else:
+        fill_c = (29, 78, 216, 246)
+        rim_c = (250, 204, 21, 255) if is_big else (125, 211, 252, 255)
+        glow_c = (59, 130, 246, 135)
+        chev_c = (253, 224, 71, 255) if is_big else (186, 230, 253, 255)
+
+    img = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    # Soft outer glow / drop shadow
+    shadow = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    s_draw = ImageDraw.Draw(shadow)
+    s_draw.rounded_rectangle(
+        [(margin - 2, margin + 4), (margin + pill_w + 2, margin + pill_h + 6)],
+        radius=pill_h // 2,
+        fill=glow_c,
+    )
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=9))
+    img = Image.alpha_composite(img, shadow)
+
+    draw = ImageDraw.Draw(img)
+    x0, y0 = margin, margin
+    draw.rounded_rectangle(
+        [(x0, y0), (x0 + pill_w, y0 + pill_h)],
+        radius=pill_h // 2,
+        fill=fill_c,
+        outline=rim_c,
+        width=4,
+    )
+
+    # Geometric upward chevron (crisp on both macOS and Windows)
+    cx = x0 + pad_x + chev_w // 2
+    cy = y0 + pill_h // 2
+    draw.polygon(
+        [
+            (cx, cy - 16),
+            (cx + 15, cy + 12),
+            (cx + 6, cy + 12),
+            (cx, cy - 1),
+            (cx - 6, cy + 12),
+            (cx - 15, cy + 12),
+        ],
+        fill=chev_c,
+    )
+
+    tx = x0 + pad_x + chev_w + chev_gap - tb[0]
+    ty = y0 + (pill_h - th) // 2 - tb[1]
+    draw.text(
+        (tx + 2, ty + 3),
+        clean,
+        font=font,
+        fill=(0, 0, 0, 170),
+        stroke_width=5,
+        stroke_fill=(0, 0, 0, 170),
+    )
+    draw.text(
+        (tx, ty),
+        clean,
+        font=font,
+        fill=(255, 255, 255, 255),
+        stroke_width=5,
+        stroke_fill=(15, 23, 42, 235),
+    )
+    return img
+
+
+def render_reel_overlay(
+    width: int = 1080,
+    height: int = 1920,
+    caption: str = "",
+    hook_text: str = "",
+    scene_index: int = 0,
+    ending_cta: str = "",
+    is_last_scene: bool = False,
+    font_path: str = "",
+    episode_number: int = 0,
+    total_episodes: int = 0,
+    replay_badge: str = "",
+    coach_note: str = "",
+) -> Image.Image:
+    """Render bold, mobile-readable Instagram/Facebook Reels safe-zone overlay (replay badge, big subs, coach note)."""
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    _draw_top_vignette(overlay, height_px=340, max_alpha=140, start_y=0)
+    _draw_bottom_vignette(overlay, start_y=int(height * 0.62), max_alpha=165)
+    draw = ImageDraw.Draw(overlay)
+
+    # Safe horizontal center (leaves right 165px clear for IG like/comment/share buttons)
+    safe_left = 56
+    safe_right = width - 165
+    safe_max_w = max(480, safe_right - safe_left)
+    safe_cx = (safe_left + safe_right) // 2
+
+    # 0) Optional subtle part pill on Scene 0 for multi-part reels (1/2부, 2/2부)
+    if scene_index == 0 and total_episodes > 1 and episode_number > 0:
+        part_txt = f"{episode_number}/{total_episodes}부"
+        p_font = _load_font(size=38, bold=True, preferred_path=font_path)
+        _draw_pill_badge(
+            draw,
+            part_txt,
+            p_font,
+            center_x=width // 2,
+            y=int(height * 0.112),
+            bg_fill=(15, 23, 42, 210),
+            text_fill=(253, 224, 71, 255),
+            outline_fill=(251, 191, 36, 220),
+            pad_x=30,
+            pad_y=10,
+            radius=20,
+        )
+
+    # 0b) Broadcast replay badge (REWIND / VAR / SLOW REPLAY / CLOSE-UP) with Pillow vector icons
+    rb_clean = _clean_render_text(replay_badge).replace("*", "").replace("<<", "").strip()
+    if rb_clean:
+        is_rewind = (
+            ("REWIND" in rb_clean.upper())
+            or ("역재생" in rb_clean)
+            or ("되감기" in rb_clean)
+            or ("되돌리기" in rb_clean)
+        )
+        is_var = (not is_rewind) and (("VAR" in rb_clean.upper()) or ("판독" in rb_clean))
+        r_font = _load_font(size=38, bold=True, preferred_path=font_path)
+        r_bb = draw.textbbox((0, 0), rb_clean, font=r_font)
+        rw = r_bb[2] - r_bb[0]
+        rh = r_bb[3] - r_bb[1]
+        icon_w = 46 if is_rewind else 26
+        icon_gap = 14
+        pad_x = 30
+        pad_y = 14
+        pw = min(width - 140, pad_x * 2 + icon_w + icon_gap + rw)
+        ph = rh + pad_y * 2
+        px0 = (width - pw) // 2
+        py0 = int(height * 0.132)
+        if is_rewind:
+            bg_c = (234, 88, 12, 238)
+            out_c = (254, 215, 170, 255)
+        elif is_var:
+            bg_c = (15, 23, 42, 238)
+            out_c = (250, 204, 21, 255)
+        else:
+            bg_c = (15, 23, 42, 232)
+            out_c = (56, 189, 248, 255)
+        draw.rounded_rectangle(
+            [(px0, py0), (px0 + pw, py0 + ph)],
+            radius=ph // 2,
+            fill=bg_c,
+            outline=out_c,
+            width=3,
+        )
+        icy = py0 + ph // 2
+        ix0 = px0 + pad_x
+        if is_rewind:
+            # Two crisp left-pointing triangles (<<)
+            for off in (0, 20):
+                draw.polygon(
+                    [(ix0 + off, icy), (ix0 + off + 17, icy - 11), (ix0 + off + 17, icy + 11)],
+                    fill=(255, 255, 255, 255),
+                )
+        else:
+            # Broadcast live/VAR indicator dot
+            dot_c = (250, 204, 21, 255) if is_var else (239, 68, 68, 255)
+            draw.ellipse([(ix0 + 2, icy - 9), (ix0 + 20, icy + 9)], fill=dot_c)
+        tx = ix0 + icon_w + icon_gap - r_bb[0]
+        ty = py0 + (ph - rh) // 2 - r_bb[1]
+        draw.text((tx, ty), rb_clean, font=r_font, fill=(255, 255, 255, 255))
+
+    # 1) Opening cold-open hook on Scene 0 only (y=17% inside IG safe zone, big & punchy)
+    hook_clean = _clean_render_text(hook_text).replace("*", "").strip()
+    if scene_index == 0 and hook_clean and not rb_clean:
+        h_font = _load_font(size=74, bold=True, preferred_path=font_path)
+        h_lines = _wrap_rich_lines(draw, hook_clean, h_font, max_width=width - 140, max_lines=2)
+        if not h_lines or sum(len(w) for ln in h_lines for w, _ in ln) < len(hook_clean.replace(" ", "")):
+            h_font = _load_font(size=62, bold=True, preferred_path=font_path)
+            h_lines = _wrap_rich_lines(draw, hook_clean, h_font, max_width=width - 140, max_lines=2)
+        if h_lines:
+            _draw_stroked_rich_lines(
+                draw,
+                h_lines,
+                h_font,
+                center_x=width // 2,
+                start_y=int(height * 0.172),
+                normal_fill=(255, 255, 255, 255),
+                hl_fill=(253, 224, 71, 255),
+                stroke_fill=(0, 0, 0, 230),
+                stroke_width=9,
+                line_gap=16,
+            )
+
+    # 2) Coach's One-Line Advice Card OR Last-scene signature OR bold 1-2 line safe-zone caption
+    coach_clean = _clean_render_text(coach_note).replace("*", "").strip()
+    end_clean = _clean_render_text(ending_cta).replace("*", "").strip()
+    cap_clean = _clean_render_text(caption).strip()
+
+    if coach_clean:
+        # Elevated Coach's Advice card for dignified handshake/courtesy finale
+        c_font = _load_font(size=48, bold=True, preferred_path=font_path)
+        c_lines = _wrap_rich_lines(
+            draw, coach_clean, c_font, max_width=safe_max_w - 84, max_lines=3, auto_highlight_last_line=False
+        )
+        if len(c_lines) > 2 or sum(len(w) for ln in c_lines for w, _ in ln) < len(coach_clean.replace(" ", "")):
+            c_font = _load_font(size=42, bold=True, preferred_path=font_path)
+            c_lines = _wrap_rich_lines(
+                draw, coach_clean, c_font, max_width=safe_max_w - 84, max_lines=3, auto_highlight_last_line=False
+            )
+        line_h = int(getattr(c_font, "size", 46) * 1.24)
+        line_gap = 12
+        body_h = len(c_lines) * line_h + max(0, len(c_lines) - 1) * line_gap
+        tag_h = 46
+        pad_y = 24
+        box_w = safe_max_w
+        box_h = tag_h + 18 + body_h + pad_y * 2
+        bx0 = safe_left
+        by0 = min(int(height * 0.655), int(height * 0.815) - box_h)
+        draw.rounded_rectangle(
+            [(bx0 + 4, by0 + 6), (bx0 + box_w + 4, by0 + box_h + 6)],
+            radius=24,
+            fill=(0, 0, 0, 145),
+        )
+        draw.rounded_rectangle(
+            [(bx0, by0), (bx0 + box_w, by0 + box_h)],
+            radius=24,
+            fill=(10, 15, 28, 228),
+            outline=(251, 191, 36, 205),
+            width=3,
+        )
+        draw.rounded_rectangle(
+            [(bx0 + 14, by0 + 20), (bx0 + 22, by0 + box_h - 20)],
+            radius=4,
+            fill=(251, 191, 36, 255),
+        )
+        tag_font = _load_font(size=30, bold=True, preferred_path=font_path)
+        _draw_pill_badge(
+            draw,
+            "지도자 한마디",
+            tag_font,
+            center_x=bx0 + box_w // 2,
+            y=by0 + pad_y - 4,
+            bg_fill=(251, 191, 36, 255),
+            text_fill=(15, 23, 42, 255),
+            pad_x=26,
+            pad_y=7,
+            radius=14,
+        )
+        _draw_stroked_rich_lines(
+            draw,
+            c_lines,
+            c_font,
+            center_x=bx0 + box_w // 2 + 6,
+            start_y=by0 + pad_y + tag_h + 10,
+            normal_fill=(255, 255, 255, 255),
+            hl_fill=(253, 224, 71, 255),
+            stroke_fill=(0, 0, 0, 210),
+            stroke_width=4,
+            line_gap=line_gap,
+        )
+    elif is_last_scene and end_clean:
+        e_font = _fit_single_line_font(
+            draw, end_clean, max_width=safe_max_w - 64, start_size=52, min_size=36, font_path=font_path
+        )
+        eb = draw.textbbox((0, 0), end_clean, font=e_font)
+        tw = eb[2] - eb[0]
+        th = eb[3] - eb[1]
+        pad_x = 36
+        pad_y = 22
+        box_w = min(safe_max_w, tw + pad_x * 2 + 18)
+        box_h = th + pad_y * 2
+        bx0 = max(safe_left, safe_cx - box_w // 2)
+        by0 = int(height * 0.705)
+        draw.rounded_rectangle(
+            [(bx0, by0), (bx0 + box_w, by0 + box_h)],
+            radius=22,
+            fill=(10, 15, 28, 212),
+            outline=(255, 255, 255, 95),
+            width=2,
+        )
+        draw.rounded_rectangle(
+            [(bx0 + 14, by0 + 16), (bx0 + 22, by0 + box_h - 16)],
+            radius=4,
+            fill=(251, 191, 36, 255),
+        )
+        tx = bx0 + 38 - eb[0]
+        ty = by0 + (box_h - th) // 2 - eb[1]
+        draw.text((tx, ty), end_clean, font=e_font, fill=(255, 255, 255, 255))
+    elif cap_clean:
+        plain_cap = cap_clean.replace("*", "").strip()
+        text_max_w = safe_max_w - 76
+        # Try bold single line first (62px -> 54px); if too long, wrap into 2 punchy lines at 58px (fallback 50px)
+        chosen_font = None
+        rich_lines: List[List[Tuple[str, bool]]] = []
+        for sz in (62, 58, 54):
+            cand_f = _load_font(size=sz, bold=True, preferred_path=font_path)
+            if _measure_text_width(draw, plain_cap, cand_f) <= text_max_w:
+                chosen_font = cand_f
+                rich_lines = _wrap_rich_lines(
+                    draw, cap_clean, cand_f, max_width=text_max_w, max_lines=1, auto_highlight_last_line=False
+                )
+                break
+        if chosen_font is None:
+            for sz in (58, 52, 46):
+                cand_f = _load_font(size=sz, bold=True, preferred_path=font_path)
+                cand_lns = _wrap_rich_lines(
+                    draw, cap_clean, cand_f, max_width=text_max_w, max_lines=2, auto_highlight_last_line=False
+                )
+                if cand_lns and sum(len(w) for ln in cand_lns for w, _ in ln) >= len(plain_cap.replace(" ", "")):
+                    chosen_font = cand_f
+                    rich_lines = cand_lns
+                    break
+            if chosen_font is None:
+                chosen_font = _load_font(size=46, bold=True, preferred_path=font_path)
+                rich_lines = _wrap_rich_lines(
+                    draw, cap_clean, chosen_font, max_width=text_max_w, max_lines=2, auto_highlight_last_line=False
+                )
+
+        if rich_lines:
+            max_lw = 0.0
+            total_lh = 0
+            line_gap = 14
+            for li, ln in enumerate(rich_lines):
+                p_str = " ".join(w for w, _ in ln)
+                lbb = draw.textbbox((0, 0), p_str, font=chosen_font)
+                max_lw = max(max_lw, float(lbb[2] - lbb[0]))
+                total_lh += (lbb[3] - lbb[1])
+                if li + 1 < len(rich_lines):
+                    total_lh += line_gap
+            pad_x = 34
+            pad_y = 22
+            box_w = min(safe_max_w, int(round(max_lw)) + pad_x * 2 + 18)
+            box_h = total_lh + pad_y * 2
+            bx0 = max(safe_left, safe_cx - box_w // 2)
+            by0 = int(height * 0.692) if len(rich_lines) == 1 else int(height * 0.678)
+            draw.rounded_rectangle(
+                [(bx0 + 4, by0 + 6), (bx0 + box_w + 4, by0 + box_h + 6)],
+                radius=22,
+                fill=(0, 0, 0, 130),
+            )
+            draw.rounded_rectangle(
+                [(bx0, by0), (bx0 + box_w, by0 + box_h)],
+                radius=22,
+                fill=(10, 15, 28, 204),
+                outline=(255, 255, 255, 85),
+                width=2,
+            )
+            draw.rounded_rectangle(
+                [(bx0 + 12, by0 + 16), (bx0 + 20, by0 + box_h - 16)],
+                radius=4,
+                fill=(251, 191, 36, 255),
+            )
+            _draw_stroked_rich_lines(
+                draw,
+                rich_lines,
+                chosen_font,
+                center_x=bx0 + box_w // 2 + 6,
+                start_y=by0 + pad_y - 2,
+                normal_fill=(255, 255, 255, 255),
+                hl_fill=(253, 224, 71, 255),
+                stroke_fill=(0, 0, 0, 215),
+                stroke_width=6,
+                line_gap=line_gap,
+            )
+
+    return overlay
+
+
 def render_caption_overlay(
     width: int = 1080,
     height: int = 1920,
@@ -737,8 +1277,25 @@ def render_caption_overlay(
     bottom_tag: str = "",
     show_top_ticker: bool = True,
     static_ticker_text: str = "",
+    replay_badge: str = "",
+    coach_note: str = "",
 ) -> Image.Image:
     """Render an RGBA transparent overlay with top ticker ribbon, 2-line headline, big 핵심 N banner, and lower subtitles."""
+    if theme == "reel":
+        return render_reel_overlay(
+            width=width,
+            height=height,
+            caption=caption,
+            hook_text=hook_text,
+            scene_index=scene_index,
+            ending_cta=ending_cta,
+            is_last_scene=is_last_scene,
+            font_path=font_path,
+            episode_number=episode_number,
+            total_episodes=total_episodes,
+            replay_badge=replay_badge,
+            coach_note=coach_note,
+        )
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     _draw_top_vignette(overlay, height_px=470, max_alpha=205, start_y=36)
     _draw_bottom_vignette(overlay, start_y=int(height * 0.62), max_alpha=185)
@@ -794,10 +1351,11 @@ def render_caption_overlay(
                 width=width,
                 norm_theme=norm_theme,
                 font_path=font_path,
-                start_sizes=(76, 68, 60, 52, 44),
+                start_sizes=(76, 68, 60, 52, 44, 40, 36),
                 top_y_2line=tag_bottom + 14,
                 top_y_1line=tag_bottom + 28,
                 stroke_width=10,
+                max_bottom_y=340,
             )
     else:
         top_title = hook_clean or _clean_render_text(series_name)
@@ -906,8 +1464,9 @@ def render_caption_overlay(
                         auto_highlight_last_line=False,
                     )
                 if rich_lines:
-                    line_h = 56 if cap_font.size >= 45 else 50
-                    line_gap = 14 if cap_font.size >= 45 else 12
+                    cap_sz = getattr(cap_font, "size", 46)
+                    line_h = 56 if cap_sz >= 45 else 50
+                    line_gap = 14 if cap_sz >= 45 else 12
                     box_w = 880
                     box_pad = 30
                     box_h = len(rich_lines) * (line_h + line_gap) + box_pad
@@ -990,6 +1549,107 @@ def render_caption_overlay(
     return overlay
 
 
+_SERIES_DANGLING_TAIL_RE = re.compile(
+    r"(?:은|는|이|가|을|를|의|에|에서|으로|로|와|과|랑|이랑|하는|되는|깨우는|높이는|지키는|위한|대한|통한|관한|일상의|이유|방법|비결)$"
+)
+
+
+_SERIES_PROTECTED_NOUNS = (
+    "전문가", "어린이", "눈높이", "이야기", "고양이", "지도자", "가까이", "높이", "차이", "놀이", "아이", "효과", "결과", "피로",
+)
+
+
+def _summarize_series_label(series_name: str, fallback: str = "", max_chars: int = 16) -> str:
+    """Return a clean, self-contained Korean series label without dangling modifiers."""
+    def _clean_src(s: str) -> str:
+        t = _clean_render_text(s or "").replace("*", "")
+        t = re.sub(r"#(?:shorts|쇼츠|reels|릴스)\b", "", t, flags=re.I)
+        t = re.sub(r"[\(\[\{]\s*\d+\s*(?:/\s*\d+\s*)?부\s*[\)\]\}]", "", t)
+        return re.sub(r"\s+", " ", t).strip(" ·,:;-")
+
+    raw = _clean_src(series_name) or _clean_src(fallback)
+    if not raw:
+        return ""
+    if len(raw) <= max_chars:
+        return raw
+
+    for sep in ("·", ":", "—", "-", ","):
+        if sep in raw:
+            head = raw.split(sep, 1)[0].strip()
+            if 4 <= len(head) <= max_chars:
+                return head
+
+    words = raw.split(" ")
+    picked: List[str] = []
+    cur_len = 0
+    for w in words:
+        add_len = len(w) + (1 if picked else 0)
+        if cur_len + add_len <= max_chars:
+            picked.append(w)
+            cur_len += add_len
+        else:
+            break
+    while len(picked) > 1 and _SERIES_DANGLING_TAIL_RE.search(picked[-1]) and not picked[-1].endswith(_SERIES_PROTECTED_NOUNS):
+        cand = picked[:-1]
+        if len(" ".join(cand)) >= 4:
+            picked = cand
+        else:
+            break
+    if picked:
+        # Strip trailing subject particle on the last word when it's a long series sentence (e.g. '대련이' -> '대련')
+        last_w = picked[-1]
+        if (
+            len(last_w) >= 3
+            and last_w[-1] in ("이", "가", "은", "는", "을", "를", "의")
+            and not last_w.endswith(_SERIES_PROTECTED_NOUNS)
+        ):
+            picked[-1] = last_w[:-1]
+        return " ".join(picked).strip()
+    return raw[:max_chars].strip()
+
+
+def build_thumbnail_series_texts(storyboard: Any, first_caption: str = "") -> Dict[str, str]:
+    """Build cohesive thumbnail texts so multi-part episodes (1부/2부) visually link as one series."""
+    theme = str(getattr(storyboard, "theme", "action") or "action")
+    hook = str(getattr(storyboard, "hook_text", "") or "").strip()
+    thumb_title = str(getattr(storyboard, "thumbnail_title", "") or "").strip()
+    raw_title = str(getattr(storyboard, "title", "") or "").replace("#Shorts", "").strip()
+    ending_cta = str(getattr(storyboard, "ending_cta", "") or "").strip()
+    series_name = str(getattr(storyboard, "series_name", "") or "").strip()
+    ep_num = int(getattr(storyboard, "episode_number", 0) or 0)
+    tot_eps = int(getattr(storyboard, "total_episodes", 0) or 0)
+    if ep_num > 0 and tot_eps > 1:
+        tot_eps = max(tot_eps, ep_num)
+    outro_obj = getattr(storyboard, "outro", None)
+    dojo = str(getattr(outro_obj, "dojang_name", "") or "라이온 체육관").strip()
+
+    title_txt = hook or thumb_title or raw_title
+    sub_txt = (
+        thumb_title
+        if (thumb_title and thumb_title != title_txt)
+        else (ending_cta or str(first_caption or "").strip())
+    )
+    badge = "합기도 뉴스" if theme == "news" else ""
+    footer = dojo if theme != "news" else ""
+    series_label = ""
+
+    if ep_num > 0 and tot_eps > 1 and theme != "news":
+        series_label = _summarize_series_label(series_name, fallback=title_txt, max_chars=15)
+        badge = f"{series_label} | {ep_num}부" if series_label else f"시리즈 {ep_num}/{tot_eps}부"
+        ep_marker = f"{ep_num}부"
+        if ep_num >= 2 and ep_marker not in title_txt and ep_marker not in sub_txt:
+            sub_txt = f"{ep_num}부 · {sub_txt}" if sub_txt else f"{series_label} {ep_num}부 실전편".strip()
+        footer = f"{dojo} · 총 {tot_eps}부작 {ep_num}부" if dojo else f"총 {tot_eps}부작 {ep_num}부"
+
+    return {
+        "title_text": title_txt,
+        "subtitle_text": sub_txt,
+        "badge_text": badge,
+        "footer_text": footer,
+        "series_label": series_label,
+    }
+
+
 def render_thumbnail_card(
     image_path: str,
     title_text: str,
@@ -1000,8 +1660,11 @@ def render_thumbnail_card(
     font_path: str = "",
     subtitle_text: str = "",
     footer_text: str = "",
+    series_name: str = "",
+    episode_number: int = 0,
+    total_episodes: int = 0,
 ) -> Image.Image:
-    """Render a bold 9:16 viral cover thumbnail matching the top ribbon & giant 2-line video header."""
+    """Render a bold 9:16 viral cover thumbnail matching the top ribbon, series pill, & giant 2-line header."""
     base = prepare_photo_canvas(image_path, width=width, height=height, scale_factor=1.0).convert("RGBA")
     _draw_top_vignette(base, height_px=480, max_alpha=215, start_y=0)
     _draw_bottom_vignette(base, start_y=int(height * 0.64), max_alpha=195)
@@ -1013,14 +1676,29 @@ def render_thumbnail_card(
     if not foot_clean and norm_theme != "news":
         foot_clean = "라이온 체육관 · 성장 & 바른자세"
 
+    ep_num = int(episode_number or 0)
+    tot_eps = int(total_episodes or 0)
+    if ep_num > 0 and tot_eps > 1:
+        tot_eps = max(tot_eps, ep_num)
+    is_series_pair = norm_theme != "news" and ((ep_num > 0 and tot_eps > 1) or (" | " in badge_clean))
+    short_series = _summarize_series_label(series_name, fallback=title_text, max_chars=15) if (is_series_pair or norm_theme == "news") else ""
+
     ribbon_bottom = _draw_top_ticker_ribbon_bg(
         draw, width, norm_theme, y0=TOP_TICKER_Y, height_px=TOP_TICKER_HEIGHT
     )
-    ribbon_txt = (
-        (badge_clean if norm_theme != "news" else "")
-        or foot_clean
-        or "라이온 체육관 · 바른 자세 & 성장 가이드"
-    )
+    if norm_theme == "news":
+        if ep_num > 0 and tot_eps > 1:
+            ribbon_txt = f"LIVE · {short_series or '합기도 현장 뉴스'}  EP.{ep_num:02d}/{tot_eps:02d}"
+        else:
+            ribbon_txt = f"LIVE · {badge_clean or '합기도 뉴스'} · 팩트 브리핑"
+    elif is_series_pair and ep_num > 0 and tot_eps > 1:
+        ribbon_txt = f"시리즈 {ep_num}/{tot_eps}부 · {short_series}" if short_series else f"시리즈 {ep_num}/{tot_eps}부"
+    else:
+        ribbon_txt = (
+            badge_clean
+            or foot_clean
+            or "라이온 체육관 · 바른 자세 & 성장 가이드"
+        )
     strip_im, _ = render_top_ticker_strip(
         ribbon_txt,
         width=width,
@@ -1048,6 +1726,30 @@ def render_thumbnail_card(
         top_2 = tag_bottom + 14
         top_1 = tag_bottom + 30
         thumb_sizes: Tuple[int, ...] = (78, 70, 62, 54, 46)
+    elif is_series_pair:
+        series_pill_txt = badge_clean or (
+            f"{short_series} | {ep_num}부" if short_series else f"시리즈 {ep_num}/{tot_eps}부"
+        )
+        s_font = _fit_single_line_font(
+            draw, series_pill_txt, max_width=860, start_size=34, min_size=24, font_path=font_path
+        )
+        is_part_two_plus = ep_num >= 2
+        tag_bottom = _draw_pill_badge(
+            draw,
+            series_pill_txt,
+            s_font,
+            center_x=width // 2,
+            y=ribbon_bottom + 14,
+            bg_fill=(234, 88, 12, 248) if is_part_two_plus else (250, 204, 21, 248),
+            text_fill=(255, 255, 255, 255) if is_part_two_plus else (15, 23, 42, 255),
+            outline_fill=(253, 224, 71, 240) if is_part_two_plus else (255, 255, 255, 225),
+            pad_x=32,
+            pad_y=10,
+            radius=18,
+        )
+        top_2 = tag_bottom + 14
+        top_1 = tag_bottom + 28
+        thumb_sizes = (84, 76, 68, 60, 52, 46)
     else:
         top_2 = ribbon_bottom + 24
         top_1 = ribbon_bottom + 72
@@ -1070,7 +1772,7 @@ def render_thumbnail_card(
     # Bottom Zone below centered photo (y=1375..1640): Highlight sub-card + Dojo label pill
     sub_clean = _clean_render_text(subtitle_text).replace("*", "")
     if not sub_clean and norm_theme != "news":
-        sub_clean = "끝까지 보고 집에서 바로 따라 해보세요!"
+        sub_clean = "아이 성장과 발달, 핵심 원리부터 짚어봅니다"
     card_bottom = 1380
     if sub_clean:
         sub_font = _load_font(size=42, bold=True, preferred_path=font_path)
@@ -1225,7 +1927,7 @@ def render_outro_card(
         cur_y = 540
 
     # Dojo name
-    dojang_text = outro.dojang_name or "우리 도장 이야기"
+    dojang_text = _clean_render_text(outro.dojang_name) or "우리 도장 이야기"
     name_font = _load_font(size=64, bold=True, preferred_path=font_path)
     name_lines = wrap_korean_text(draw, dojang_text, name_font, max_width=width - 160, max_lines=2)
     cur_y = _draw_centered_lines(
@@ -1240,9 +1942,10 @@ def render_outro_card(
     cur_y += 22
 
     # Subtitle / location
-    if outro.subtitle:
+    sub_clean = _clean_render_text(outro.subtitle)
+    if sub_clean:
         sub_font = _load_font(size=36, bold=False, preferred_path=font_path)
-        sub_lines = wrap_korean_text(draw, outro.subtitle, sub_font, max_width=width - 180, max_lines=2)
+        sub_lines = wrap_korean_text(draw, sub_clean, sub_font, max_width=width - 180, max_lines=2)
         cur_y = _draw_centered_lines(
             draw,
             sub_lines,
@@ -1257,8 +1960,10 @@ def render_outro_card(
         cur_y += 28
 
     # CTA Pill
-    cta_text = outro.cta_text or "체험 수업 · 상담 문의"
-    cta_font = _load_font(size=40, bold=True, preferred_path=font_path)
+    cta_text = _clean_render_text(outro.cta_text) or "체험 수업 · 상담 문의"
+    max_cta_txt_w = max(160, width - 140 - 96)
+    cta_font = _fit_single_line_font(draw, cta_text, max_width=max_cta_txt_w, start_size=40, min_size=26, font_path=font_path)
+    cta_text = _ellipsize_to_width(draw, cta_text, cta_font, max_cta_txt_w)
     cb = draw.textbbox((0, 0), cta_text, font=cta_font)
     cw_txt = cb[2] - cb[0]
     ch_txt = cb[3] - cb[1]
@@ -1277,10 +1982,11 @@ def render_outro_card(
     cur_y = py0 + pill_h + 44
 
     # Phone number
-    if outro.phone:
+    phone_clean = _clean_render_text(outro.phone)
+    if phone_clean:
         phone_font = _fit_single_line_font(
             draw,
-            outro.phone,
+            phone_clean,
             max_width=width - 160,
             start_size=56,
             min_size=38,
@@ -1288,7 +1994,7 @@ def render_outro_card(
         )
         _draw_centered_lines(
             draw,
-            [outro.phone],
+            [phone_clean],
             phone_font,
             center_x=width // 2,
             start_y=cur_y,
@@ -1573,79 +2279,107 @@ def render_edu_info_card(
     right_title: str = "",
     right_items: Optional[List[str]] = None,
     illustration_path: str = "",
+    backdrop_image_path: str = "",
     width: int = 1080,
     height: int = 1920,
     font_path: str = "",
 ) -> Image.Image:
-    """Render a 1080x1920 bright educational infographic card inside safe center window (y=300..1180)."""
-    base = _make_vertical_gradient(width, height, (15, 30, 56), (18, 52, 74)).convert("RGBA")
+    """Render a 1080x1920 dark-editorial infographic card inside safe center window (y=422..1248)."""
+    base: Optional[Image.Image] = None
+    if backdrop_image_path and os.path.isfile(backdrop_image_path):
+        try:
+            with Image.open(backdrop_image_path) as raw_bg:
+                bg_img = ImageOps.exif_transpose(raw_bg).convert("RGB")
+            bg_img = _cover_resize(bg_img, width, height, y_bias=0.45).filter(ImageFilter.GaussianBlur(radius=28))
+            scrim = Image.new("RGB", (width, height), (10, 15, 28))
+            base = Image.blend(bg_img, scrim, alpha=0.66).convert("RGBA")
+        except Exception:
+            base = None
+    if base is None:
+        base = _make_vertical_gradient(width, height, (12, 18, 32), (20, 29, 48)).convert("RGBA")
 
-    panel_x0 = 76
-    panel_x1 = width - 76
-    panel_y0 = 426
+    panel_x0 = 44
+    panel_x1 = width - 44
+    panel_y0 = 422
     panel_y1 = 1248
     panel_w = panel_x1 - panel_x0
     panel_h = panel_y1 - panel_y0
 
-    # Soft shadow behind white educational card panel
-    shadow_pad = 24
+    # Soft drop shadow behind dark editorial glass panel
+    shadow_pad = 26
     shadow_img = Image.new("RGBA", (panel_w + shadow_pad * 2, panel_h + shadow_pad * 2), (0, 0, 0, 0))
     ImageDraw.Draw(shadow_img).rounded_rectangle(
-        [(shadow_pad, shadow_pad + 6), (shadow_pad + panel_w, shadow_pad + panel_h + 6)],
-        radius=32,
-        fill=(0, 0, 0, 140),
+        [(shadow_pad, shadow_pad + 8), (shadow_pad + panel_w, shadow_pad + panel_h + 8)],
+        radius=30,
+        fill=(0, 0, 0, 155),
     )
-    shadow_img = shadow_img.filter(ImageFilter.GaussianBlur(radius=14))
+    shadow_img = shadow_img.filter(ImageFilter.GaussianBlur(radius=16))
     base.alpha_composite(shadow_img, dest=(panel_x0 - shadow_pad, panel_y0 - shadow_pad))
 
     draw = ImageDraw.Draw(base)
     draw.rounded_rectangle(
         [(panel_x0, panel_y0), (panel_x1, panel_y1)],
-        radius=32,
-        fill=(248, 250, 252, 248),
-        outline=(203, 213, 225, 230),
+        radius=30,
+        fill=(16, 23, 40, 238),
+        outline=(255, 255, 255, 58),
         width=2,
     )
-    # Top teal accent stripe
+    # Slim warm-gold top accent stripe
     draw.rounded_rectangle(
-        [(panel_x0 + 36, panel_y0 + 18), (panel_x1 - 36, panel_y0 + 28)],
-        radius=5,
-        fill=(20, 184, 166, 255),
+        [(panel_x0 + 36, panel_y0 + 18), (panel_x1 - 36, panel_y0 + 26)],
+        radius=4,
+        fill=(245, 158, 11, 245),
     )
 
-    inner_x0 = panel_x0 + 44
-    inner_x1 = panel_x1 - 44
+    inner_x0 = panel_x0 + 38
+    inner_x1 = panel_x1 - 38
     inner_w = inner_x1 - inner_x0
-    cur_y = panel_y0 + 46
+    cur_y = panel_y0 + 42
 
     norm_kind = (kind or "step_guide").strip().lower()
     kicker_clean = _clean_render_text(kicker) or (
         "한눈에 보는 비교" if norm_kind == "compare_table" else ("실전 체크 포인트" if norm_kind == "key_points" else "1분 실천 가이드")
     )
-    k_font = _load_font(size=26, bold=True, preferred_path=font_path)
+    k_font = _fit_single_line_font(draw, kicker_clean, max_width=max(120, inner_w - 44), start_size=30, min_size=22, font_path=font_path)
+    kicker_clean = _ellipsize_to_width(draw, kicker_clean, k_font, max(120, inner_w - 44))
     k_bb = draw.textbbox((0, 0), kicker_clean, font=k_font)
-    kw = min(inner_w, (k_bb[2] - k_bb[0]) + 40)
+    kw = min(inner_w, (k_bb[2] - k_bb[0]) + 44)
     kh = (k_bb[3] - k_bb[1]) + 18
-    k_bg = (79, 70, 229, 255) if norm_kind == "compare_table" else ((217, 119, 6, 255) if norm_kind == "key_points" else (15, 118, 110, 255))
+    if norm_kind == "compare_table":
+        k_bg = (245, 158, 11, 255)
+        k_fg = (15, 23, 42, 255)
+    elif norm_kind == "key_points":
+        k_bg = (234, 88, 12, 255)
+        k_fg = (255, 255, 255, 255)
+    else:
+        k_bg = (13, 148, 136, 255)
+        k_fg = (255, 255, 255, 255)
     draw.rounded_rectangle([(inner_x0, cur_y), (inner_x0 + kw, cur_y + kh)], radius=12, fill=k_bg)
-    draw.text((inner_x0 + 20 - k_bb[0], cur_y + 9 - k_bb[1]), kicker_clean, font=k_font, fill=(255, 255, 255, 255))
-    cur_y += kh + 18
+    draw.text((inner_x0 + 22 - k_bb[0], cur_y + 9 - k_bb[1]), kicker_clean, font=k_font, fill=k_fg)
+    cur_y += kh + 16
 
     title_clean = _clean_render_text(title) or "핵심 정리"
-    t_font = _load_font(size=42, bold=True, preferred_path=font_path)
+    title_words_len = len("".join(title_clean.split()))
+    t_font = _load_font(size=44, bold=True, preferred_path=font_path)
     t_lines = wrap_korean_text(draw, title_clean, t_font, max_width=inner_w, max_lines=2)
+    for sz in (52, 48, 44):
+        cand_f = _load_font(size=sz, bold=True, preferred_path=font_path)
+        cand_l = wrap_korean_text(draw, title_clean, cand_f, max_width=inner_w, max_lines=2)
+        if cand_l and len("".join("".join(cand_l).split())) >= title_words_len:
+            t_font = cand_f
+            t_lines = cand_l
+            break
     for ln in t_lines:
         bb = draw.textbbox((0, 0), ln, font=t_font)
-        draw.text((inner_x0 - bb[0], cur_y - bb[1]), ln, font=t_font, fill=(15, 23, 42, 255))
+        draw.text((inner_x0 - bb[0], cur_y - bb[1]), ln, font=t_font, fill=(255, 255, 255, 255))
         cur_y += (bb[3] - bb[1]) + 10
     cur_y += 14
 
     if norm_kind == "compare_table":
-        avail_h = max(420, (panel_y1 - 36) - cur_y)
-        gap_h = 34
-        box_h = max(190, (avail_h - gap_h) // 2)
-        hdr_font = _load_font(size=30, bold=True, preferred_path=font_path)
-        item_font = _load_font(size=36, bold=True, preferred_path=font_path)
+        avail_h = max(440, (panel_y1 - 28) - cur_y)
+        gap_h = 30
+        box_h = max(200, (avail_h - gap_h) // 2)
+        hdr_font = _load_font(size=34, bold=True, preferred_path=font_path)
 
         l_list = [_clean_render_text(x) for x in (left_items or []) if _clean_render_text(x)][:3]
         r_list = [_clean_render_text(x) for x in (right_items or []) if _clean_render_text(x)][:3]
@@ -1653,71 +2387,133 @@ def render_edu_info_card(
         panels = [
             (
                 cur_y,
-                (239, 246, 255, 255),
-                (96, 165, 250, 230),
-                (29, 78, 216, 255),
+                (28, 38, 60, 240),
+                (148, 163, 184, 120),
+                2,
+                (71, 85, 105, 255),
+                (255, 255, 255, 255),
                 _clean_render_text(left_title) or "일반 연습 · 기존 방식",
                 l_list or ["정해진 패턴 반복 위주", "수동적 동작 습득"],
-                (30, 41, 59, 255),
+                (226, 232, 240, 255),
+                (148, 163, 184, 230),
             ),
             (
                 cur_y + box_h + gap_h,
-                (236, 253, 245, 255),
-                (20, 184, 166, 240),
-                (15, 118, 110, 255),
+                (16, 44, 48, 245),
+                (245, 158, 11, 235),
+                3,
+                (245, 158, 11, 255),
+                (15, 23, 42, 255),
                 _clean_render_text(right_title) or "핵심 운동 · 개선 포인트",
                 r_list or ["예측 불가 상황 즉각 반응", "균형·집중력 동시 향상"],
-                (15, 23, 42, 255),
+                (255, 255, 255, 255),
+                (245, 158, 11, 255),
             ),
         ]
 
-        for box_y, bg_c, border_c, badge_c, h_txt, b_items, txt_c in panels:
+        text_max_w = inner_w - 86
+        for box_y, bg_c, border_c, border_w, badge_c, badge_fg, h_txt, b_items, txt_c, dot_c in panels:
             draw.rounded_rectangle(
                 [(inner_x0, box_y), (inner_x1, box_y + box_h)],
                 radius=22,
                 fill=bg_c,
                 outline=border_c,
-                width=3,
+                width=border_w,
             )
-            h_bb = draw.textbbox((0, 0), h_txt, font=hdr_font)
-            hw = min(inner_w - 48, (h_bb[2] - h_bb[0]) + 34)
-            hh = (h_bb[3] - h_bb[1]) + 14
-            draw.rounded_rectangle([(inner_x0 + 24, box_y + 20), (inner_x0 + 24 + hw, box_y + 20 + hh)], radius=10, fill=badge_c)
-            draw.text((inner_x0 + 41 - h_bb[0], box_y + 27 - h_bb[1]), h_txt, font=hdr_font, fill=(255, 255, 255, 255))
+            h_font = _fit_single_line_font(draw, h_txt, max_width=max(120, inner_w - 88), start_size=34, min_size=24, font_path=font_path)
+            h_draw_txt = _ellipsize_to_width(draw, h_txt, h_font, max(120, inner_w - 88))
+            h_bb = draw.textbbox((0, 0), h_draw_txt, font=h_font)
+            hw = min(inner_w - 48, (h_bb[2] - h_bb[0]) + 40)
+            hh = (h_bb[3] - h_bb[1]) + 16
+            draw.rounded_rectangle(
+                [(inner_x0 + 24, box_y + 18), (inner_x0 + 24 + hw, box_y + 18 + hh)],
+                radius=11,
+                fill=badge_c,
+            )
+            draw.text((inner_x0 + 44 - h_bb[0], box_y + 26 - h_bb[1]), h_draw_txt, font=h_font, fill=badge_fg)
 
-            iy = box_y + 20 + hh + 18
-            for row_txt in b_items:
-                if iy + 36 > box_y + box_h - 14:
+            body_top = box_y + 18 + hh + 14
+            body_bottom = box_y + box_h - 14
+            body_avail_h = max(60, body_bottom - body_top)
+
+            chosen_item_font = _load_font(size=36, bold=True, preferred_path=font_path)
+            chosen_layouts: List[Tuple[List[str], List[int]]] = []
+            chosen_total_h = 0
+            for fsz in (44, 40, 36):
+                cand_f = _load_font(size=fsz, bold=True, preferred_path=font_path)
+                row_gap_px = 14 if fsz >= 40 else 10
+                line_gap_px = 8
+                layouts: List[Tuple[List[str], List[int]]] = []
+                tot_h = 0
+                all_fit = True
+                for idx_r, row_txt in enumerate(b_items):
+                    w_lines = wrap_korean_text(draw, row_txt, cand_f, max_width=text_max_w, max_lines=2)
+                    if len("".join("".join(w_lines).split())) < len("".join(row_txt.split())):
+                        all_fit = False
+                    l_heights = [max(fsz, draw.textbbox((0, 0), ln, font=cand_f)[3] - draw.textbbox((0, 0), ln, font=cand_f)[1]) for ln in w_lines]
+                    layouts.append((w_lines, l_heights))
+                    tot_h += sum(l_heights) + max(0, len(l_heights) - 1) * line_gap_px
+                    if idx_r + 1 < len(b_items):
+                        tot_h += row_gap_px
+                chosen_item_font = cand_f
+                chosen_layouts = layouts
+                chosen_total_h = tot_h
+                if all_fit and tot_h <= body_avail_h:
                     break
-                wrapped = wrap_korean_text(draw, f"• {row_txt}", item_font, max_width=inner_w - 52, max_lines=2)
-                for wln in wrapped:
-                    if iy + 34 > box_y + box_h - 12:
+
+            row_gap_px = 14 if getattr(chosen_item_font, "size", 36) >= 40 else 10
+            line_gap_px = 8
+            iy = body_top + max(0, (body_avail_h - chosen_total_h) // 2)
+            dot_r = 6
+            dot_cx = inner_x0 + 34
+            text_x = inner_x0 + 54
+            for w_lines, l_heights in chosen_layouts:
+                if not w_lines or iy + l_heights[0] > body_bottom + 4:
+                    break
+                # Draw OS-independent crisp circular bullet aligned to first line center
+                dot_cy = iy + l_heights[0] // 2
+                draw.ellipse(
+                    [(dot_cx - dot_r, dot_cy - dot_r), (dot_cx + dot_r, dot_cy + dot_r)],
+                    fill=dot_c,
+                )
+                for ln, lh in zip(w_lines, l_heights):
+                    if iy + lh > body_bottom + 6:
                         break
-                    wbb = draw.textbbox((0, 0), wln, font=item_font)
-                    draw.text((inner_x0 + 26 - wbb[0], iy - wbb[1]), wln, font=item_font, fill=txt_c)
-                    iy += (wbb[3] - wbb[1]) + 10
-                iy += 4
+                    wbb = draw.textbbox((0, 0), ln, font=chosen_item_font)
+                    draw.text((text_x - wbb[0], iy - wbb[1]), ln, font=chosen_item_font, fill=txt_c)
+                    iy += lh + line_gap_px
+                iy += max(0, row_gap_px - line_gap_px)
 
         # Centered VS badge cleanly bridging the two boxes
         vs_cy = cur_y + box_h + gap_h // 2
         vs_cx = width // 2
-        vs_r = 30
-        draw.ellipse([(vs_cx - vs_r, vs_cy - vs_r), (vs_cx + vs_r, vs_cy + vs_r)], fill=(245, 158, 11, 255), outline=(255, 255, 255, 255), width=3)
-        vs_font = _load_font(size=24, bold=True, preferred_path=font_path)
+        vs_r = 34
+        draw.ellipse(
+            [(vs_cx - vs_r, vs_cy - vs_r), (vs_cx + vs_r, vs_cy + vs_r)],
+            fill=(245, 158, 11, 255),
+            outline=(16, 23, 40, 255),
+            width=4,
+        )
+        vs_font = _load_font(size=28, bold=True, preferred_path=font_path)
         vbb = draw.textbbox((0, 0), "VS", font=vs_font)
-        draw.text((vs_cx - (vbb[2] - vbb[0]) // 2 - vbb[0], vs_cy - (vbb[3] - vbb[1]) // 2 - vbb[1]), "VS", font=vs_font, fill=(15, 23, 42, 255))
+        draw.text(
+            (vs_cx - (vbb[2] - vbb[0]) // 2 - vbb[0], vs_cy - (vbb[3] - vbb[1]) // 2 - vbb[1]),
+            "VS",
+            font=vs_font,
+            fill=(15, 23, 42, 255),
+        )
 
     else:
         has_illust = bool(illustration_path and os.path.isfile(illustration_path))
         list_items = [_clean_render_text(x) for x in (items or []) if _clean_render_text(x)][:3]
         if not list_items:
-            list_items = ["허리를 바르게 세우고 편안히 호흡해요", "무리하지 않고 천천히 동작을 따라 해요", "하루 1분씩 꾸준히 반복하는 게 핵심이에요"]
+            list_items = ["허리를 바르게 세우고 편안히 호흡합니다", "무리하지 않고 천천히 동작을 따라 합니다", "하루 1분씩 꾸준히 반복해 보세요"]
 
         if norm_kind == "step_guide" and has_illust:
             try:
                 with Image.open(illustration_path) as raw_ill:
                     ill_im = ImageOps.exif_transpose(raw_ill).convert("RGB")
-                ill_h = min(335, max(230, (panel_y1 - 310) - cur_y))
+                ill_h = min(268, max(200, (panel_y1 - 356) - cur_y))
                 edge_rgb = ill_im.getpixel((min(8, ill_im.width - 1), min(8, ill_im.height - 1)))
                 ill_bg = Image.new("RGBA", (inner_w, ill_h), (*edge_rgb, 255))
                 contained = ImageOps.contain(ill_im, (inner_w - 16, ill_h - 16), method=Image.Resampling.LANCZOS).convert("RGBA")
@@ -1728,7 +2524,7 @@ def render_edu_info_card(
                 ImageDraw.Draw(ill_bg).rounded_rectangle(
                     [(0, 0), (inner_w - 1, ill_h - 1)],
                     radius=20,
-                    outline=(203, 213, 225, 220),
+                    outline=(255, 255, 255, 65),
                     width=2,
                 )
                 base.alpha_composite(ill_bg, dest=(inner_x0, cur_y))
@@ -1737,16 +2533,40 @@ def render_edu_info_card(
                 has_illust = False
 
         n_rows = max(1, len(list_items))
-        avail_h = max(240, (panel_y1 - 28) - cur_y)
+        avail_h = max(250, (panel_y1 - 26) - cur_y)
         row_gap = 12 if has_illust else 18
-        row_h = min(176, max(82, (avail_h - row_gap * max(0, n_rows - 1)) // n_rows))
-        num_font = _load_font(size=26 if has_illust else 32, bold=True, preferred_path=font_path)
-        body_font = _load_font(size=29 if has_illust else 35, bold=True, preferred_path=font_path)
+        row_h = min(184, max(92, (avail_h - row_gap * max(0, n_rows - 1)) // n_rows))
+        num_font = _load_font(size=32 if has_illust else 38, bold=True, preferred_path=font_path)
+        size_candidates = (38, 35, 32) if has_illust else (44, 40, 36)
 
         is_key = norm_kind == "key_points"
-        card_bg = (255, 251, 235, 255) if is_key else (255, 255, 255, 255)
-        card_border = (252, 211, 77, 230) if is_key else (203, 213, 225, 220)
-        badge_bg = (217, 119, 6, 255) if is_key else (13, 148, 136, 255)
+        card_bg = (28, 39, 62, 242)
+        card_border = (245, 158, 11, 130) if is_key else (45, 212, 191, 120)
+        badge_bg = (245, 158, 11, 255) if is_key else (20, 184, 166, 255)
+        badge_fg = (15, 23, 42, 255)
+
+        b_size = 54 if has_illust else 66
+        text_x = inner_x0 + 20 + b_size + 22
+        max_txt_w = inner_x1 - text_x - 20
+
+        # Pick largest readable uniform font size that fits all rows cleanly
+        chosen_body_font = _load_font(size=size_candidates[-1], bold=True, preferred_path=font_path)
+        for fsz in size_candidates:
+            cand_f = _load_font(size=fsz, bold=True, preferred_path=font_path)
+            fits_all = True
+            for row_txt in list_items:
+                w_lines = wrap_korean_text(draw, row_txt, cand_f, max_width=max_txt_w, max_lines=2)
+                if len("".join("".join(w_lines).split())) < len("".join(row_txt.split())):
+                    fits_all = False
+                    break
+                l_hs = [max(fsz, draw.textbbox((0, 0), ln, font=cand_f)[3] - draw.textbbox((0, 0), ln, font=cand_f)[1]) for ln in w_lines]
+                tot_h = sum(l_hs) + max(0, len(l_hs) - 1) * 8
+                if tot_h > row_h - (16 if has_illust else 20):
+                    fits_all = False
+                    break
+            if fits_all:
+                chosen_body_font = cand_f
+                break
 
         for idx_i, row_txt in enumerate(list_items):
             draw.rounded_rectangle(
@@ -1756,26 +2576,26 @@ def render_edu_info_card(
                 outline=card_border,
                 width=2,
             )
-            b_size = 46 if has_illust else 56
             bx = inner_x0 + 20
             by = cur_y + (row_h - b_size) // 2
-            draw.rounded_rectangle([(bx, by), (bx + b_size, by + b_size)], radius=13, fill=badge_bg)
+            draw.rounded_rectangle([(bx, by), (bx + b_size, by + b_size)], radius=14, fill=badge_bg)
             b_str = f"0{idx_i + 1}" if not is_key else f"{idx_i + 1}"
             nbb = draw.textbbox((0, 0), b_str, font=num_font)
             draw.text(
                 (bx + (b_size - (nbb[2] - nbb[0])) // 2 - nbb[0], by + (b_size - (nbb[3] - nbb[1])) // 2 - nbb[1]),
                 b_str,
                 font=num_font,
-                fill=(255, 255, 255, 255),
+                fill=badge_fg,
             )
-            text_x = bx + b_size + 20
-            lines = wrap_korean_text(draw, row_txt, body_font, max_width=inner_x1 - text_x - 20, max_lines=2)
-            total_txt_h = len(lines) * (body_font.size + 6)
-            ty = cur_y + max(14, (row_h - total_txt_h) // 2)
-            for ln in lines:
-                bb = draw.textbbox((0, 0), ln, font=body_font)
-                draw.text((text_x - bb[0], ty - bb[1]), ln, font=body_font, fill=(15, 23, 42, 255))
-                ty += (bb[3] - bb[1]) + 10
+            lines = wrap_korean_text(draw, row_txt, chosen_body_font, max_width=max_txt_w, max_lines=2)
+            l_boxes = [draw.textbbox((0, 0), ln, font=chosen_body_font) for ln in lines]
+            l_heights = [max(getattr(chosen_body_font, "size", 34), bb[3] - bb[1]) for bb in l_boxes]
+            line_gap = 8
+            total_txt_h = sum(l_heights) + max(0, len(l_heights) - 1) * line_gap
+            ty = cur_y + max(8, (row_h - total_txt_h) // 2)
+            for ln, bb, lh in zip(lines, l_boxes, l_heights):
+                draw.text((text_x - bb[0], ty - bb[1]), ln, font=chosen_body_font, fill=(248, 250, 252, 255))
+                ty += lh + line_gap
             cur_y += row_h + row_gap
 
     return base.convert("RGB")
@@ -1809,7 +2629,7 @@ def render_blog_guide_card(
     cur_y += kh + 18
 
     title_clean = _clean_render_text(title) or "집에서 1분 실천 가이드"
-    t_font = _load_font(size=44, bold=True, preferred_path=font_path)
+    t_font = _load_font(size=46, bold=True, preferred_path=font_path)
     t_lines = wrap_korean_text(draw, title_clean, t_font, max_width=inner_w, max_lines=2)
     for ln in t_lines:
         bb = draw.textbbox((0, 0), ln, font=t_font)
@@ -1822,7 +2642,7 @@ def render_blog_guide_card(
         try:
             with Image.open(illustration_path) as raw_ill:
                 ill_im = ImageOps.exif_transpose(raw_ill).convert("RGB")
-            ill_h = 450
+            ill_h = 430
             edge_rgb = ill_im.getpixel((min(8, ill_im.width - 1), min(8, ill_im.height - 1)))
             ill_bg = Image.new("RGBA", (inner_w, ill_h), (*edge_rgb, 255))
             contained = ImageOps.contain(ill_im, (inner_w - 16, ill_h - 16), method=Image.Resampling.LANCZOS).convert("RGBA")
@@ -1835,19 +2655,19 @@ def render_blog_guide_card(
                 width=2,
             )
             base.alpha_composite(ill_bg, dest=(inner_x0, cur_y))
-            cur_y += ill_h + 20
+            cur_y += ill_h + 18
         except Exception:
             has_illust = False
 
     list_items = [_clean_render_text(x) for x in (items or []) if _clean_render_text(x)][:3]
     if not list_items:
-        list_items = ["허리를 곧게 펴고 편안하게 준비 자세를 잡아요", "호흡을 고르며 무리 없이 1분 동안 천천히 움직여요", "매일 잠들기 전 5회씩 가볍게 반복해 보세요"]
+        list_items = ["허리를 곧게 펴고 편안하게 준비 자세를 잡습니다", "호흡을 고르며 무리 없이 1분 동안 천천히 움직입니다", "매일 잠들기 전 5회씩 가볍게 반복해 보세요"]
 
     avail_h = max(240, (size - 48) - cur_y)
     gap = 14
-    row_h = min(190, max(84, (avail_h - gap * max(0, len(list_items) - 1)) // max(1, len(list_items))))
-    num_font = _load_font(size=28 if has_illust else 34, bold=True, preferred_path=font_path)
-    body_font = _load_font(size=30 if has_illust else 36, bold=True, preferred_path=font_path)
+    row_h = min(190, max(88, (avail_h - gap * max(0, len(list_items) - 1)) // max(1, len(list_items))))
+    num_font = _load_font(size=30 if has_illust else 36, bold=True, preferred_path=font_path)
+    body_font = _load_font(size=34 if has_illust else 40, bold=True, preferred_path=font_path)
 
     for idx_i, row_txt in enumerate(list_items):
         draw.rounded_rectangle(
@@ -1857,7 +2677,7 @@ def render_blog_guide_card(
             outline=(153, 246, 228, 255),
             width=2,
         )
-        b_size = 50 if has_illust else 60
+        b_size = 52 if has_illust else 62
         bx = inner_x0 + 20
         by = cur_y + (row_h - b_size) // 2
         draw.rounded_rectangle([(bx, by), (bx + b_size, by + b_size)], radius=14, fill=(15, 118, 110, 255))
@@ -1871,12 +2691,13 @@ def render_blog_guide_card(
         )
         text_x = bx + b_size + 20
         lines = wrap_korean_text(draw, row_txt, body_font, max_width=inner_x1 - text_x - 20, max_lines=2)
-        total_txt_h = len(lines) * (body_font.size + 6)
-        ty = cur_y + max(14, (row_h - total_txt_h) // 2)
-        for ln in lines:
-            bb = draw.textbbox((0, 0), ln, font=body_font)
+        l_boxes = [draw.textbbox((0, 0), ln, font=body_font) for ln in lines]
+        l_heights = [max(getattr(body_font, "size", 34), bb[3] - bb[1]) for bb in l_boxes]
+        total_txt_h = sum(l_heights) + max(0, len(l_heights) - 1) * 8
+        ty = cur_y + max(10, (row_h - total_txt_h) // 2)
+        for ln, bb, lh in zip(lines, l_boxes, l_heights):
             draw.text((text_x - bb[0], ty - bb[1]), ln, font=body_font, fill=(15, 23, 42, 255))
-            ty += (bb[3] - bb[1]) + 10
+            ty += lh + 8
         cur_y += row_h + gap
 
     return base.convert("RGB")

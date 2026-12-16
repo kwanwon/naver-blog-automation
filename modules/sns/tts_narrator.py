@@ -23,7 +23,7 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
         "voice": "ko-KR-SunHiNeural",
         "rate": "+26%",
         "pitch": "+4Hz",
-        "fallback": "hyunsu_bright",
+        "fallback": "",
         "label": "🎙️ 여성 밝고 빠른 쇼츠 톤 (무료 0원 · 기본 추천)",
     },
     "hyunsu_news": {
@@ -63,8 +63,8 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
         "fallback_models": ["gemini-3.1-flash-tts-preview"],
         "voice": "Puck",
         "tempo": 1.08,
-        "speech_style": "energetic, cheerful, fast-paced, charismatic YouTube Shorts host voice with lively pitch variation and crisp emphasis",
-        "fallback": "female_bright",
+        "speech_style": "energetic, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, lively pitch variation, never flat or robotic",
+        "fallback": "hyunsu_bright",
         "label": "⚡ 활기찬 쇼츠 크리에이터 (Gemini 3.8 · 선택/약 20원)",
     },
     "gemini_news": {
@@ -83,7 +83,7 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
         "fallback_models": ["gemini-3.1-flash-tts-preview"],
         "voice": "Kore",
         "tempo": 1.08,
-        "speech_style": "bright, enthusiastic, fast-paced Korean YouTube Shorts host voice with warm energy and crisp rhythm",
+        "speech_style": "bright, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, crisp conversational rhythm, never flat or robotic",
         "fallback": "female_bright",
         "label": "✨ 밝고 통통 튀는 여성 성우 (Gemini 3.8 · 선택/약 20원)",
     },
@@ -110,7 +110,7 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
             "explaining exciting kids martial arts highlights. Natural conversational rhythm, "
             "upbeat energy, zero stiff announcer tone."
         ),
-        "fallback": "gemini_story",
+        "fallback": "gemini_bright_f",
         "label": "🎙️ OpenAI 대화체 성우 (크레딧 충전 시 · 자동 폴백)",
     },
     "none": {
@@ -123,6 +123,7 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
 }
 
 _SSL_CA_LOADED = False
+_THREAD_STATE = threading.local()
 
 
 _CONNECTIVE_PAUSE_RE = re.compile(
@@ -200,15 +201,40 @@ def _clean_tts_text(raw: str) -> str:
     return _add_natural_korean_pauses(text)
 
 
+def _adjust_edge_rate(base_rate: str, speech_speed: str) -> str:
+    """Shift edge-tts percentage rate string by speech_speed preset ('slow'|'normal'|'fast')."""
+    m = re.search(r"([+-]?\d+)", str(base_rate or "0"))
+    base_pct = int(m.group(1)) if m else 0
+    sp = str(speech_speed or "normal").strip().lower()
+    delta = 10 if sp == "fast" else (-8 if sp == "slow" else 0)
+    clamped = max(0, min(45, base_pct + delta))
+    return f"+{clamped}%"
+
+
+def _speed_multiplier(speech_speed: str) -> float:
+    sp = str(speech_speed or "normal").strip().lower()
+    if sp == "fast":
+        return 1.09
+    if sp == "slow":
+        return 0.93
+    return 1.0
+
+
 def compute_scene_voice_padding(
     scene_index: int,
     total_scenes: int,
     transition_sec: float = 0.22,
+    tight: bool = False,
 ) -> Tuple[float, float]:
     """Compute (lead_sec, tail_sec) silence padding around a scene voiceover for natural transition breathing."""
     t_sec = max(0.0, float(transition_sec or 0.0))
+    is_last = scene_index >= max(1, int(total_scenes)) - 1
+    if tight:
+        lead_sec = 0.05 if scene_index <= 0 else round(t_sec + 0.12, 2)
+        tail_sec = 0.42 if is_last else round(t_sec + 0.16, 2)
+        return lead_sec, tail_sec
     lead_sec = 0.06 if scene_index <= 0 else round(t_sec + 0.12, 2)
-    tail_sec = 0.42 if scene_index >= max(1, int(total_scenes)) - 1 else 0.34
+    tail_sec = 0.42 if is_last else 0.34
     return lead_sec, tail_sec
 
 
@@ -233,24 +259,27 @@ def probe_audio_duration(audio_path: str) -> float:
         except Exception:
             pass
         return 0.0
-    proc = run_subprocess_safe(
-        [
-            ffprobe,
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-            audio_path,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    if proc.returncode != 0:
+    try:
+        proc = run_subprocess_safe(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                audio_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            return 0.0
+        info = json.loads(proc.stdout or "{}")
+    except Exception:
         return 0.0
-    info = json.loads(proc.stdout or "{}")
     fmt_dur = (info.get("format") or {}).get("duration")
     if fmt_dur is not None:
         try:
@@ -301,7 +330,7 @@ async def _edge_tts_save_async(
     # Do NOT pass proxy=... explicitly; Bing WSS returns 403 when forced through local HTTP proxy
     retry_delays = (0.7, 1.4, 2.2)
     for attempt in range(max(1, int(max_attempts))):
-        eff_pitch = "+0Hz" if (attempt >= 2 and pitch != "+0Hz") else pitch
+        eff_pitch = pitch
         try:
             communicator = edge_tts.Communicate(
                 text=text,
@@ -368,11 +397,17 @@ def _gemini_tts_save(text: str, out_mp3: str, profile: Dict[str, Any]) -> None:
         if m_str and m_str not in candidate_models:
             candidate_models.append(m_str)
 
+    locked_model = str(getattr(_THREAD_STATE, "locked_gemini_model", "") or "").strip()
+    if locked_model and locked_model in candidate_models:
+        candidate_models = [locked_model]
+
     voice_name = str(profile.get("voice") or "Puck")
     speech_style = str(profile.get("speech_style") or "").strip()
 
     last_err: Exception | None = None
-    resp_data: Dict[str, Any] = {}
+    raw_audio = b""
+    mime_type = "audio/L16;codec=pcm;rate=24000"
+    used_model = ""
 
     for model_name in candidate_models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
@@ -417,6 +452,28 @@ def _gemini_tts_save(text: str, out_mp3: str, profile: Dict[str, Any]) -> None:
                 if resp.status_code != 200:
                     raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
                 resp_data = resp.json()
+                candidates = resp_data.get("candidates") or []
+                parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+                inline = next(
+                    (
+                        p.get("inlineData")
+                        for p in parts
+                        if isinstance(p, dict)
+                        and isinstance(p.get("inlineData"), dict)
+                        and p["inlineData"].get("data")
+                    ),
+                    {},
+                )
+                b64_data = str(inline.get("data") or "")
+                cand_mime = str(inline.get("mimeType") or "audio/L16;codec=pcm;rate=24000")
+                if not b64_data:
+                    raise RuntimeError("Gemini TTS returned empty inlineData audio.")
+                cand_raw = base64.b64decode(b64_data)
+                if len(cand_raw) < 512:
+                    raise RuntimeError("Gemini TTS decoded audio is too short.")
+                raw_audio = cand_raw
+                mime_type = cand_mime
+                used_model = model_name
                 break
             except Exception as exc:
                 last_err = exc
@@ -424,27 +481,14 @@ def _gemini_tts_save(text: str, out_mp3: str, profile: Dict[str, Any]) -> None:
                     time.sleep(1.2)
                     continue
                 break
-        if resp_data:
+        if len(raw_audio) >= 512:
+            if used_model and getattr(_THREAD_STATE, "lock_gemini_model", False):
+                _THREAD_STATE.locked_gemini_model = used_model
             break
-    if not resp_data:
+    if len(raw_audio) < 512:
         if last_err:
             raise last_err
-        raise RuntimeError("Gemini TTS returned no response data.")
-
-    candidates = resp_data.get("candidates") or []
-    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
-    inline = next(
-        (p.get("inlineData") for p in parts if isinstance(p, dict) and isinstance(p.get("inlineData"), dict) and p["inlineData"].get("data")),
-        {},
-    )
-    b64_data = str(inline.get("data") or "")
-    mime_type = str(inline.get("mimeType") or "audio/L16;codec=pcm;rate=24000")
-    if not b64_data:
-        raise RuntimeError("Gemini TTS returned empty inlineData audio.")
-
-    raw_audio = base64.b64decode(b64_data)
-    if len(raw_audio) < 512:
-        raise RuntimeError("Gemini TTS decoded audio is too short.")
+        raise RuntimeError("Gemini TTS returned no valid audio data.")
 
     is_wav = raw_audio[:4] == b"RIFF" or "wav" in mime_type.lower()
     rate_match = re.search(r"rate=(\d+)", mime_type)
@@ -542,16 +586,15 @@ def _openai_tts_save(text: str, out_mp3: str, profile: Dict[str, Any]) -> None:
 
 
 def _trim_and_normalize_voice(raw_mp3: str, out_mp3: str, tempo: float = 1.0) -> None:
-    """Apply optional tempo boost, strip silence edges, and normalize loudness cleanly."""
+    """Conservatively strip dead silence while preserving natural trailing syllable decay, apply tempo, and normalize."""
     ffmpeg = find_ffmpeg()
-    parts = []
-    if tempo > 1.01 and tempo <= 1.6:
+    parts = [
+        "silenceremove=start_periods=1:start_duration=0.01:start_threshold=-55dB:start_silence=0.03,"
+        "areverse,silenceremove=start_periods=1:start_duration=0.01:start_threshold=-55dB:start_silence=0.10,areverse"
+    ]
+    if 0.75 <= tempo < 0.99 or 1.01 < tempo <= 1.6:
         parts.append(f"atempo={tempo:.2f}")
-    parts.append(
-        "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB,"
-        "areverse,silenceremove=start_periods=1:start_duration=0.03:start_threshold=-45dB,areverse"
-    )
-    parts.append("aresample=48000,dynaudnorm=f=150:g=15")
+    parts.append("aresample=48000,dynaudnorm=f=150:g=15:m=5")
     filter_expr = ",".join(parts)
 
     cmd = [
@@ -585,22 +628,28 @@ def _synthesize_with_profile(
     raw_mp3: str,
     profile: Dict[str, Any],
     timeout_sec: float,
+    speech_speed: str = "normal",
 ) -> float:
     """Synthesize to raw_mp3 and return post-process tempo factor."""
     engine = str(profile.get("engine") or "edge")
+    mult = _speed_multiplier(speech_speed)
     if engine == "gemini":
         _gemini_tts_save(clean, raw_mp3, profile)
-        return float(profile.get("tempo") or 1.0)
+        base_tempo = float(profile.get("tempo") or 1.0)
+        return round(min(1.38, max(0.85, base_tempo * mult)), 3)
     if engine == "openai":
-        _openai_tts_save(clean, raw_mp3, profile)
+        eff_profile = dict(profile)
+        eff_profile["speed"] = round(min(1.45, max(0.80, float(profile.get("speed") or 1.15) * mult)), 3)
+        _openai_tts_save(clean, raw_mp3, eff_profile)
         return 1.0
     if engine == "edge":
+        rate_str = _adjust_edge_rate(str(profile["rate"]), speech_speed)
         _run_coro_safely(
             _edge_tts_save_async(
                 text=clean,
                 out_mp3=raw_mp3,
                 voice=str(profile["voice"]),
-                rate=str(profile["rate"]),
+                rate=rate_str,
                 pitch=str(profile["pitch"]),
             ),
             timeout_sec=timeout_sec,
@@ -614,6 +663,8 @@ def synthesize_text(
     out_mp3: str,
     voice_style: str = "female_bright",
     timeout_sec: float = 65.0,
+    speech_speed: str = "normal",
+    allow_fallback: bool = True,
 ) -> Tuple[str, float]:
     """Synthesize spoken Korean MP3 and return (file_path, exact_duration_sec)."""
     profile = VOICE_PROFILES.get(voice_style) or VOICE_PROFILES["female_bright"]
@@ -627,6 +678,8 @@ def synthesize_text(
     if parent:
         os.makedirs(parent, exist_ok=True)
 
+    can_fallback = bool(allow_fallback) and not bool(getattr(_THREAD_STATE, "disable_per_scene_fallback", False))
+
     fd, raw_tmp = tempfile.mkstemp(prefix="lion_tts_raw_", suffix=".mp3", dir=parent or None)
     os.close(fd)
     try:
@@ -637,11 +690,16 @@ def synthesize_text(
             tried_keys.add(active_key)
             active_profile = VOICE_PROFILES[active_key]
             try:
-                tempo = _synthesize_with_profile(clean, raw_tmp, active_profile, timeout_sec=timeout_sec)
+                if str(speech_speed or "normal").strip().lower() != "normal":
+                    tempo = _synthesize_with_profile(
+                        clean, raw_tmp, active_profile, timeout_sec=timeout_sec, speech_speed=speech_speed
+                    )
+                else:
+                    tempo = _synthesize_with_profile(clean, raw_tmp, active_profile, timeout_sec=timeout_sec)
                 break
             except Exception as err:
                 fb_key = str(active_profile.get("fallback") or "")
-                if fb_key and fb_key in VOICE_PROFILES and fb_key not in tried_keys:
+                if can_fallback and fb_key and fb_key in VOICE_PROFILES and fb_key not in tried_keys:
                     print(
                         f"[Step 2] [TTSNarrator] 성우({active_key}) 실패({err}) -> "
                         f"폴백({fb_key}) 전환 (상태: 시도)"
@@ -672,74 +730,151 @@ def synthesize_storyboard_voices(
     work_dir: str,
     allow_silent_fallback: bool = False,
 ) -> bool:
-    """Generate per-scene TTS voiceovers with pacing, Pass-2 recovery, and mute/half-mute protection."""
+    """Generate per-scene TTS voiceovers with single-voice lock, Pass-2 recovery, and mute/half-mute protection."""
     if storyboard.voice_style == "none":
         return False
 
     ordered = storyboard.ordered_scenes()
     total_scenes = len(ordered)
     t_sec = float(getattr(storyboard.render, "transition_sec", 0.22) or 0.0)
-    engine = str((VOICE_PROFILES.get(storyboard.voice_style) or {}).get("engine") or "edge")
+    speech_speed = str(getattr(storyboard.render, "speech_speed", "normal") or "normal").strip().lower()
+    target_dur = float(getattr(storyboard.render, "target_duration_sec", 0.0) or 0.0)
+    tight_pad = (speech_speed == "fast") or (0.0 < target_dur <= 45.0)
 
-    succeeded_count = 0
-    failed_scenes: list[Tuple[int, Any, str, str]] = []
+    # Build whole-storyboard single-voice fallback chain so a video NEVER mixes two different narrators
+    start_key = storyboard.voice_style if storyboard.voice_style in VOICE_PROFILES else "female_bright"
+    voice_chain: list[str] = []
+    cur_key = start_key
+    while cur_key and cur_key in VOICE_PROFILES and cur_key not in voice_chain:
+        voice_chain.append(cur_key)
+        cur_key = str(VOICE_PROFILES[cur_key].get("fallback") or "").strip()
 
-    for idx, scene in enumerate(ordered):
-        spoken = _clean_tts_text(scene.narration or scene.caption)
-        if not spoken:
-            continue
-        out_mp3 = os.path.join(work_dir, f"voice_{idx:02d}.mp3")
-        try:
-            if idx > 0:
-                if engine == "gemini":
-                    time.sleep(0.6)
-                elif engine == "edge":
-                    time.sleep(0.4)
-            path, voice_dur = synthesize_text(spoken, out_mp3, voice_style=storyboard.voice_style)
-            if path and voice_dur > 0.2:
-                lead_pad, tail_pad = compute_scene_voice_padding(idx, total_scenes, t_sec)
-                scene.voice_path = path
-                scene.duration = round(max(1.8, voice_dur + lead_pad + tail_pad), 2)
-                succeeded_count += 1
-            else:
-                scene.voice_path = ""
-                failed_scenes.append((idx, scene, spoken, out_mp3))
-        except Exception as ex:
-            print(f"[Step 2] [TTSNarrator] 장면 {idx + 1} 1차 음성 생성 실패(재시도 예약): {ex}")
-            scene.voice_path = ""
-            failed_scenes.append((idx, scene, spoken, out_mp3))
+    prev_disable_fb = getattr(_THREAD_STATE, "disable_per_scene_fallback", False)
+    prev_lock_gem = getattr(_THREAD_STATE, "lock_gemini_model", False)
+    prev_locked_model = getattr(_THREAD_STATE, "locked_gemini_model", "")
 
-    remaining_failures: list[Tuple[int, Any, str, str]] = []
-    if failed_scenes:
-        print(
-            f"[Step 2] [TTSNarrator] 누락 장면 {len(failed_scenes)}건 2차 복구 시도 "
-            f"(장면 {[i + 1 for i, *_ in failed_scenes]}) (상태: 시도)"
-        )
-        time.sleep(2.0)
-        for idx, scene, spoken, out_mp3 in failed_scenes:
-            try:
-                path, voice_dur = synthesize_text(spoken, out_mp3, voice_style=storyboard.voice_style)
-                if path and voice_dur > 0.2:
-                    lead_pad, tail_pad = compute_scene_voice_padding(idx, total_scenes, t_sec)
-                    scene.voice_path = path
-                    scene.duration = round(max(1.8, voice_dur + lead_pad + tail_pad), 2)
-                    succeeded_count += 1
-                    print(f"[Step 2] [TTSNarrator] 장면 {idx + 1} 2차 음성 복구 완료 (상태: 성공)")
+    last_succeeded_count = 0
+    last_remaining_failures: list[Tuple[int, Any, str, str]] = []
+
+    try:
+        _THREAD_STATE.disable_per_scene_fallback = True
+        _THREAD_STATE.lock_gemini_model = True
+
+        for chain_idx, candidate_voice in enumerate(voice_chain):
+            _THREAD_STATE.locked_gemini_model = ""
+            engine = str((VOICE_PROFILES.get(candidate_voice) or {}).get("engine") or "edge")
+            for sc in ordered:
+                sc.voice_path = ""
+
+            succeeded_count = 0
+            failed_scenes: list[Tuple[int, Any, str, str]] = []
+
+            for idx, scene in enumerate(ordered):
+                spoken = _clean_tts_text(scene.narration or scene.caption)
+                if not spoken:
                     continue
-            except Exception as ex2:
-                print(f"[Step 2] [TTSNarrator] 장면 {idx + 1} 2차 음성 복구 실패: {ex2}")
-            scene.voice_path = ""
-            remaining_failures.append((idx, scene, spoken, out_mp3))
+                out_mp3 = os.path.join(work_dir, f"voice_{idx:02d}.mp3")
+                try:
+                    if idx > 0:
+                        if engine == "gemini":
+                            time.sleep(0.6)
+                        elif engine == "edge":
+                            time.sleep(0.4)
+                    if speech_speed != "normal":
+                        path, voice_dur = synthesize_text(
+                            spoken,
+                            out_mp3,
+                            voice_style=candidate_voice,
+                            speech_speed=speech_speed,
+                        )
+                    else:
+                        path, voice_dur = synthesize_text(spoken, out_mp3, voice_style=candidate_voice)
+                    if path and voice_dur > 0.2:
+                        lead_pad, tail_pad = (
+                            compute_scene_voice_padding(idx, total_scenes, t_sec, tight=True)
+                            if tight_pad
+                            else compute_scene_voice_padding(idx, total_scenes, t_sec)
+                        )
+                        scene.voice_path = path
+                        scene.duration = round(max(1.8, voice_dur + lead_pad + tail_pad), 2)
+                        succeeded_count += 1
+                    else:
+                        scene.voice_path = ""
+                        failed_scenes.append((idx, scene, spoken, out_mp3))
+                except Exception as ex:
+                    print(f"[Step 2] [TTSNarrator] 장면 {idx + 1} 1차 음성 생성 실패(재시도 예약): {ex}")
+                    scene.voice_path = ""
+                    failed_scenes.append((idx, scene, spoken, out_mp3))
+                    low_ex = str(ex).lower()
+                    if (
+                        idx == 0
+                        and chain_idx + 1 < len(voice_chain)
+                        and any(tok in low_ex for tok in ("api key is not configured", "http 401", "http 403"))
+                    ):
+                        break
 
-    if remaining_failures and succeeded_count > 0:
-        failed_nums = ", ".join(str(idx + 1) for idx, *_ in remaining_failures)
+            remaining_failures: list[Tuple[int, Any, str, str]] = []
+            if failed_scenes and not (succeeded_count == 0 and chain_idx + 1 < len(voice_chain)):
+                print(
+                    f"[Step 2] [TTSNarrator] 누락 장면 {len(failed_scenes)}건 2차 복구 시도 "
+                    f"(장면 {[i + 1 for i, *_ in failed_scenes]}, 성우={candidate_voice}) (상태: 시도)"
+                )
+                time.sleep(2.0)
+                for idx, scene, spoken, out_mp3 in failed_scenes:
+                    try:
+                        if speech_speed != "normal":
+                            path, voice_dur = synthesize_text(
+                                spoken,
+                                out_mp3,
+                                voice_style=candidate_voice,
+                                speech_speed=speech_speed,
+                            )
+                        else:
+                            path, voice_dur = synthesize_text(spoken, out_mp3, voice_style=candidate_voice)
+                        if path and voice_dur > 0.2:
+                            lead_pad, tail_pad = (
+                                compute_scene_voice_padding(idx, total_scenes, t_sec, tight=True)
+                                if tight_pad
+                                else compute_scene_voice_padding(idx, total_scenes, t_sec)
+                            )
+                            scene.voice_path = path
+                            scene.duration = round(max(1.8, voice_dur + lead_pad + tail_pad), 2)
+                            succeeded_count += 1
+                            print(f"[Step 2] [TTSNarrator] 장면 {idx + 1} 2차 음성 복구 완료 (상태: 성공)")
+                            continue
+                    except Exception as ex2:
+                        print(f"[Step 2] [TTSNarrator] 장면 {idx + 1} 2차 음성 복구 실패: {ex2}")
+                    scene.voice_path = ""
+                    remaining_failures.append((idx, scene, spoken, out_mp3))
+            elif failed_scenes:
+                remaining_failures = list(failed_scenes)
+
+            last_succeeded_count = succeeded_count
+            last_remaining_failures = remaining_failures
+
+            if not remaining_failures:
+                return succeeded_count > 0
+
+            if chain_idx + 1 < len(voice_chain):
+                next_voice = voice_chain[chain_idx + 1]
+                print(
+                    f"[Step 2] [TTSNarrator] 성우({candidate_voice}) 일부 장면 실패 -> "
+                    f"전체 장면을 동일 성우({next_voice})로 통일 재생성 (상태: 시도)"
+                )
+    finally:
+        _THREAD_STATE.disable_per_scene_fallback = prev_disable_fb
+        _THREAD_STATE.lock_gemini_model = prev_lock_gem
+        _THREAD_STATE.locked_gemini_model = prev_locked_model
+
+    if last_remaining_failures and last_succeeded_count > 0:
+        failed_nums = ", ".join(str(idx + 1) for idx, *_ in last_remaining_failures)
         raise RuntimeError(
             f"장면 {failed_nums} AI 성우 음성 생성에 실패했습니다(서버 응답 지연). "
             "중간 무음 영상을 막기 위해 중단했으니 잠시 후 다시 시도해 주세요."
         )
-    if remaining_failures and succeeded_count == 0 and not allow_silent_fallback:
+    if last_remaining_failures and last_succeeded_count == 0 and not allow_silent_fallback:
         raise RuntimeError(
             "모든 장면의 AI 성우 음성 생성에 실패했습니다. 네트워크·API 상태를 확인하거나 성우를 '없음'으로 선택해 주세요."
         )
 
-    return succeeded_count > 0
+    return last_succeeded_count > 0

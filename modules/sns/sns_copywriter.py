@@ -116,6 +116,22 @@ def _strip_json_fences(raw_text: str) -> str:
     return match.group(0) if match else text
 
 
+def _trim_balanced_highlight(text: str, max_len: int) -> str:
+    clean = " ".join(str(text or "").strip().split())
+    if not clean:
+        return ""
+    if len(clean) > max_len:
+        trimmed = clean[:max_len]
+        if " " in trimmed:
+            last_sp = trimmed.rfind(" ")
+            if last_sp >= max_len // 2:
+                trimmed = trimmed[:last_sp]
+        clean = trimmed.rstrip(" ,·")
+    if clean.count("*") % 2 == 1:
+        clean = clean.replace("*", "")
+    return clean
+
+
 def _normalize_copy_payload(
     parsed: Dict[str, Any],
     scene_count: int,
@@ -123,14 +139,13 @@ def _normalize_copy_payload(
     dojang_name: str,
     theme: str = "action",
 ) -> Dict[str, Any]:
-    hook_text = " ".join(str(parsed.get("hook_text") or "").strip().split())[:24]
+    hook_text = _trim_balanced_highlight(parsed.get("hook_text") or "", 24)
     if not hook_text:
         hook_text = (memo[:18] if memo else "이것만 알아도 달라집니다").strip()
 
     raw_captions = parsed.get("scene_captions") or []
     if not isinstance(raw_captions, list):
         raw_captions = []
-    captions = [" ".join(str(c or "").strip().split())[:28] for c in raw_captions if str(c or "").strip()]
 
     fallback_pool = [
         memo[:20] if memo else "오늘도 *힘차게* 시작!",
@@ -139,19 +154,22 @@ def _normalize_copy_payload(
         "작은 습관이 *큰 차이*를 만듭니다",
         "여러분 생각은 *어떠신가요*?",
     ]
-    while len(captions) < scene_count:
-        captions.append(fallback_pool[len(captions) % len(fallback_pool)])
-    captions = captions[:scene_count]
+    captions: List[str] = []
+    for idx in range(scene_count):
+        raw_c = raw_captions[idx] if idx < len(raw_captions) else None
+        cleaned_c = _trim_balanced_highlight(raw_c if raw_c is not None else "", 28)
+        captions.append(cleaned_c or fallback_pool[idx % len(fallback_pool)])
 
     raw_narrations = parsed.get("scene_narrations") or []
     if not isinstance(raw_narrations, list):
         raw_narrations = []
-    narrations = [" ".join(str(n or "").strip().split()) for n in raw_narrations if str(n or "").strip()]
-    while len(narrations) < scene_count:
-        narrations.append(captions[len(narrations)].replace("*", ""))
-    narrations = narrations[:scene_count]
+    narrations: List[str] = []
+    for idx in range(scene_count):
+        raw_n = raw_narrations[idx] if idx < len(raw_narrations) else None
+        cleaned_n = " ".join(str(raw_n if raw_n is not None else "").replace("*", "").strip().split())
+        narrations.append(cleaned_n or captions[idx].replace("*", ""))
 
-    thumbnail_title = " ".join(str(parsed.get("thumbnail_title") or "").strip().split())[:30]
+    thumbnail_title = _trim_balanced_highlight(parsed.get("thumbnail_title") or "", 30)
     if not thumbnail_title:
         thumbnail_title = hook_text
 
@@ -310,7 +328,7 @@ class ShortsCopywriter:
             prev_str = ", ".join(prev_episodes or []) or "없음"
             theme_guide = (
                 f"교육/티칭 시리즈({series_name or '라이온 티칭'} {ep_str})입니다. 기존 편({prev_str})과 겹치지 않는 새로운 포인트로,\n"
-                "  학부모와 아이가 바로 따라 할 수 있는 단계별 팁으로 구성하세요."
+                "  아이의 성장·두뇌·정서 발달에 진심인 지도자의 시선으로, 체육관 동작 자랑이나 겉핥기 꿀팁 대신 발달의 중요성과 종목이 주는 실질적 원리를 깊이 있게 풀어내세요."
             )
         else:
             theme_guide = (
@@ -320,9 +338,11 @@ class ShortsCopywriter:
 
         narr_rule = (
             f"4. scene_narrations: 정확히 {scene_count}개의 성우 내레이션 대본 배열 (각 {approx_chars_per_scene}자 안팎). 전체 합쳐 약 {target_duration_sec}초 분량.\n"
-            "   - 딱딱한 번역투·뉴스 낭독체('포착됐습니다', '~하는 순간입니다', '~해 보겠습니다') 및 '~하는 1부였습니다', '이상 1부였습니다' 같은 보고서식 마무리 절대 금지!\n"
-            "   - 시청자에게 옆에서 직접 말해주듯 살아 있는 구어체/탐사 유튜버 화법으로 쓰세요. ('*' 기호 금지)\n"
-            "   - 성우가 단어를 붙여서 뭉개지 않도록 한국어 호흡이 바뀌는 절 경계(~고, ~며, ~당겨, ~면)마다 자연스러운 쉼표(,)를 넣어 주세요.\n"
+            "   - 딱딱한 번역투·AI/백과사전 상투어('단순한 ~가 아닙니다', '~하는 순간입니다', '~하는 과정입니다', '~하는 법을 익힙니다', '극대화', '풀가동', '시각 정보', '신체 반응', '정교하게 연결', '예측 불허', '진짜 실전 편입니다!', '핵심 포인트, 지금 바로 확인해 보세요', '이게 바로 첫 번째 비결입니다!', '의외로 많은 부모님이 놓치시는 부분인데요!', '포착됐습니다', '~하는 1부였습니다') 및 가벼운 어미('~먼저예요', '~해요' 도배, 느낌표 남발) 절대 금지!\n"
+            "   - 어미 비중 균형 필수: '~합니다 / ~됩니다 / ~보세요'(신뢰·핵심 설명 약 55~60%) + '~거든요 / ~잖아요 / ~더라고요' 및 문맥에 자연스러운 '~해요 / ~달라져요 / ~좋아요'(부드러운 현장 공감 약 30~35%) + 짧은 의문문 '~할까요? / ~보셨나요?'(약 10~15%) 비중으로 자연스럽게 교차하고, 같은 종결 어미('~니다' 또는 '~요') 3문장 연속 금지!(어색한 '~먼저예요'/'~비결이에요' 금지, 뉴스 테마는 객관 보도 화법 유지, '*' 기호 금지).\n"
+            "   - 현장 구어체 예시: ❌ '시각 정보와 신체 반응이 정교하게 연결됩니다.' → ✅ '상대 눈빛이랑 발을 보고 바로 피해야 하거든요. 눈으로 보고 몸이 움직이는 속도가 확 빨라집니다.'\n"
+            "   - 성우 강약·리듬감이 살도록 [짧은 핵심 한마디 8~16자] + [구체적 이유·방법 20~36자]로 길고 짧은 문장을 교차 구성하고, 도입·전환 컷에 짧은 의문문('왜 금방 지칠까요?')이나 대비 문장을 넣어 억양 강약이 자연스럽게 살아나게 하세요.\n"
+            "   - 호흡이 바뀌는 절 경계마다 자연스러운 쉼표(,)를 넣고, 각 장면 끝은 반드시 마침표(.), 물음표(?), 느낌표(!) 중 하나로 완결하세요(쉼표 끝 금지).\n"
             if include_narration
             else f"4. scene_narrations: 빈 배열 [] 또는 짧은 요약.\n"
         )
@@ -391,7 +411,11 @@ class ShortsCopywriter:
             headers={"x-goog-api-key": self.gemini_api_key},
             json={
                 "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": {"temperature": 0.6, "maxOutputTokens": 1200},
+                "generationConfig": {
+                    "temperature": 0.6,
+                    "maxOutputTokens": 2400,
+                    "responseMimeType": "application/json",
+                },
             },
             timeout=45,
         )
@@ -401,7 +425,13 @@ class ShortsCopywriter:
         if not cands:
             raise RuntimeError("Gemini REST returned no candidates.")
         res_parts = ((cands[0].get("content") or {}).get("parts") or [])
-        return "".join(str(p.get("text") or "") for p in res_parts if isinstance(p, dict)).strip()
+        non_thought = [
+            str(p.get("text") or "")
+            for p in res_parts
+            if isinstance(p, dict) and not p.get("thought") and p.get("text")
+        ]
+        all_txt = [str(p.get("text") or "") for p in res_parts if isinstance(p, dict) and p.get("text")]
+        return "".join(non_thought or all_txt).strip()
 
     def _call_gemini(self, prompt: str, frame_bytes: List[bytes]) -> str:
         model_name = get_gemini_model()
@@ -419,7 +449,7 @@ class ShortsCopywriter:
 
             response = model.generate_content(
                 contents,
-                generation_config={"temperature": 0.6, "max_output_tokens": 1200},
+                generation_config={"temperature": 0.6, "max_output_tokens": 2400},
                 request_options={"timeout": 45},
             )
             txt = (getattr(response, "text", "") or "").strip()
@@ -449,7 +479,7 @@ class ShortsCopywriter:
                 {"role": "user", "content": user_content},
             ],
             temperature=0.6,
-            max_tokens=1000,
+            max_tokens=2400,
         )
         return (resp.choices[0].message.content or "").strip()
 

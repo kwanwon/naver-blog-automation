@@ -3,17 +3,23 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 import random
+import re
 import shutil
 import sys
 import tempfile
+import threading
+import unicodedata
 import wave
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from modules.sns.media_utils import BGM_EXTS, find_ffmpeg, run_subprocess_safe
 from utils.path_utils import get_app_data_dir, get_config_dir, get_resource_path
+
+_BGM_IO_LOCK = threading.RLock()
 
 SAMPLE_RATE = 44100
 YOUTUBE_AUDIO_LIBRARY_URL = "https://studio.youtube.com"
@@ -541,21 +547,329 @@ def get_bgm_for_mood(mood: str) -> str:
     return paths.get(normalized) or paths.get("energetic") or next(iter(paths.values()), "")
 
 
-def list_bgm_catalog() -> List[Dict[str, str]]:
+_BGM_MOOD_KO_LABELS: Dict[str, str] = {
+    "warm": "따뜻",
+    "energetic": "활기",
+    "epic": "파워",
+    "fun": "경쾌",
+    "jump": "비트",
+    "news": "뉴스",
+}
+
+_USER_BGM_MOOD_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "warm": (
+        "warm", "serene", "garden", "calm", "peace", "soft", "piano", "acoustic",
+        "swan", "lullaby", "gentle", "chill", "lofi", "lo-fi", "ambient", "healing",
+        "tender", "dream", "memory", "blue skies", "따뜻", "감성", "잔잔", "힐링",
+        "피아노", "성장", "교육", "설명",
+    ),
+    "epic": (
+        "epic", "ambition", "driving", "built to last", "no turning back", "turning back",
+        "statement", "manifest", "hero", "cinematic", "victory", "power", "warrior",
+        "battle", "fight", "triumph", "neffex", "도전", "대회", "심사", "웅장", "결전",
+        "파워", "승부",
+    ),
+    "energetic": (
+        "energetic", "upbeat", "workout", "fitness", "gym", "sport", "driving",
+        "ambition", "manifest", "built to last", "statement", "no turning back",
+        "cat walk", "island", "groove", "pop", "funk", "active", "neffex",
+        "활기", "수련", "신나", "운동", "액션",
+    ),
+    "fun": (
+        "fun", "happy", "playful", "kids", "blue skies", "island", "cat walk",
+        "christmas", "xmas", "party", "cheerful", "sunny", "bright", "smile",
+        "cant get you", "off my mind", "레크", "놀이", "키즈", "신나는", "귀여운",
+        "밝은", "캐롤", "크리스마스",
+    ),
+    "jump": (
+        "jump", "fast", "beat", "dance", "edm", "electro", "turbo", "run",
+        "island beat", "cat walk", "manifest", "driving", "줄넘기", "빠른", "비트", "댄스",
+    ),
+    "news": (
+        "news", "dark", "outer space", "space", "dirty thinkin", "thinkin",
+        "mystery", "tense", "documentary", "investigat", "serious", "deep",
+        "briefing", "noir", "suspense", "뉴스", "긴장", "이슈", "다큐", "진지", "속보",
+    ),
+}
+
+_CHRISTMAS_KEYWORDS: Tuple[str, ...] = ("christmas", "xmas", "carol", "jingle", "크리스마스", "캐롤")
+_HALLOWEEN_KEYWORDS: Tuple[str, ...] = ("halloween", "spooky", "할로윈")
+
+_MOOD_COMPAT: Dict[str, Tuple[str, ...]] = {
+    "warm": ("fun", "energetic"),
+    "epic": ("energetic", "jump"),
+    "energetic": ("epic", "fun", "jump"),
+    "fun": ("warm", "energetic"),
+    "jump": ("energetic", "fun", "epic"),
+    "news": ("warm",),
+}
+
+
+def _get_bgm_mood_cache_path() -> str:
+    return os.path.join(get_config_dir(), "sns_bgm_mood_cache.json")
+
+
+def _load_bgm_mood_cache() -> Dict[str, List[str]]:
+    path = _get_bgm_mood_cache_path()
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {
+                str(k): [str(m) for m in v if isinstance(m, str)]
+                for k, v in data.items()
+                if isinstance(v, list)
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _save_bgm_mood_cache(cache: Dict[str, List[str]]) -> None:
+    path = _get_bgm_mood_cache_path()
+    with _BGM_IO_LOCK:
+        tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cache, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _analyze_bgm_audio_moods(file_path: str) -> List[str]:
+    """Lightweight cached acoustic fallback for untagged custom BGM files."""
+    try:
+        st = os.stat(file_path)
+        cache_key = f"{os.path.basename(file_path)}|{st.st_size}|{int(st.st_mtime)}"
+    except OSError:
+        return ["energetic", "warm"]
+
+    cache = _load_bgm_mood_cache()
+    cached = cache.get(cache_key)
+    if cached:
+        return list(cached)
+
+    moods: List[str] = ["energetic", "warm"]
+    analyzed_ok = False
+    try:
+        import numpy as np
+
+        ffmpeg = find_ffmpeg()
+        pcm_bytes = b""
+        for ss_args in (["-ss", "8"], []):
+            cmd = [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                *ss_args,
+                "-t",
+                "12",
+                "-i",
+                file_path,
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ]
+            proc = run_subprocess_safe(cmd, capture_output=True, text=False, timeout=15)
+            if proc.returncode == 0 and proc.stdout and len(proc.stdout) >= 16000:
+                pcm_bytes = proc.stdout
+                break
+        if len(pcm_bytes) >= 16000:
+            samples = np.frombuffer(pcm_bytes, dtype=np.float32)
+            win = 800  # 50ms at 16kHz
+            n_frames = len(samples) // win
+            if n_frames >= 4:
+                trimmed = samples[: n_frames * win].reshape(n_frames, win)
+                rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12)
+                rms_cv = float(np.std(rms) / (float(np.mean(rms)) + 1e-6))
+
+                fft_len = min(len(samples), 65536)
+                spec = np.abs(np.fft.rfft(samples[:fft_len]))
+                freqs = np.fft.rfftfreq(fft_len, d=1.0 / 16000.0)
+                centroid = float(np.sum(freqs * spec) / (float(np.sum(spec)) + 1e-9))
+
+                if rms_cv >= 0.48 and centroid >= 1650.0:
+                    moods = ["energetic", "jump", "fun"]
+                elif rms_cv >= 0.45:
+                    moods = ["epic", "energetic"]
+                elif centroid < 1250.0:
+                    moods = ["news", "warm"]
+                else:
+                    moods = ["warm", "fun"]
+                analyzed_ok = True
+    except Exception:
+        pass
+
+    if analyzed_ok:
+        cache[cache_key] = moods
+        _save_bgm_mood_cache(cache)
+    return moods
+
+
+def classify_bgm_moods(
+    file_path: str,
+    now: Optional[datetime] = None,
+    allow_audio_probe: bool = True,
+) -> List[str]:
+    """Classify a user BGM file into matching Shorts moods using filename keywords + cached acoustic fallback."""
+    stem = os.path.splitext(os.path.basename(str(file_path or "")))[0]
+    norm_raw = unicodedata.normalize("NFC", stem).lower()
+    norm_spaced = re.sub(r"[-_]+", " ", norm_raw)
+    search_blob = f"{norm_raw} {norm_spaced}"
+
+    cur_month = (now or datetime.now()).month
+    if any(kw in search_blob for kw in _CHRISTMAS_KEYWORDS):
+        return ["fun"] if cur_month == 12 else ["seasonal"]
+    if any(kw in search_blob for kw in _HALLOWEEN_KEYWORDS):
+        return ["news", "fun"] if cur_month == 10 else ["seasonal"]
+
+    matched: List[str] = []
+    for mood in ("warm", "epic", "energetic", "fun", "jump", "news"):
+        if any(kw in search_blob for kw in _USER_BGM_MOOD_KEYWORDS[mood]):
+            matched.append(mood)
+    if matched:
+        return matched
+
+    if allow_audio_probe and file_path and os.path.isfile(file_path):
+        return _analyze_bgm_audio_moods(file_path)
+    return ["energetic", "warm"]
+
+
+def _get_bgm_whitelist_path() -> str:
+    return os.path.join(get_config_dir(), "sns_bgm_whitelist.json")
+
+
+def _norm_bgm_key(path: str) -> str:
+    return os.path.normcase(unicodedata.normalize("NFC", os.path.abspath(str(path or ""))))
+
+
+def load_bgm_whitelist(whitelist_path: Optional[str] = None) -> Dict[str, Any]:
+    """Load persisted verified/flagged BGM copyright-safety records."""
+    path = os.path.abspath(whitelist_path) if whitelist_path else _get_bgm_whitelist_path()
+    with _BGM_IO_LOCK:
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+    return {}
+
+
+def _save_bgm_whitelist(data: Dict[str, Any], whitelist_path: Optional[str] = None) -> None:
+    path = os.path.abspath(whitelist_path) if whitelist_path else _get_bgm_whitelist_path()
+    with _BGM_IO_LOCK:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+
+
+def record_bgm_publish_outcome(
+    bgm_path: str,
+    succeeded_platforms: Sequence[str],
+    flagged_reason: str = "",
+    whitelist_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Record BGM copyright-safety outcome after SNS upload (verifies clean tracks, flags copyright errors)."""
+    clean_path = str(bgm_path or "").strip()
+    if not clean_path or clean_path.lower() in ("auto", "none"):
+        return {}
+    key = _norm_bgm_key(clean_path)
+    with _BGM_IO_LOCK:
+        wl = load_bgm_whitelist(whitelist_path=whitelist_path)
+        raw_entry = wl.get(key)
+        entry = dict(raw_entry) if isinstance(raw_entry, dict) else {}
+        existing_plats = {str(p).strip().lower() for p in (entry.get("verified_platforms") or []) if str(p).strip()}
+        clean_reason = str(flagged_reason or "").strip()
+
+        if clean_reason:
+            entry["flagged"] = True
+            entry["flag_reason"] = clean_reason[:240]
+        else:
+            for plat in (succeeded_platforms or []):
+                p_low = str(plat or "").strip().lower()
+                if p_low:
+                    existing_plats.add(p_low)
+            entry.setdefault("flagged", False)
+            entry.setdefault("flag_reason", "")
+            if succeeded_platforms:
+                entry["success_count"] = int(entry.get("success_count") or 0) + 1
+
+        entry["filename"] = os.path.basename(clean_path)
+        entry["verified_platforms"] = sorted(existing_plats)
+        entry["updated_at"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        wl[key] = entry
+        _save_bgm_whitelist(wl, whitelist_path=whitelist_path)
+        return entry
+
+
+def _bgm_verification_tier(bgm_path: str, whitelist: Optional[Dict[str, Any]] = None) -> int:
+    """Return -1 if copyright-flagged, 2 if verified on YouTube+Meta, 1 if verified on >=1 platform, else 0."""
+    if not bgm_path:
+        return 0
+    wl = whitelist if whitelist is not None else load_bgm_whitelist()
+    entry = wl.get(_norm_bgm_key(bgm_path))
+    if not isinstance(entry, dict):
+        return 0
+    if bool(entry.get("flagged")):
+        return -1
+    plats = {str(p).strip().lower() for p in (entry.get("verified_platforms") or [])}
+    if "youtube" in plats and ("instagram" in plats or "facebook" in plats):
+        return 2
+    if plats:
+        return 1
+    return 0
+
+
+def is_bgm_verified_safe(bgm_path: str, whitelist: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True when bgm_path has succeeded on at least one SNS platform without copyright flags."""
+    return _bgm_verification_tier(bgm_path, whitelist=whitelist) >= 1
+
+
+def list_bgm_catalog() -> List[Dict[str, Any]]:
     """Return ordered list of built-in and user-added BGM tracks for UI selection."""
     defaults = ensure_default_bgms()
-    catalog: List[Dict[str, str]] = []
+    whitelist = load_bgm_whitelist()
+    catalog: List[Dict[str, Any]] = []
     seen_paths = set()
 
     for mood in ("energetic", "warm", "epic", "news", "jump", "fun"):
         path = defaults.get(mood, "")
         if path and os.path.isfile(path):
             seen_paths.add(os.path.abspath(path))
+            tier = _bgm_verification_tier(path, whitelist=whitelist)
             catalog.append({
                 "id": f"builtin:{mood}",
                 "label": BGM_PRESETS[mood]["label"],
                 "path": path,
                 "source": "builtin",
+                "moods": [mood],
+                "verified": tier >= 1,
+                "flagged": tier < 0,
             })
 
     user_dir = get_user_bgm_dir(create=True)
@@ -569,11 +883,25 @@ def list_bgm_catalog() -> List[Dict[str, str]]:
             full = os.path.abspath(os.path.join(user_dir, fn))
             if full not in seen_paths and os.path.isfile(full):
                 seen_paths.add(full)
+                moods = classify_bgm_moods(full)
+                tier = _bgm_verification_tier(full, whitelist=whitelist)
+                if moods == ["seasonal"]:
+                    tag_str = "시즌"
+                else:
+                    tag_str = "/".join(_BGM_MOOD_KO_LABELS[m] for m in moods[:2] if m in _BGM_MOOD_KO_LABELS)
+                suffix = f" [{tag_str}]" if tag_str else ""
+                if tier < 0:
+                    suffix += " ⚠️주의"
+                elif tier >= 1:
+                    suffix += " ✓검증"
                 catalog.append({
                     "id": f"user:{fn}",
-                    "label": f"📂 내 BGM · {os.path.splitext(fn)[0]}",
+                    "label": f"📂 내 BGM · {os.path.splitext(fn)[0]}{suffix}",
                     "path": full,
                     "source": "user",
+                    "moods": moods,
+                    "verified": tier >= 1,
+                    "flagged": tier < 0,
                 })
 
     return catalog
@@ -600,47 +928,105 @@ def _record_bgm_history(chosen_path: str) -> None:
     if not chosen_path:
         return
     hist_path = _get_bgm_history_path()
-    os.makedirs(os.path.dirname(hist_path), exist_ok=True)
-    history = _load_bgm_history()
-    abs_chosen = os.path.abspath(chosen_path)
-    history = [p for p in history if p != abs_chosen]
-    history.append(abs_chosen)
-    history = history[-12:]
-    try:
-        with open(hist_path, "w", encoding="utf-8") as f:
-            json.dump(history, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    with _BGM_IO_LOCK:
+        os.makedirs(os.path.dirname(hist_path), exist_ok=True)
+        history = _load_bgm_history()
+        abs_chosen = os.path.abspath(chosen_path)
+        history = [p for p in history if p != abs_chosen]
+        history.append(abs_chosen)
+        history = history[-12:]
+        tmp = f"{hist_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(history, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, hist_path)
+        except Exception:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
 
 
-def pick_rotated_bgm(mood: str = "energetic", prefer_user_bgm: bool = True) -> str:
-    """Pick a BGM file avoiding recently used tracks to keep videos fresh."""
+def pick_rotated_bgm(
+    mood: str = "energetic",
+    prefer_user_bgm: bool = True,
+    record_history: bool = True,
+) -> str:
+    """Pick a mood-matched BGM file avoiding recently used tracks to keep videos fresh."""
+    norm_mood = (mood or "energetic").strip().lower()
     catalog = list_bgm_catalog()
     if not catalog:
-        return get_bgm_for_mood(mood)
+        return get_bgm_for_mood(norm_mood)
 
     recent = _load_bgm_history()
     recent_window = set(recent[-4:])
+    last_used = recent[-1] if recent else ""
 
-    user_tracks = [item["path"] for item in catalog if item["source"] == "user"]
-    if prefer_user_bgm and user_tracks:
-        fresh_user = [p for p in user_tracks if os.path.abspath(p) not in recent_window]
-        pool = fresh_user or user_tracks
+    whitelist = load_bgm_whitelist()
+    user_items = [item for item in catalog if item.get("source") == "user" and os.path.isfile(str(item.get("path") or ""))]
+    safe_user_items = [it for it in user_items if not bool(it.get("flagged"))]
+    if prefer_user_bgm and safe_user_items:
+        active_user_items = safe_user_items
+        matched_paths = [
+            str(it["path"])
+            for it in active_user_items
+            if norm_mood in (it.get("moods") or [])
+        ]
+        if not matched_paths:
+            for compat_m in _MOOD_COMPAT.get(norm_mood, ()):
+                compat_paths = [
+                    str(it["path"])
+                    for it in active_user_items
+                    if compat_m in (it.get("moods") or [])
+                ]
+                if compat_paths:
+                    matched_paths = compat_paths
+                    break
+        if not matched_paths:
+            non_seasonal = [
+                str(it["path"])
+                for it in active_user_items
+                if (it.get("moods") or []) != ["seasonal"]
+            ]
+            matched_paths = non_seasonal or [str(it["path"]) for it in active_user_items]
+
+        fresh_user = [p for p in matched_paths if os.path.abspath(p) not in recent_window]
+        non_repeat = [p for p in matched_paths if os.path.abspath(p) != last_used]
+        pool = fresh_user or non_repeat or matched_paths
+        verified_dual = [p for p in pool if _bgm_verification_tier(p, whitelist=whitelist) >= 2]
+        verified_any = [p for p in pool if _bgm_verification_tier(p, whitelist=whitelist) >= 1]
+        if len(verified_dual) >= 2:
+            pool = verified_dual
+        elif len(verified_any) >= 2 and random.random() < 0.80:
+            pool = verified_any
         chosen = random.choice(pool)
-        _record_bgm_history(chosen)
+        if record_history:
+            _record_bgm_history(chosen)
         return chosen
 
-    mood_path = os.path.abspath(get_bgm_for_mood(mood))
-    last_used = recent[-1] if recent else ""
-    if mood_path != last_used and os.path.isfile(mood_path):
-        _record_bgm_history(mood_path)
+    raw_mood_path = get_bgm_for_mood(norm_mood)
+    mood_path = os.path.abspath(raw_mood_path) if raw_mood_path else ""
+    if mood_path and mood_path != last_used and os.path.isfile(mood_path):
+        if record_history:
+            _record_bgm_history(mood_path)
         return mood_path
 
-    all_paths = [os.path.abspath(item["path"]) for item in catalog if os.path.isfile(item["path"])]
+    all_paths = [
+        os.path.abspath(str(item["path"]))
+        for item in catalog
+        if os.path.isfile(str(item.get("path") or ""))
+        and not bool(item.get("flagged"))
+        and (item.get("moods") or []) != ["seasonal"]
+        and (prefer_user_bgm or item.get("source") == "builtin")
+    ]
     fresh_all = [p for p in all_paths if p not in recent_window]
     pool = fresh_all or [p for p in all_paths if p != last_used] or all_paths
+    if not pool:
+        return mood_path if (mood_path and os.path.isfile(mood_path)) else ""
     chosen = random.choice(pool)
-    _record_bgm_history(chosen)
+    if record_history:
+        _record_bgm_history(chosen)
     return chosen
 
 
@@ -682,3 +1068,183 @@ def import_bgm_from_downloads(max_files: int = 20) -> List[str]:
         except OSError:
             continue
     return imported
+
+
+def _synth_score_chime_stereo(
+    points: int = 1,
+    side: str = "blue",
+    sample_rate: int = 48000,
+) -> Tuple[Any, Any]:
+    """Synthesize a crisp, broadcast-grade sports scoreboard chime (+1점 single ping / +2점 rising two-tone)."""
+    import numpy as np
+
+    sr = max(16000, int(sample_rate or 48000))
+    norm_side = str(side or "blue").strip().lower()
+    pts = 2 if int(points or 1) >= 2 else 1
+
+    if pts == 1:
+        dur = 0.36
+        n = max(1, int(round(dur * sr)))
+        t = np.arange(n, dtype=np.float32) / float(sr)
+        att = np.minimum(1.0, t / 0.004)
+        rel = np.linspace(1.0, 0.0, min(n, int(0.03 * sr)), dtype=np.float32)
+        if norm_side == "red":
+            f0, f2, f3 = 880.0, 1760.0, 1318.5
+            env = att * np.exp(-10.5 * t)
+            amp = 0.78
+        else:
+            f0, f2, f3 = 1046.5, 2093.0, 1568.0
+            env = att * np.exp(-10.0 * t)
+            amp = 0.82
+        if len(rel) > 0:
+            env[-len(rel) :] *= rel
+        sig_l = (
+            1.00 * np.sin(2.0 * np.pi * f0 * t)
+            + 0.40 * np.sin(2.0 * np.pi * f2 * t) * np.exp(-4.0 * t)
+            + 0.20 * np.sin(2.0 * np.pi * f3 * t) * np.exp(-6.0 * t)
+        ) * env * amp
+        sig_r = (
+            1.00 * np.sin(2.0 * np.pi * (f0 * 1.0018) * t)
+            + 0.40 * np.sin(2.0 * np.pi * f2 * t) * np.exp(-4.0 * t)
+            + 0.22 * np.sin(2.0 * np.pi * (f3 * 0.9985) * t) * np.exp(-6.0 * t)
+        ) * env * amp
+        peak = float(max(np.max(np.abs(sig_l)), np.max(np.abs(sig_r)), 1e-6))
+        if peak > amp:
+            scale = amp / peak
+            sig_l *= scale
+            sig_r *= scale
+        return sig_l.astype(np.float32), sig_r.astype(np.float32)
+
+    # +2점: punchy rising two-tone broadcast fanfare (딩-동!)
+    dur = 0.52
+    n = max(1, int(round(dur * sr)))
+    buf_l = np.zeros(n, dtype=np.float32)
+    buf_r = np.zeros(n, dtype=np.float32)
+
+    if norm_side == "red":
+        # Opponent +2pt (방족술): authoritative rising G5 -> D6
+        notes = [
+            (0.000, 0.15, 784.0, 1568.0, 0.0, 13.0, 0.62),
+            (0.090, 0.41, 1174.7, 2349.3, 1760.0, 7.5, 0.84),
+        ]
+        target_peak = 0.84
+    else:
+        # Blue / Gold VAR +2pt: bright broadcast C6 -> G6+C7 sparkle
+        notes = [
+            (0.000, 0.14, 1046.5, 2093.0, 0.0, 13.5, 0.65),
+            (0.085, 0.42, 1568.0, 2093.0, 3136.0, 7.0, 0.88),
+        ]
+        target_peak = 0.88
+
+    for st_s, ndur, f0, f2, f3, dec, amp in notes:
+        st_i = int(round(st_s * sr))
+        nn = min(n - st_i, max(1, int(round(ndur * sr))))
+        if nn <= 0:
+            continue
+        t = np.arange(nn, dtype=np.float32) / float(sr)
+        att = np.minimum(1.0, t / 0.004)
+        env = att * np.exp(-dec * t)
+        rel_n = min(nn, int(0.035 * sr))
+        if rel_n > 0:
+            env[-rel_n:] *= np.linspace(1.0, 0.0, rel_n, dtype=np.float32)
+        wave_l = np.sin(2.0 * np.pi * f0 * t) + 0.42 * np.sin(2.0 * np.pi * f2 * t) * np.exp(-3.5 * t)
+        wave_r = np.sin(2.0 * np.pi * (f0 * 1.0016) * t) + 0.42 * np.sin(2.0 * np.pi * f2 * t) * np.exp(-3.5 * t)
+        if f3 > 0.0:
+            shimmer = 0.22 * np.sin(2.0 * np.pi * f3 * t) * np.exp(-5.5 * t)
+            wave_l += shimmer
+            wave_r += shimmer * 1.05
+        buf_l[st_i : st_i + nn] += (wave_l * env * amp).astype(np.float32)
+        buf_r[st_i : st_i + nn] += (wave_r * env * amp).astype(np.float32)
+
+    peak = float(max(np.max(np.abs(buf_l)), np.max(np.abs(buf_r)), 1e-6))
+    if peak > target_peak:
+        scale = target_peak / peak
+        buf_l *= scale
+        buf_r *= scale
+    return buf_l.astype(np.float32), buf_r.astype(np.float32)
+
+
+def _write_stereo_wav_atomic(output_path: str, buf_l: Any, buf_r: Any, sample_rate: int = 48000) -> str:
+    """Write float32 stereo buffers in [-1, 1] atomically to a 16-bit PCM WAV file."""
+    import numpy as np
+
+    abs_out = os.path.abspath(output_path)
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    clamped_l = np.clip(buf_l, -0.95, 0.95)
+    clamped_r = np.clip(buf_r, -0.95, 0.95)
+    interleaved = np.empty(len(clamped_l) * 2, dtype=np.int16)
+    interleaved[0::2] = np.round(clamped_l * 32767.0).astype(np.int16)
+    interleaved[1::2] = np.round(clamped_r * 32767.0).astype(np.int16)
+
+    tmp_path = f"{abs_out}.tmp_{os.getpid()}.wav"
+    try:
+        with wave.open(tmp_path, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sample_rate))
+            wf.writeframes(interleaved.tobytes())
+        os.replace(tmp_path, abs_out)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return abs_out
+
+
+def generate_score_sfx_wav(
+    output_path: str,
+    points: int = 1,
+    side: str = "blue",
+    sample_rate: int = 48000,
+) -> str:
+    """Generate a single copyright-free 48kHz stereo scoreboard chime WAV (+1점 / +2점)."""
+    import numpy as np
+
+    sig_l, sig_r = _synth_score_chime_stereo(points=points, side=side, sample_rate=sample_rate)
+    sig_l = np.tanh(sig_l * 1.10) / np.tanh(1.10)
+    sig_r = np.tanh(sig_r * 1.10) / np.tanh(1.10)
+    return _write_stereo_wav_atomic(output_path, sig_l, sig_r, sample_rate=sample_rate)
+
+
+def build_scene_score_sfx_track(
+    output_path: str,
+    duration_sec: float,
+    events: Sequence[Dict[str, Any]],
+    sample_rate: int = 48000,
+) -> str:
+    """Build a scene-length 48kHz stereo WAV with all score chimes placed at exact delay offsets."""
+    import numpy as np
+
+    sr = max(16000, int(sample_rate or 48000))
+    total_n = max(1, int(round(max(0.1, float(duration_sec or 1.0)) * sr)))
+    mix_l = np.zeros(total_n, dtype=np.float32)
+    mix_r = np.zeros(total_n, dtype=np.float32)
+
+    for ev in list(events or []):
+        if not isinstance(ev, dict):
+            continue
+        txt = str(ev.get("text") or "").strip()
+        if not txt:
+            continue
+        side = str(ev.get("side") or "blue").strip().lower()
+        delay = max(0.0, float(ev.get("delay") or 0.0))
+        pts = 2 if any(tok in txt for tok in ("+2", "2점", "+3", "3점")) else 1
+        ch_l, ch_r = _synth_score_chime_stereo(points=pts, side=side, sample_rate=sr)
+        st_idx = int(round(delay * sr))
+        if st_idx >= total_n:
+            continue
+        end_idx = min(total_n, st_idx + len(ch_l))
+        seg_n = end_idx - st_idx
+        if seg_n > 0:
+            mix_l[st_idx:end_idx] += ch_l[:seg_n]
+            mix_r[st_idx:end_idx] += ch_r[:seg_n]
+
+    peak = float(max(np.max(np.abs(mix_l)), np.max(np.abs(mix_r)), 0.0))
+    if peak > 0.90:
+        mix_l = np.tanh(mix_l * 1.15) / np.tanh(1.15)
+        mix_r = np.tanh(mix_r * 1.15) / np.tanh(1.15)
+    return _write_stereo_wav_atomic(output_path, mix_l, mix_r, sample_rate=sr)

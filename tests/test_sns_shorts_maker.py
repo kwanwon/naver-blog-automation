@@ -791,6 +791,7 @@ class TestShortsEngine(unittest.TestCase):
         with open(vid_path, "wb") as f:
             f.write(b"dummy_mp4")
 
+        hist_p = os.path.join(self.tmp_dir, "sns_upload_history.json")
         with patch(
             "modules.sns.sns_dispatcher.upload_youtube_short",
             return_value={"platform": "youtube", "url": "https://www.youtube.com/shorts/abc"},
@@ -798,7 +799,12 @@ class TestShortsEngine(unittest.TestCase):
             "modules.sns.sns_dispatcher.upload_instagram_reel",
             side_effect=RuntimeError("IG token expired"),
         ):
-            res = publish_video_to_platforms(vid_path, ["youtube", "instagram"], "테스트 제목")
+            res = publish_video_to_platforms(
+                vid_path,
+                ["youtube", "instagram"],
+                "테스트 제목",
+                history_path=hist_p,
+            )
         self.assertEqual(res["succeeded"], ["youtube"])
         self.assertEqual(res["failed"], ["instagram"])
 
@@ -1519,6 +1525,7 @@ class TestShortsEngine(unittest.TestCase):
         )
 
         illust_img = _create_synthetic_image(os.path.join(self.tmp_dir, "ill.png"), (1024, 1024), (210, 235, 225))
+        backdrop_img = _create_synthetic_image(os.path.join(self.tmp_dir, "dojo_bg.jpg"), (1200, 900), (180, 120, 60))
         c_cmp = render_edu_info_card(
             kind="compare_table",
             title="대련 훈련 vs 일반 운동",
@@ -1527,30 +1534,56 @@ class TestShortsEngine(unittest.TestCase):
             right_title="함께하는 대련",
             right_items=["전두엽·소뇌 동시 활성", "상황 판단·배려 습득"],
         )
+        c_cmp_bg = render_edu_info_card(
+            kind="compare_table",
+            title="대련 훈련 vs 일반 운동",
+            left_title="혼자 반복 운동",
+            left_items=["정해진 동작 반복", "예측 상황 대응 부족"],
+            right_title="함께하는 대련",
+            right_items=["전두엽·소뇌 동시 활성", "상황 판단·배려 습득"],
+            backdrop_image_path=backdrop_img,
+        )
         c_step = render_edu_info_card(
             kind="step_guide",
             title="오늘 밤 1분 밸런스 루틴",
             items=["바르게 서서 호흡 고르기", "한 발 들고 5초 균형 잡기", "좌우 번갈아 3회 반복"],
             illustration_path=illust_img,
+            backdrop_image_path=backdrop_img,
         )
         c_step_no_img = render_edu_info_card(
             kind="step_guide",
             title="0원 인포카드 폴백 테스트",
             items=["첫째 동작", "둘째 호흡", "셋째 반복"],
+            backdrop_image_path=backdrop_img,
         )
         c_key = render_edu_info_card(
             kind="key_points",
             title="학부모 체크 3가지",
             items=["어깨 긴장 풀기", "시선 정면 유지", "무리 없는 호흡"],
+            backdrop_image_path=backdrop_img,
         )
         b_card = render_blog_guide_card(
             title="1분 자세 밸런스 가이드",
             items=["어깨 힘 빼기", "중심 잡기", "3회 반복하기"],
             illustration_path=illust_img,
         )
-        for im in (c_cmp, c_step, c_step_no_img, c_key):
+        for im in (c_cmp, c_cmp_bg, c_step, c_step_no_img, c_key):
             self.assertEqual((im.mode, im.size), ("RGB", (1080, 1920)))
+        self.assertNotEqual(c_cmp.getpixel((10, 10)), c_cmp_bg.getpixel((10, 10)))
         self.assertEqual((b_card.mode, b_card.size), ("RGB", (1080, 1080)))
+
+        from modules.sns.sns_copywriter import ShortsCopywriter
+
+        prompt_txt = ShortsCopywriter(gemini_api_key="", openai_api_key="")._build_prompt(
+            scene_count=5,
+            memo="합기도 대련 호흡",
+            dojang_name="라이온 합기도",
+            theme="action",
+            target_duration_sec=40,
+        )
+        self.assertIn("비결입니다", prompt_txt)
+        self.assertIn("먼저예요", prompt_txt)
+        self.assertIn("강약", prompt_txt)
 
         budget_p = os.path.join(self.tmp_dir, "weekly_budget.json")
         mon = datetime(2026, 12, 14, 10, 0, 0)
@@ -2473,6 +2506,3226 @@ class TestShortsEngine(unittest.TestCase):
         cleanup_sns_storage(app_data_dir=app_data, aggressive=True)
         self.assertTrue(os.path.exists(priv_idx))
         self.assertFalse(os.path.exists(qa_dir))
+
+    def test_upload_history_progress_callback_and_result_dialog(self) -> None:
+        from unittest.mock import patch
+        import flet as ft
+        from modules.sns.blog_to_shorts import approve_and_publish_draft, enqueue_shorts_draft
+        from modules.sns.models import SceneItem, ShortsStoryboard
+        from modules.sns.shorts_editor_window import show_upload_result_dialog
+        from modules.sns.shorts_studio_ui import build_shorts_studio_tab
+        from modules.sns.sns_dispatcher import load_upload_history, publish_video_to_platforms
+
+        vid_path = os.path.join(self.tmp_dir, "hist_demo.mp4")
+        with open(vid_path, "wb") as f:
+            f.write(b"MP4DATA")
+        hist_path = os.path.join(self.tmp_dir, "upload_history.json")
+        progress_events = []
+
+        # 1) publish_video_to_platforms emits progress callbacks & persists history
+        with patch(
+            "modules.sns.sns_dispatcher.upload_youtube_short",
+            return_value={"platform": "youtube", "url": "https://youtube.com/shorts/UP1"},
+        ), patch(
+            "modules.sns.sns_dispatcher.upload_instagram_reel",
+            side_effect=RuntimeError("인스타 토큰 만료"),
+        ):
+            res = publish_video_to_platforms(
+                vid_path,
+                ["youtube", "instagram"],
+                "업로드 이력 테스트 #Shorts",
+                on_progress=lambda s, t, m: progress_events.append((s, t, m)),
+                history_path=hist_path,
+                draft_id="draft_demo_1",
+            )
+        self.assertEqual(res["succeeded"], ["youtube"])
+        self.assertEqual(res["failed"], ["instagram"])
+        self.assertGreaterEqual(len(progress_events), 4)
+        self.assertTrue(any("유튜브 숏츠" in msg for _, _, msg in progress_events))
+
+        loaded_hist = load_upload_history(limit=10, history_path=hist_path)
+        self.assertEqual(len(loaded_hist), 1)
+        self.assertEqual(loaded_hist[0]["draft_id"], "draft_demo_1")
+        self.assertEqual(loaded_hist[0]["results"]["youtube"]["url"], "https://youtube.com/shorts/UP1")
+        self.assertIn("인스타 토큰 만료", loaded_hist[0]["results"]["instagram"]["error"])
+
+        # 2) approve_and_publish_draft forwards on_progress and writes isolated history next to queue_path
+        q_dir = os.path.join(self.tmp_dir, "isolated_q")
+        os.makedirs(q_dir, exist_ok=True)
+        q_path = os.path.join(q_dir, "sns_draft_queue.json")
+        sb = ShortsStoryboard(
+            title="승인 진행률 테스트 #Shorts",
+            scenes=[SceneItem(media_path=vid_path, media_type="video", duration=3.0, caption="테스트", narration="안녕")],
+        )
+        entry = enqueue_shorts_draft(sb, source_type="blog", output_mp4=vid_path, queue_path=q_path)
+        draft_events = []
+        with patch(
+            "modules.sns.sns_dispatcher.upload_youtube_short",
+            return_value={"platform": "youtube", "url": "https://youtube.com/shorts/DR1"},
+        ):
+            approve_and_publish_draft(
+                entry["draft_id"],
+                ["youtube"],
+                queue_path=q_path,
+                on_progress=lambda s, t, m: draft_events.append((s, t, m)),
+            )
+        self.assertGreaterEqual(len(draft_events), 2)
+        q_hist = load_upload_history(history_path=os.path.join(q_dir, "sns_upload_history.json"))
+        self.assertEqual(len(q_hist), 1)
+        self.assertEqual(q_hist[0]["draft_id"], entry["draft_id"])
+
+        # 3) show_upload_result_dialog renders cleanly for all-ok, partial, and error cases
+        class _DialogStubPage:
+            def __init__(self) -> None:
+                self.opened: list = []
+                self.overlay: list = []
+                self.dialog = None
+
+            def open(self, ctrl) -> None:
+                self.opened.append(ctrl)
+
+            def update(self) -> None:
+                pass
+
+        p_stub = _DialogStubPage()
+        dlg_ok = show_upload_result_dialog(
+            p_stub,
+            "성공 테스트",
+            pub_res={"succeeded": ["youtube"], "failed": [], "results": {"youtube": {"url": "https://youtube.com/shorts/OK1"}}},
+        )
+        self.assertIsInstance(dlg_ok, ft.AlertDialog)
+        self.assertIn("완료", dlg_ok.title.value)  # type: ignore[union-attr]
+
+        dlg_part = show_upload_result_dialog(p_stub, "부분 실패", pub_res=res)
+        self.assertIsInstance(dlg_part, ft.AlertDialog)
+        self.assertIn("일부", dlg_part.title.value)  # type: ignore[union-attr]
+
+        dlg_err = show_upload_result_dialog(p_stub, "전체 오류", error_msg="네트워크 연결 실패")
+        self.assertIsInstance(dlg_err, ft.AlertDialog)
+        self.assertIn("실패", dlg_err.title.value)  # type: ignore[union-attr]
+        self.assertEqual(len(p_stub.opened), 3)
+
+        # 4) build_shorts_studio_tab exposes refresh_upload_history controller hook cleanly
+        ctrl_hooks = {}
+        with patch("modules.sns.shorts_studio_ui.load_upload_history", return_value=loaded_hist):
+            tab_ctrl = build_shorts_studio_tab(p_stub, controller=ctrl_hooks)  # type: ignore[arg-type]
+        self.assertIsInstance(tab_ctrl, ft.Control)
+        self.assertIn("refresh_upload_history", ctrl_hooks)
+        self.assertTrue(callable(ctrl_hooks["refresh_upload_history"]))
+
+    def test_custom_target_duration_compression_speed_and_dynamic_cut_split(self):
+        from unittest.mock import MagicMock, patch
+        import flet as ft
+
+        from modules.sns.models import VALID_MOTIONS, VALID_SPEECH_SPEEDS
+        from modules.sns.shorts_editor_window import build_shorts_editor_view
+        from modules.sns.shorts_pipeline import (
+            compress_storyboard_to_target_duration,
+            estimate_storyboard_duration,
+        )
+        from modules.sns.tts_narrator import _adjust_edge_rate, compute_scene_voice_padding
+
+        # 1) New RenderConfig / VALID_MOTIONS / VALID_SPEECH_SPEEDS serialization & bounds
+        self.assertIn("pan_diag_tl_br", VALID_MOTIONS)
+        self.assertIn("pan_diag_tr_bl", VALID_MOTIONS)
+        self.assertEqual(VALID_SPEECH_SPEEDS, ("slow", "normal", "fast"))
+
+        cfg = RenderConfig.from_dict(
+            {
+                "target_duration_sec": 40,
+                "speech_speed": "fast",
+                "dynamic_cut_split": False,
+                "subtitle_max_chars": 14,
+            }
+        )
+        self.assertEqual(cfg.target_duration_sec, 40.0)
+        self.assertEqual(cfg.speech_speed, "fast")
+        self.assertFalse(cfg.dynamic_cut_split)
+        self.assertEqual(cfg.subtitle_max_chars, 14)
+        cfg_bad = RenderConfig.from_dict(
+            {"target_duration_sec": None, "speech_speed": "invalid", "subtitle_max_chars": 99}
+        )
+        self.assertEqual(cfg_bad.target_duration_sec, 0.0)
+        self.assertEqual(cfg_bad.speech_speed, "normal")
+        self.assertEqual(cfg_bad.subtitle_max_chars, 32)
+
+        # 2) Speech speed edge rate & tight voice padding
+        self.assertEqual(_adjust_edge_rate("+26%", "normal"), "+26%")
+        self.assertEqual(_adjust_edge_rate("+26%", "fast"), "+36%")
+        self.assertEqual(_adjust_edge_rate("+26%", "slow"), "+18%")
+        self.assertEqual(compute_scene_voice_padding(1, 3, 0.22), (0.34, 0.34))
+        self.assertEqual(compute_scene_voice_padding(1, 3, 0.22, tight=True), (0.34, 0.38))
+        for idx_p in (0, 1, 2):
+            lp, tp = compute_scene_voice_padding(idx_p, 3, 0.22, tight=True)
+            self.assertGreater(tp, 0.22)
+            if idx_p > 0:
+                self.assertGreater(lp, 0.22)
+
+        # 3) 40s target compression (offline fallback & mocked Gemini REST path)
+        long_nar = (
+            "우리 아이 바른 자세와 성장판 자극을 위해서는 매일 꾸준한 하체 스트레칭과 호흡 조절이 정말 중요합니다. "
+            "집에서도 하루 5분씩 정확하게 따라 해 보세요."
+        )
+        img_p1 = os.path.join(self.tmp_dir, "cmp1.jpg")
+        img_p2 = os.path.join(self.tmp_dir, "cmp2.jpg")
+        _create_synthetic_image(img_p1, (720, 960), (40, 80, 140))
+        _create_synthetic_image(img_p2, (720, 960), (140, 70, 40))
+
+        sb_long = ShortsStoryboard(
+            title="성장 운동 핵심 #Shorts",
+            voice_style="female_bright",
+            scenes=[
+                SceneItem(
+                    media_path=img_p1 if i % 2 == 0 else img_p2,
+                    media_type="image",
+                    duration=10.5,
+                    motion="zoom_in",
+                    caption=f"매우 긴 화면 요약 자막 테스트 번호 {i + 1}",
+                    narration=long_nar,
+                    voice_path="/tmp/stale.mp3",
+                    order=i,
+                )
+                for i in range(6)
+            ],
+        )
+        before_chars, before_sec = estimate_storyboard_duration(sb_long)
+        self.assertGreater(before_sec, 52.0)
+
+        res_off = compress_storyboard_to_target_duration(sb_long, target_sec=40.0, speech_speed="fast", use_ai=False)
+        self.assertTrue(res_off["ok"])
+        self.assertFalse(res_off["used_ai"])
+        self.assertLess(res_off["after_chars"], before_chars)
+        self.assertLessEqual(res_off["after_est_sec"], 45.0)
+        self.assertEqual(sb_long.render.target_duration_sec, 40.0)
+        self.assertEqual(sb_long.render.speech_speed, "fast")
+        # Stale voices cleared and consecutive identical image motions diversified
+        for sc in sb_long.scenes:
+            self.assertEqual(sc.voice_path, "")
+        self.assertNotEqual(sb_long.scenes[0].motion, sb_long.scenes[1].motion)
+
+        # AI mock path verifies x-goog-api-key header (never ?key= URL)
+        fake_ai_resp = MagicMock(
+            ok=True,
+            json=lambda: {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "scenes": [
+                                                {
+                                                    "index": idx,
+                                                    "caption": f"핵심 *컷 {idx + 1}*",
+                                                    "narration": f"{idx + 1}번 자세는 무릎을 굽혀 중심을 잡으세요.",
+                                                }
+                                                for idx in range(6)
+                                            ]
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+        with (
+            patch("modules.sns.shorts_pipeline._load_gemini_key", return_value="fake_key_123"),
+            patch("modules.sns.shorts_pipeline.requests.post", return_value=fake_ai_resp) as mock_gem_post,
+        ):
+            res_ai = compress_storyboard_to_target_duration(sb_long, target_sec=40.0, speech_speed="normal", use_ai=True)
+        self.assertTrue(res_ai["used_ai"])
+        self.assertNotIn("?key=", mock_gem_post.call_args.args[0])
+        self.assertEqual(mock_gem_post.call_args.kwargs["headers"].get("x-goog-api-key"), "fake_key_123")
+
+        # 4) ShortsMaker renders 4.8s photo with dynamic_cut_split=True & diagonal pan into valid MP4
+        sb_split = ShortsStoryboard(
+            title="2단 컷 분할 테스트",
+            voice_style="none",
+            scenes=[
+                SceneItem(
+                    media_path=img_p1,
+                    media_type="image",
+                    duration=4.8,
+                    motion="pan_diag_tl_br",
+                    caption="동적 *2단 분할*",
+                    narration="정적인 사진을 2단 줌으로 자연스럽게 나눕니다.",
+                    order=0,
+                )
+            ],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(width=540, height=960, fps=24, dynamic_cut_split=True, subtitle_max_chars=14),
+        )
+        split_out = os.path.join(self.tmp_dir, "split_cut_out.mp4")
+        ShortsMaker().render(sb_split, split_out)
+        streams = _ffprobe_streams(split_out)
+        self.assertGreaterEqual(float(streams["format"]["duration"]), 4.5)
+
+        # 5) Custom editor builds cleanly with new target_duration / speed / compress controls
+        class _EditorStubPage:
+            def __init__(self) -> None:
+                self.overlay: list = []
+                self.controls: list = []
+                self.title = ""
+
+            def open(self, ctrl) -> None:
+                pass
+
+            def update(self) -> None:
+                pass
+
+        sess_file = os.path.join(self.tmp_dir, "ed_sess.json")
+        with open(sess_file, "w", encoding="utf-8") as f:
+            json.dump({"storyboards": [sb_split.to_dict()], "active_index": 0}, f, ensure_ascii=False)
+        ed_view = build_shorts_editor_view(_EditorStubPage(), session_file=sess_file)  # type: ignore[arg-type]
+        self.assertIsInstance(ed_view, ft.Control)
+
+    def test_voice_overlap_guard_40s_default_and_output_hygiene(self):
+        import math
+        import struct
+        import wave
+        from unittest.mock import MagicMock, patch
+
+        from modules.sns.blog_to_shorts import (
+            _call_gemini_blog_parts,
+            approve_and_publish_draft,
+            enqueue_shorts_draft,
+            load_draft_queue,
+            plan_blog_to_shorts,
+            update_draft_storyboard,
+        )
+        from modules.sns.shorts_pipeline import (
+            clean_mismatched_duration_phrases,
+            estimate_storyboard_duration,
+            has_mismatched_duration_phrase,
+        )
+        from modules.sns.storage_cleanup import cleanup_sns_storage, remove_managed_output_artifacts
+        from modules.sns.tts_narrator import compute_scene_voice_padding, probe_audio_duration
+        from modules.sns.two_track_automator import (
+            build_daily_band_digest_draft,
+            get_auto_shorts_target_duration,
+            get_band_digest_settings,
+            on_informative_blog_published,
+            record_band_field_media,
+            save_auto_shorts_target_duration,
+            save_band_digest_settings,
+        )
+
+        # 1) _normalize_durations NEVER shrinks voiced scenes below vdur + lead_pad + tail_pad
+        def _write_tone_wav(path: str, freq_hz: float, duration_sec: float = 2.0) -> str:
+            sr = 22050
+            n_frames = int(sr * duration_sec)
+            with wave.open(path, "w") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                frames = bytearray()
+                for i in range(n_frames):
+                    val = int(12000 * math.sin(2.0 * math.pi * freq_hz * (i / sr)))
+                    frames.extend(struct.pack("<h", val))
+                wf.writeframes(bytes(frames))
+            return path
+
+        v1 = _write_tone_wav(os.path.join(self.tmp_dir, "v1.wav"), 440.0, 8.2)
+        v2 = _write_tone_wav(os.path.join(self.tmp_dir, "v2.wav"), 660.0, 8.3)
+        p1 = _create_synthetic_image(os.path.join(self.tmp_dir, "ov1.jpg"), (540, 960), (40, 70, 120))
+        p2 = _create_synthetic_image(os.path.join(self.tmp_dir, "ov2.jpg"), (540, 960), (120, 70, 40))
+
+        # est_total (~19.8s) > target_duration_sec (15.0s) triggers _normalize_durations scaling;
+        # min_floor must protect full vdur + lead_pad + tail_pad so voice is never chopped/overlapped.
+        sb_voice = ShortsStoryboard(
+            title="음성 겹침 방지 테스트 #Shorts",
+            voice_style="none",
+            scenes=[
+                SceneItem(media_path=p1, media_type="image", duration=10.0, voice_path=v1, caption="컷1", narration="첫 장면입니다.", order=0),
+                SceneItem(media_path=p2, media_type="image", duration=10.0, voice_path=v2, caption="컷2", narration="둘째 장면입니다.", order=1),
+            ],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(width=540, height=960, fps=24, transition_sec=0.22, target_duration_sec=15.0),
+        )
+        maker = ShortsMaker()
+        norm_scenes, _ = maker._normalize_durations(sb_voice.scenes, sb_voice)
+        for idx, (sc, vpath) in enumerate(zip(norm_scenes, (v1, v2))):
+            vd = probe_audio_duration(vpath)
+            lp, tp = compute_scene_voice_padding(idx, 2, 0.22, tight=True)
+            self.assertGreaterEqual(sc.duration, round(vd + lp + tp, 2))
+
+        # End-to-end 2-scene render with real voice WAVs preserves full non-clipped duration
+        v1_s = _write_tone_wav(os.path.join(self.tmp_dir, "v1_s.wav"), 440.0, 1.8)
+        v2_s = _write_tone_wav(os.path.join(self.tmp_dir, "v2_s.wav"), 660.0, 1.9)
+        lp0, tp0 = compute_scene_voice_padding(0, 2, 0.22, tight=True)
+        lp1, tp1 = compute_scene_voice_padding(1, 2, 0.22, tight=True)
+        sb_render = ShortsStoryboard(
+            title="음성 겹침 렌더 테스트 #Shorts",
+            voice_style="none",
+            scenes=[
+                SceneItem(media_path=p1, media_type="image", duration=round(1.8 + lp0 + tp0, 2), voice_path=v1_s, caption="컷1", narration="첫 장면입니다.", order=0),
+                SceneItem(media_path=p2, media_type="image", duration=round(1.9 + lp1 + tp1, 2), voice_path=v2_s, caption="컷2", narration="둘째 장면입니다.", order=1),
+            ],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(width=540, height=960, fps=24, transition_sec=0.22, target_duration_sec=40.0),
+        )
+        rendered_ov = os.path.join(self.tmp_dir, "voice_overlap_check.mp4")
+        maker.render(sb_render, rendered_ov)
+        ov_dur = float(_ffprobe_streams(rendered_ov)["format"]["duration"])
+        expected_min = (sb_render.scenes[0].duration + sb_render.scenes[1].duration - 0.22) - 0.15
+        self.assertGreaterEqual(ov_dur, expected_min)
+
+        # 2) Mismatched '1분' video-length phrase cleaner preserves legitimate home-exercise tips
+        meta_txt = "왜 그런지 지금 딱 1분 만에 알려드릴게요."
+        self.assertTrue(has_mismatched_duration_phrase(meta_txt, 40.0))
+        cleaned_meta = clean_mismatched_duration_phrases(meta_txt, 40.0)
+        self.assertNotIn("1분", cleaned_meta)
+        self.assertIn("알려드릴게요", cleaned_meta)
+        self.assertFalse(has_mismatched_duration_phrase(meta_txt, 55.0))
+        self.assertEqual(clean_mismatched_duration_phrases(meta_txt, 55.0), meta_txt)
+
+        home_tip_1 = "오늘 알려드린 1분 눈 스트레칭을 하루 1분씩 따라 해보세요."
+        home_tip_2 = "집에서 1분 만에 끝내는 눈 피로 루틴을 함께 해보세요."
+        self.assertFalse(has_mismatched_duration_phrase(home_tip_1, 40.0))
+        self.assertFalse(has_mismatched_duration_phrase(home_tip_2, 40.0))
+        self.assertEqual(clean_mismatched_duration_phrases(home_tip_1, 40.0), home_tip_1)
+        self.assertEqual(clean_mismatched_duration_phrases(home_tip_2, 40.0), home_tip_2)
+
+        # 3) Default 40s automation across blog_to_shorts & two_track_automator
+        cfg_p = os.path.join(self.tmp_dir, "auto_dur_settings.json")
+        self.assertEqual(get_auto_shorts_target_duration(settings_path=cfg_p), 40)
+        save_band_digest_settings(22, True, settings_path=cfg_p)
+        self.assertEqual(save_auto_shorts_target_duration(30, settings_path=cfg_p), 30)
+        self.assertEqual(get_auto_shorts_target_duration(settings_path=cfg_p), 30)
+        self.assertEqual(get_band_digest_settings(settings_path=cfg_p), {"hour": 22, "enabled": True})
+
+        long_body = "\n".join(
+            f"{i}. 대련은 아이의 판단력과 자세 균형을 함께 키워주는 핵심 수련입니다. 호흡과 중심 이동을 반복하면 집중력이 크게 좋아집니다."
+            for i in range(1, 6)
+        )
+        vc_dir = os.path.join(self.tmp_dir, "vc40")
+        with patch("modules.sns.visual_cards.get_visual_cards_dir", return_value=vc_dir):
+            plan40 = plan_blog_to_shorts(
+                title="아이 대련이 두뇌를 깨우는 이유",
+                body=long_body,
+                media_paths=[p1, p2],
+                voice_style="female_bright",
+                use_ai=False,
+                allow_ai_illustration=False,
+            )
+        for sb40 in plan40["storyboards"]:
+            self.assertEqual(sb40.render.target_duration_sec, 40.0)
+            _, est40 = estimate_storyboard_duration(sb40)
+            self.assertLessEqual(est40, 46.0)
+
+        fake_gem = MagicMock(
+            ok=True,
+            json=lambda: {"candidates": [{"content": {"parts": [{"text": json.dumps({"parts": []})}]}}]},
+        )
+        with (
+            patch("modules.sns.blog_to_shorts._resolve_api_keys", return_value=("k_test", "")),
+            patch("modules.sns.blog_to_shorts.requests.post", return_value=fake_gem) as mock_blog_post,
+        ):
+            _call_gemini_blog_parts("대련과 두뇌", long_body, 2, 6, "라이온", target_duration_sec=40.0)
+        sent_prompt = mock_blog_post.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"]
+        self.assertIn("40초", sent_prompt)
+        self.assertNotIn("55~62초", sent_prompt)
+        self.assertIn("1분 만에 알려드릴게요", sent_prompt)
+
+        q_auto = os.path.join(self.tmp_dir, "q_auto40.json")
+        st_root = os.path.join(self.tmp_dir, "st_auto40")
+        with (
+            patch("modules.sns.visual_cards.get_visual_cards_dir", return_value=vc_dir),
+            patch("modules.sns.two_track_automator.get_auto_shorts_target_duration", return_value=40),
+        ):
+            blog_drafts = on_informative_blog_published(
+                title="바른 자세 습관",
+                content=long_body,
+                image_paths=[p1, p2],
+                use_ai=False,
+                queue_path=q_auto,
+                stage_root=st_root,
+            )
+        self.assertTrue(blog_drafts)
+        self.assertEqual(blog_drafts[0]["storyboard"]["render"]["target_duration_sec"], 40.0)
+
+        pool_p = os.path.join(self.tmp_dir, "pool40.json")
+        record_band_field_media([p1, p2], memo="저녁 수련", date_str="2026-12-15", pool_path=pool_p, stage_root=st_root)
+        with patch("modules.sns.two_track_automator.get_auto_shorts_target_duration", return_value=40):
+            band_draft = build_daily_band_digest_draft(
+                date_str="2026-12-15",
+                force=True,
+                use_ai=False,
+                pool_path=pool_p,
+                queue_path=q_auto,
+            )
+        self.assertIsNotNone(band_draft)
+        self.assertEqual(band_draft["storyboard"]["render"]["target_duration_sec"], 40.0)  # type: ignore[index]
+
+        # 4) Managed sns_outputs overwrite/upload/edit cleanup + external file safety
+        fake_app = os.path.join(self.tmp_dir, "hygiene_app")
+        out_dir = os.path.join(fake_app, "sns_outputs")
+        os.makedirs(out_dir, exist_ok=True)
+        q_hyg = os.path.join(fake_app, "config", "sns_draft_queue.json")
+        os.makedirs(os.path.dirname(q_hyg), exist_ok=True)
+
+        sb_h1 = ShortsStoryboard(title="정리 테스트1 #Shorts", scenes=[SceneItem(media_path=p1, narration="테스트.")])
+        sb_h2 = ShortsStoryboard(title="정리 테스트2 #Shorts", scenes=[SceneItem(media_path=p2, narration="보호.")])
+        e1 = enqueue_shorts_draft(sb_h1, source_type="blog", queue_path=q_hyg)
+        e2 = enqueue_shorts_draft(sb_h2, source_type="blog", queue_path=q_hyg)
+        d1_id = e1["draft_id"]
+        d2_id = e2["draft_id"]
+
+        d1_old = os.path.join(out_dir, f"{d1_id}_100001.mp4")
+        d1_old_t = os.path.join(out_dir, f"{d1_id}_100001_thumb.jpg")
+        d1_cur = os.path.join(out_dir, f"{d1_id}.mp4")
+        d1_cur_t = os.path.join(out_dir, f"{d1_id}_thumb.jpg")
+        d2_cur = os.path.join(out_dir, f"{d2_id}.mp4")
+        ext_mp4 = os.path.join(self.tmp_dir, "external_keep.mp4")
+        for fp in (d1_old, d1_old_t, d1_cur, d1_cur_t, d2_cur, ext_mp4):
+            with open(fp, "wb") as f:
+                f.write(b"1234")
+
+        update_draft_storyboard(d1_id, sb_h1, output_mp4=d1_cur, thumbnail_path=d1_cur_t, clear_stale_mp4=False, queue_path=q_hyg)
+        update_draft_storyboard(d2_id, sb_h2, output_mp4=d2_cur, clear_stale_mp4=False, queue_path=q_hyg)
+
+        # Re-render sweep removes stale timestamped copy while keeping current & other draft & external file
+        rm_rerender = remove_managed_output_artifacts(
+            mp4_path=d1_old,
+            thumb_path=d1_old_t,
+            draft_id=d1_id,
+            keep_mp4=d1_cur,
+            app_data_dir=fake_app,
+            queue_path=q_hyg,
+        )
+        self.assertGreaterEqual(rm_rerender, 2)
+        self.assertFalse(os.path.exists(d1_old))
+        self.assertFalse(os.path.exists(d1_old_t))
+        self.assertTrue(os.path.exists(d1_cur))
+        self.assertTrue(os.path.exists(d1_cur_t))
+        self.assertTrue(os.path.exists(d2_cur))
+
+        # External file outside sns_outputs is NEVER deleted
+        self.assertEqual(remove_managed_output_artifacts(mp4_path=ext_mp4, app_data_dir=fake_app, queue_path=q_hyg), 0)
+        self.assertTrue(os.path.exists(ext_mp4))
+
+        # Partial upload failure keeps d1_cur for retry; full success deletes d1_cur & clears queue path
+        with (
+            patch("modules.sns.storage_cleanup.get_app_data_dir", return_value=fake_app),
+            patch(
+                "modules.sns.blog_to_shorts.publish_video_to_platforms",
+                return_value={"succeeded": ["youtube"], "failed": ["instagram"], "success_msgs": ["YT OK"], "failure_msgs": ["IG ERR"]},
+            ),
+        ):
+            approve_and_publish_draft(d1_id, ["youtube", "instagram"], queue_path=q_hyg)
+        self.assertTrue(os.path.exists(d1_cur))
+
+        with (
+            patch("modules.sns.storage_cleanup.get_app_data_dir", return_value=fake_app),
+            patch(
+                "modules.sns.blog_to_shorts.publish_video_to_platforms",
+                return_value={"succeeded": ["youtube"], "failed": [], "success_msgs": ["YT OK"], "failure_msgs": []},
+            ),
+        ):
+            approve_and_publish_draft(d1_id, ["youtube"], queue_path=q_hyg)
+        self.assertFalse(os.path.exists(d1_cur))
+        self.assertFalse(os.path.exists(d1_cur_t))
+        self.assertTrue(os.path.exists(d2_cur))
+        q_after = {d["draft_id"]: d for d in load_draft_queue(queue_path=q_hyg)}
+        self.assertEqual(q_after[d1_id]["output_mp4"], "")
+
+        # Routine cleanup (aggressive=False) also deduplicates stale same-draft renders
+        dup_old = os.path.join(out_dir, f"{d2_id}_100001.mp4")
+        with open(dup_old, "wb") as f:
+            f.write(b"dup")
+        cleanup_sns_storage(app_data_dir=fake_app, queue_path=q_hyg, aggressive=False)
+        self.assertFalse(os.path.exists(dup_old))
+        self.assertTrue(os.path.exists(d2_cur))
+
+    def test_user_bgm_mood_matching_and_seasonal_guard(self):
+        from datetime import datetime
+        import math
+        import struct
+        import wave
+        from unittest.mock import patch
+
+        from modules.sns.bgm_generator import classify_bgm_moods, list_bgm_catalog, pick_rotated_bgm
+
+        # 1) Keyword mood classification + seasonal guard (July vs Dec)
+        self.assertIn("epic", classify_bgm_moods("NEFFEX - Built to Last.mp3", allow_audio_probe=False))
+        self.assertIn("warm", classify_bgm_moods("mixkit-serene-view-443.mp3", allow_audio_probe=False))
+        self.assertIn("news", classify_bgm_moods("YouTube Audio Library - Outer Space.mp3", allow_audio_probe=False))
+        self.assertIn("jump", classify_bgm_moods("mixkit-island-beat-250.mp3", allow_audio_probe=False))
+        self.assertEqual(
+            classify_bgm_moods("mixkit-a-very-happy-christmas-897.mp3", now=datetime(2026, 7, 15), allow_audio_probe=False),
+            ["seasonal"],
+        )
+        self.assertEqual(
+            classify_bgm_moods("mixkit-a-very-happy-christmas-897.mp3", now=datetime(2026, 12, 15), allow_audio_probe=False),
+            ["fun"],
+        )
+
+        # 2) Mood-aware rotation on user BGM folder
+        user_bgm_dir = os.path.join(self.tmp_dir, "user_sns_bgm")
+        os.makedirs(user_bgm_dir, exist_ok=True)
+        hist_p = os.path.join(self.tmp_dir, "bgm_hist.json")
+        cache_p = os.path.join(self.tmp_dir, "bgm_mood_cache.json")
+
+        fake_names = [
+            "NEFFEX - Built to Last.mp3",
+            "NEFFEX - Statement.mp3",
+            "mixkit-serene-view-443.mp3",
+            "mixkit-secret-garden-595.mp3",
+            "YouTube Audio Library - Outer Space.mp3",
+        ]
+        for fn in fake_names:
+            with open(os.path.join(user_bgm_dir, fn), "wb") as f:
+                f.write(b"ID3" + b"\x00" * 512)
+
+        with (
+            patch("modules.sns.bgm_generator.get_user_bgm_dir", return_value=user_bgm_dir),
+            patch("modules.sns.bgm_generator._get_bgm_history_path", return_value=hist_p),
+            patch("modules.sns.bgm_generator._get_bgm_mood_cache_path", return_value=cache_p),
+        ):
+            cat = list_bgm_catalog()
+            user_cat = [c for c in cat if c.get("source") == "user"]
+            self.assertEqual(len(user_cat), len(fake_names))
+            self.assertTrue(all("[" in c["label"] and "]" in c["label"] for c in user_cat))
+
+            warm1 = os.path.basename(pick_rotated_bgm(mood="warm", prefer_user_bgm=True))
+            warm2 = os.path.basename(pick_rotated_bgm(mood="warm", prefer_user_bgm=True))
+            self.assertIn(warm1, {"mixkit-serene-view-443.mp3", "mixkit-secret-garden-595.mp3"})
+            self.assertIn(warm2, {"mixkit-serene-view-443.mp3", "mixkit-secret-garden-595.mp3"})
+            self.assertNotEqual(warm1, warm2)
+
+            epic1 = os.path.basename(pick_rotated_bgm(mood="epic", prefer_user_bgm=True))
+            self.assertIn(epic1, {"NEFFEX - Built to Last.mp3", "NEFFEX - Statement.mp3"})
+
+            news1 = os.path.basename(pick_rotated_bgm(mood="news", prefer_user_bgm=True))
+            self.assertEqual(news1, "YouTube Audio Library - Outer Space.mp3")
+
+            # 3) Untagged real audio triggers cached acoustic fallback safely
+            untagged_wav = os.path.join(user_bgm_dir, "custom_track_01.wav")
+            sr = 16000
+            with wave.open(untagged_wav, "w") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                frames = bytearray()
+                for i in range(sr * 2):
+                    val = int(10000 * math.sin(2.0 * math.pi * 330.0 * (i / sr)))
+                    frames.extend(struct.pack("<h", val))
+                wf.writeframes(bytes(frames))
+
+            detected = classify_bgm_moods(untagged_wav, allow_audio_probe=True)
+            self.assertTrue(bool(detected))
+            self.assertTrue(os.path.isfile(cache_p))
+
+    def test_series_ending_continuity_and_smooth_split_cut_xfade(self):
+        from unittest.mock import MagicMock, patch
+        from modules.sns.shorts_pipeline import (
+            compress_storyboard_to_target_duration,
+            ensure_ending_continuity,
+        )
+
+        photo_p = _create_synthetic_image(os.path.join(self.tmp_dir, "dojo_action.jpg"), (1200, 800), (40, 85, 130))
+        card_p = _create_synthetic_image(os.path.join(self.tmp_dir, "edu_card_test.jpg"), (1080, 1920), (20, 30, 50))
+
+        # 1) Mid-series 1/2부 AI rewrite passes series context & rescues abrupt ending without 2부 teaser
+        sb_ep1 = ShortsStoryboard(
+            title="아이 대련이 두뇌를 깨우는 진짜 이유 #Shorts",
+            series_name="대련 시리즈",
+            episode_number=1,
+            total_episodes=2,
+            ending_cta="2부에서 효과 2배 높이는 실전 루틴 공개!",
+            voice_style="female_bright",
+            scenes=[
+                SceneItem(
+                    media_path=card_p if i == 2 else photo_p,
+                    media_type="image",
+                    duration=6.0,
+                    motion="none" if i == 2 else "zoom_in",
+                    caption=f"장면 *{i + 1}*",
+                    narration="아이 도장 대련은 눈으로 보고 바로 반응하는 두뇌 훈련입니다. 자세와 거리 감각이 함께 좋아집니다.",
+                    order=i,
+                )
+                for i in range(6)
+            ],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(target_duration_sec=30.0, speech_speed="normal"),
+        )
+
+        broken_ai_scenes = [
+            {
+                "index": idx,
+                "caption": f"핵심 *컷 {idx + 1}*",
+                "narration": (
+                    "대련 효과를 높이는 방법이 궁금하신가요? 효율을 극대화할 호흡법과 눈 피로 회복법입니다."
+                    if idx == 5
+                    else f"{idx + 1}번 장면에서는 눈으로 보고 바로 움직이는 감각을 익힙니다."
+                ),
+            }
+            for idx in range(6)
+        ]
+        fake_resp = MagicMock(
+            ok=True,
+            json=lambda: {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [{"text": json.dumps({"scenes": broken_ai_scenes}, ensure_ascii=False)}]
+                        }
+                    }
+                ]
+            },
+        )
+        with (
+            patch("modules.sns.shorts_pipeline._load_gemini_key", return_value="fake_key_999"),
+            patch("modules.sns.shorts_pipeline.requests.post", return_value=fake_resp) as mock_post,
+        ):
+            res_ai = compress_storyboard_to_target_duration(sb_ep1, target_sec=30.0, speech_speed="normal", use_ai=True)
+
+        self.assertTrue(res_ai["used_ai"])
+        sent_prompt = mock_post.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"]
+        self.assertIn("1/2부", sent_prompt)
+        self.assertIn("2부", sent_prompt)
+        self.assertIn("2부에서 효과 2배 높이는 실전 루틴 공개!", sent_prompt)
+
+        last_narr = sb_ep1.scenes[-1].narration
+        self.assertIn("2부", last_narr)
+        self.assertIn("궁금하신가요?", last_narr)
+        self.assertTrue(last_narr.endswith("."))
+        # Visual card scene must preserve motion="none"
+        self.assertEqual(sb_ep1.scenes[2].motion, "none")
+
+        # Offline fallback on 1/2부 also preserves 2부 teaser
+        sb_ep1_off = ShortsStoryboard.from_dict(sb_ep1.to_dict())
+        sb_ep1_off.scenes[-1].narration = "대련 효과를 높이는 방법이 궁금하신가요? 호흡법과 눈 피로 회복법입니다."
+        compress_storyboard_to_target_duration(sb_ep1_off, target_sec=30.0, speech_speed="fast", use_ai=False)
+        self.assertIn("2부", sb_ep1_off.scenes[-1].narration)
+        self.assertEqual(sb_ep1_off.scenes[2].motion, "none")
+
+        # 2) Final episode (2/2부) & standalone (0/0) must NOT inject a fake next-episode teaser
+        sb_ep2 = ShortsStoryboard(episode_number=2, total_episodes=2, ending_cta="댓글로 남겨주세요!")
+        ep2_out = ensure_ending_continuity("아이와 집에서 꼭 실천해 보세요.", sb_ep2, target_sec=40.0)
+        self.assertNotIn("3부", ep2_out)
+        self.assertNotIn("다음 편", ep2_out)
+        sb_single = ShortsStoryboard(episode_number=0, total_episodes=0, ending_cta="댓글로 알려주세요!")
+        single_out = ensure_ending_continuity("오늘 수련 핵심을 정리했습니다.", sb_single, target_sec=40.0)
+        self.assertNotIn("2부", single_out)
+
+        # 3) Seamless C1-continuous ping-pong reversal motion (zoom in->out, left->right; zero hard cut or xfade ghosting) & skips visual cards
+        for mot in ("zoom_punch", "zoom_in", "zoom_out", "pan_left", "pan_right", "pan_diag_tl_br", "pan_diag_tr_bl"):
+            zp_rev = ShortsMaker._continuous_reversal_zoompan_expr(mot, 144)
+            self.assertIn("min(1,on/", zp_rev)
+            self.assertIn("max(0,(on-", zp_rev)
+            self.assertTrue("-0.85*" in zp_rev or "-0.88*" in zp_rev)
+            self.assertNotIn("1.28", zp_rev)
+
+        captured_filters: list[str] = []
+        maker = ShortsMaker()
+        orig_run = maker._run_ffmpeg_with_fallback
+
+        def _spy_run(base_cmd, cfg_arg, out_p):
+            if "-filter_complex" in base_cmd:
+                fc_idx = base_cmd.index("-filter_complex") + 1
+                captured_filters.append(str(base_cmd[fc_idx]))
+            return orig_run(base_cmd, cfg_arg, out_p)
+
+        sb_smooth = ShortsStoryboard(
+            title="부드러운 왕복 무빙 테스트",
+            voice_style="none",
+            scenes=[
+                SceneItem(
+                    media_path=photo_p,
+                    media_type="image",
+                    duration=4.8,
+                    motion="zoom_punch",
+                    caption="왕복 *무빙*",
+                    narration="긴 사진이 줌인 후 끝점에서 자연스럽게 줌아웃됩니다.",
+                    order=0,
+                )
+            ],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(width=540, height=960, fps=24, dynamic_cut_split=True),
+        )
+        smooth_out = os.path.join(self.tmp_dir, "smooth_split_out.mp4")
+        with patch.object(maker, "_run_ffmpeg_with_fallback", side_effect=_spy_run):
+            maker.render(sb_smooth, smooth_out)
+        self.assertTrue(any("max(0,(on-" in f for f in captured_filters))
+        self.assertFalse(any("concat=n=2" in f or "split[s1][s2]" in f for f in captured_filters))
+        streams = _ffprobe_streams(smooth_out)
+        self.assertGreaterEqual(float(streams["format"]["duration"]), 4.5)
+
+        # Visual card (edu_card_*.jpg) must NOT receive ping-pong reversal motion even when dynamic_cut_split=True & motion != none
+        card_filters: list[str] = []
+
+        def _spy_card_run(base_cmd, cfg_arg, out_p):
+            if "-filter_complex" in base_cmd:
+                fc_idx = base_cmd.index("-filter_complex") + 1
+                card_filters.append(str(base_cmd[fc_idx]))
+            return orig_run(base_cmd, cfg_arg, out_p)
+
+        sb_card = ShortsStoryboard(
+            title="인포카드 보호 테스트",
+            voice_style="none",
+            scenes=[
+                SceneItem(
+                    media_path=card_p,
+                    media_type="image",
+                    duration=4.8,
+                    motion="zoom_in",
+                    caption="인포 *카드*",
+                    narration="카드는 왕복 줌하지 않습니다.",
+                    order=0,
+                )
+            ],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(width=540, height=960, fps=24, dynamic_cut_split=True),
+        )
+        card_out = os.path.join(self.tmp_dir, "card_no_split_out.mp4")
+        with patch.object(maker, "_run_ffmpeg_with_fallback", side_effect=_spy_card_run):
+            maker.render(sb_card, card_out)
+        self.assertTrue(bool(card_filters))
+        self.assertFalse(any("max(0,(on-" in f or "split[s1][s2]" in f for f in card_filters))
+
+    def test_bgm_loudness_normalization_auto_resolve_and_whitelist(self):
+        import math
+        import struct
+        import wave
+        from unittest.mock import patch
+        from modules.sns.bgm_generator import (
+            is_bgm_verified_safe,
+            list_bgm_catalog,
+            pick_rotated_bgm,
+            record_bgm_publish_outcome,
+        )
+
+        sr = 16000
+
+        def _make_wav(path: str, segments: list[tuple[float, float]]) -> str:
+            with wave.open(path, "w") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                buf = bytearray()
+                for sec, amp in segments:
+                    n = int(sec * sr)
+                    for i in range(n):
+                        val = int(max(-32767, min(32767, amp * 32767.0 * math.sin(2.0 * math.pi * 260.0 * (i / sr)))))
+                        buf.extend(struct.pack("<h", val))
+                wf.writeframes(bytes(buf))
+            return path
+
+        quiet_wav = _make_wav(os.path.join(self.tmp_dir, "quiet_bgm.wav"), [(4.0, 0.05)])
+        loud_wav = _make_wav(os.path.join(self.tmp_dir, "loud_bgm.wav"), [(4.0, 0.70)])
+        silent_intro_wav = _make_wav(os.path.join(self.tmp_dir, "silent_intro_bgm.wav"), [(16.0, 0.0005), (20.0, 0.25)])
+
+        maker = ShortsMaker()
+        q_seek, q_db = maker._probe_bgm_loudness(quiet_wav)
+        l_seek, l_db = maker._probe_bgm_loudness(loud_wav)
+        si_seek, si_db = maker._probe_bgm_loudness(silent_intro_wav)
+
+        self.assertEqual(q_seek, 0.0)
+        self.assertLess(q_db, -22.0)
+        self.assertEqual(l_seek, 0.0)
+        self.assertGreater(l_db, -10.0)
+        self.assertGreaterEqual(si_seek, 15.0)
+        self.assertGreater(si_db, -25.0)
+
+        # Render with bgm_path="auto" resolves real BGM instead of dropping it
+        photo_p = _create_synthetic_image(os.path.join(self.tmp_dir, "bgm_auto_photo.jpg"), (900, 1600), (35, 70, 120))
+        sb_auto = ShortsStoryboard(
+            title="자동 BGM 테스트",
+            voice_style="none",
+            mood="warm",
+            bgm_path="auto",
+            scenes=[
+                SceneItem(
+                    media_path=photo_p,
+                    media_type="image",
+                    duration=2.5,
+                    motion="zoom_in",
+                    caption="자동 *BGM*",
+                    narration="",
+                    order=0,
+                )
+            ],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(width=540, height=960, fps=24, dynamic_cut_split=False),
+        )
+        out_mp4 = os.path.join(self.tmp_dir, "bgm_auto_out.mp4")
+        with patch("modules.sns.bgm_generator.pick_rotated_bgm", return_value=quiet_wav) as mock_pick:
+            maker.render(sb_auto, out_mp4)
+        mock_pick.assert_called_once()
+        self.assertEqual(sb_auto.bgm_path, quiet_wav)
+        self.assertTrue(os.path.isfile(out_mp4))
+
+        # Whitelist: verified tracks get ✓검증, flagged tracks get ⚠️주의 & skipped by pick_rotated_bgm
+        user_bgm_dir = os.path.join(self.tmp_dir, "wl_user_bgm")
+        os.makedirs(user_bgm_dir, exist_ok=True)
+        wl_path = os.path.join(self.tmp_dir, "sns_bgm_whitelist.json")
+        hist_p = os.path.join(self.tmp_dir, "wl_bgm_hist.json")
+        cache_p = os.path.join(self.tmp_dir, "wl_bgm_cache.json")
+
+        safe1 = os.path.join(user_bgm_dir, "mixkit-serene-view-443.mp3")
+        safe2 = os.path.join(user_bgm_dir, "mixkit-secret-garden-595.mp3")
+        bad1 = os.path.join(user_bgm_dir, "mixkit-calm-piano-flagged.mp3")
+        for p in (safe1, safe2, bad1):
+            with open(p, "wb") as f:
+                f.write(b"ID3" + b"\x00" * 512)
+
+        record_bgm_publish_outcome(safe1, ["youtube", "instagram"], whitelist_path=wl_path)
+        record_bgm_publish_outcome(safe2, ["youtube", "facebook"], whitelist_path=wl_path)
+        record_bgm_publish_outcome(bad1, [], flagged_reason="Meta Rights Manager copyright claim", whitelist_path=wl_path)
+
+        with (
+            patch("modules.sns.bgm_generator.get_user_bgm_dir", return_value=user_bgm_dir),
+            patch("modules.sns.bgm_generator._get_bgm_whitelist_path", return_value=wl_path),
+            patch("modules.sns.bgm_generator._get_bgm_history_path", return_value=hist_p),
+            patch("modules.sns.bgm_generator._get_bgm_mood_cache_path", return_value=cache_p),
+        ):
+            self.assertTrue(is_bgm_verified_safe(safe1))
+            self.assertFalse(is_bgm_verified_safe(bad1))
+            cat = list_bgm_catalog()
+            by_name = {os.path.basename(c["path"]): c for c in cat if c.get("source") == "user"}
+            self.assertIn("✓검증", by_name["mixkit-serene-view-443.mp3"]["label"])
+            self.assertIn("⚠️주의", by_name["mixkit-calm-piano-flagged.mp3"]["label"])
+            for _ in range(6):
+                picked = os.path.basename(pick_rotated_bgm(mood="warm", prefer_user_bgm=True))
+                self.assertIn(picked, {"mixkit-serene-view-443.mp3", "mixkit-secret-garden-595.mp3"})
+                self.assertNotEqual(picked, "mixkit-calm-piano-flagged.mp3")
+
+    def test_hashtag_diversification_and_lru_media_rotation(self):
+        from unittest.mock import patch
+        from modules.sns.sns_dispatcher import diversify_hashtags_against_history, record_upload_history
+        from modules.sns.topic_matcher import match_topic_media, record_used_media
+
+        hist_p = os.path.join(self.tmp_dir, "tag_hist.json")
+        base_tags = ["어린이성장", "바른자세", "합기도", "학부모정보", "쇼츠"]
+        record_upload_history(
+            {"record_id": "up_1", "uploaded_at": "2026-12-15 09:00:00", "hashtags": base_tags, "succeeded": ["youtube"]},
+            history_path=hist_p,
+        )
+
+        # Fresh tags (<70% overlap) stay untouched
+        fresh_in = ["낙법기초", "손목보호", "초등체육", "안전훈련", "유아체육"]
+        out_fresh, changed_fresh = diversify_hashtags_against_history(fresh_in, history_path=hist_p)
+        self.assertFalse(changed_fresh)
+        self.assertEqual(out_fresh, fresh_in)
+
+        # Identical/copy-paste tags (>=70% overlap) are automatically diversified below 50% overlap
+        out_div, changed_div = diversify_hashtags_against_history(base_tags, history_path=hist_p)
+        self.assertTrue(changed_div)
+        overlap = len(set(t.lower() for t in out_div) & set(t.lower() for t in base_tags)) / float(len(out_div))
+        self.assertLess(overlap, 0.50)
+
+        # True LRU media rotation cycles through entire folder instead of repeating top files alphabetically
+        media_root = os.path.join(self.tmp_dir, "lru_media_root")
+        sparring_dir = os.path.join(media_root, "대련")
+        os.makedirs(sparring_dir, exist_ok=True)
+        created_imgs = [
+            _create_synthetic_image(os.path.join(sparring_dir, f"img_{i:02d}.jpg"), (640, 480), (40 + i * 10, 80, 120))
+            for i in range(6)
+        ]
+        mh_path = os.path.join(self.tmp_dir, "sns_media_history.json")
+        with (
+            patch("modules.sns.topic_matcher._candidate_photo_roots", return_value=[media_root]),
+            patch("modules.sns.topic_matcher._get_media_history_path", return_value=mh_path),
+        ):
+            r1 = match_topic_media("대련", max_items=3)
+            self.assertEqual(len(r1["media_paths"]), 3)
+            self.assertEqual(r1["fresh_count"], 3)
+            self.assertFalse(r1["low_fresh_media_warning"])
+            record_used_media(r1["media_paths"])
+
+            r2 = match_topic_media("대련", max_items=3)
+            self.assertEqual(len(r2["media_paths"]), 3)
+            self.assertEqual(set(r1["media_paths"]) & set(r2["media_paths"]), set())
+            record_used_media(r2["media_paths"])
+
+            # All 6 used once: next round must pick oldest-used (r1) first instead of r2!
+            r3 = match_topic_media("대련", max_items=3)
+            self.assertTrue(r3["low_fresh_media_warning"])
+            self.assertEqual(set(r3["media_paths"]), set(r1["media_paths"]))
+            self.assertEqual(len(created_imgs), 6)
+
+    def test_smart_auto_order_publish_scheduler_anti_spam_and_series_guard(self):
+        from datetime import datetime, timedelta
+        import random
+        from unittest.mock import patch
+        from modules.sns.blog_to_shorts import enqueue_shorts_draft, load_draft_queue, save_draft_queue
+        from modules.sns.publish_scheduler import (
+            cancel_scheduled_draft,
+            maybe_run_scheduled_sns_publish,
+            reschedule_all_scheduled_drafts,
+            save_auto_publish_settings,
+            schedule_drafts_in_order,
+        )
+        from modules.sns.storage_cleanup import _collect_protected_targets
+
+        q_path = os.path.join(self.tmp_dir, "sched_queue.json")
+        s_path = os.path.join(self.tmp_dir, "sched_settings.json")
+        h_path = os.path.join(self.tmp_dir, "sched_history.json")
+
+        def _mk_sb(title: str, series: str = "", ep: int = 0, tot: int = 0) -> ShortsStoryboard:
+            return ShortsStoryboard(
+                title=title,
+                series_name=series,
+                episode_number=ep,
+                total_episodes=tot,
+                scenes=[SceneItem(media_path="a.jpg", media_type="image", duration=3.0, order=0)],
+            )
+
+        # Enqueue 1부, 2부, and 3 standalone videos (enqueue inserts at head so JSON has newest first!)
+        d_ep1 = enqueue_shorts_draft(_mk_sb("시리즈 1부 #Shorts", "대련시리즈", 1, 2), queue_path=q_path)
+        d_ep2 = enqueue_shorts_draft(_mk_sb("시리즈 2부 #Shorts", "대련시리즈", 2, 2), queue_path=q_path)
+        d_a = enqueue_shorts_draft(_mk_sb("단편 A #Shorts"), queue_path=q_path)
+        d_b = enqueue_shorts_draft(_mk_sb("단편 B #Shorts"), queue_path=q_path)
+        d_c = enqueue_shorts_draft(_mk_sb("단편 C #Shorts"), queue_path=q_path)
+
+        # Set staggered created_at so chronological series order is unambiguous
+        q_items = load_draft_queue(queue_path=q_path)
+        ts_map = {
+            d_ep1["draft_id"]: "2026-12-15T08:00:00",
+            d_ep2["draft_id"]: "2026-12-15T08:00:05",
+            d_a["draft_id"]: "2026-12-15T08:10:00",
+            d_b["draft_id"]: "2026-12-15T08:20:00",
+            d_c["draft_id"]: "2026-12-15T08:30:00",
+        }
+        for it in q_items:
+            it["created_at"] = ts_map[it["draft_id"]]
+        save_draft_queue(q_items, queue_path=q_path)
+
+        base_now = datetime(2026, 12, 15, 9, 0, 0)
+        scheduled = schedule_drafts_in_order(
+            draft_ids=None,
+            platforms=["youtube", "instagram"],
+            youtube_privacy="public",
+            queue_path=q_path,
+            settings_path=s_path,
+            history_path=h_path,
+            now=base_now,
+            rng=random.Random(42),
+        )
+        self.assertEqual(len(scheduled), 5)
+        by_id = {r["draft_id"]: datetime.strptime(r["scheduled_publish_at"], "%Y-%m-%dT%H:%M:%S") for r in scheduled}
+        # 1부 strictly before 2부 with >= 180 min (3h) series gap
+        self.assertLess(by_id[d_ep1["draft_id"]], by_id[d_ep2["draft_id"]])
+        self.assertGreaterEqual(by_id[d_ep2["draft_id"]] - by_id[d_ep1["draft_id"]], timedelta(minutes=180))
+        # Normal mode daily cap <= 3 per day & inside 09:00..21:30 prime window
+        day1_cnt = sum(1 for dt_v in by_id.values() if dt_v.date() == base_now.date())
+        self.assertLessEqual(day1_cnt, 3)
+        for dt_v in by_id.values():
+            self.assertGreaterEqual(dt_v.hour, 9)
+            self.assertTrue(dt_v.hour < 21 or (dt_v.hour == 21 and dt_v.minute <= 30))
+
+        # Storage cleanup must protect scheduled drafts
+        q_cur = load_draft_queue(queue_path=q_path)
+        fake_mp4 = os.path.join(self.tmp_dir, "sns_outputs", f"{d_ep1['draft_id']}.mp4")
+        os.makedirs(os.path.dirname(fake_mp4), exist_ok=True)
+        with open(fake_mp4, "wb") as f:
+            f.write(b"0" * 100)
+        for it in q_cur:
+            if it["draft_id"] == d_ep1["draft_id"]:
+                it["output_mp4"] = fake_mp4
+        save_draft_queue(q_cur, queue_path=q_path)
+        prot_files, _ = _collect_protected_targets(self.tmp_dir, queue_path=q_path)
+        self.assertIn(os.path.normcase(os.path.realpath(fake_mp4)), prot_files)
+
+        # Event mode expands daily cap to 5/day on reschedule
+        save_auto_publish_settings(event_mode=True, settings_path=s_path)
+        resched = reschedule_all_scheduled_drafts(
+            queue_path=q_path,
+            settings_path=s_path,
+            history_path=h_path,
+            now=base_now,
+            rng=random.Random(7),
+        )
+        day1_event_cnt = sum(
+            1 for r in resched if datetime.strptime(r["scheduled_publish_at"], "%Y-%m-%dT%H:%M:%S").date() == base_now.date()
+        )
+        self.assertGreaterEqual(day1_event_cnt, 4)
+
+        # Series dependency guard: even if 2부 timestamp is earlier, 2부 MUST NOT publish while 1부 is not published
+        q_cur = load_draft_queue(queue_path=q_path)
+        for it in q_cur:
+            if it["draft_id"] == d_ep1["draft_id"]:
+                it["scheduled_publish_at"] = "2026-12-15T12:00:00"
+            elif it["draft_id"] == d_ep2["draft_id"]:
+                it["scheduled_publish_at"] = "2026-12-15T10:00:00"
+            else:
+                it["scheduled_publish_at"] = "2026-12-16T10:00:00"
+        save_draft_queue(q_cur, queue_path=q_path)
+
+        called_ids: list[str] = []
+
+        def _fake_approve(did, **kwargs):
+            called_ids.append(did)
+            items_now = load_draft_queue(queue_path=q_path)
+            for x in items_now:
+                if x["draft_id"] == did:
+                    x["status"] = "published"
+                    x["published_at"] = "2026-12-15T12:05:00"
+            save_draft_queue(items_now, queue_path=q_path)
+            return {"succeeded": ["youtube"], "failed": []}
+
+        with patch("modules.sns.publish_scheduler.approve_and_publish_draft", side_effect=_fake_approve):
+            # At 10:30, 2부 is past due but 1부 is not published -> MUST return None
+            res_blocked = maybe_run_scheduled_sns_publish(
+                now=datetime(2026, 12, 15, 10, 30, 0),
+                queue_path=q_path,
+                settings_path=s_path,
+                history_path=h_path,
+            )
+            self.assertIsNone(res_blocked)
+            self.assertEqual(called_ids, [])
+
+            # At 12:05, 1부 publishes first
+            res_ep1 = maybe_run_scheduled_sns_publish(
+                now=datetime(2026, 12, 15, 12, 5, 0),
+                queue_path=q_path,
+                settings_path=s_path,
+                history_path=h_path,
+            )
+            self.assertIsNotNone(res_ep1)
+            self.assertEqual(called_ids, [d_ep1["draft_id"]])
+
+            # 5 min after Part 1 (12:10) is blocked by runtime series_gap_minutes (150 min in event mode)
+            res_ep2_too_soon = maybe_run_scheduled_sns_publish(
+                now=datetime(2026, 12, 15, 12, 10, 0),
+                queue_path=q_path,
+                settings_path=s_path,
+                history_path=h_path,
+            )
+            self.assertIsNone(res_ep2_too_soon)
+            self.assertEqual(called_ids, [d_ep1["draft_id"]])
+
+            # After series_gap_minutes elapses (15:10 = 185 min later), 2부 publishes cleanly
+            res_ep2 = maybe_run_scheduled_sns_publish(
+                now=datetime(2026, 12, 15, 15, 10, 0),
+                queue_path=q_path,
+                settings_path=s_path,
+                history_path=h_path,
+            )
+            self.assertIsNotNone(res_ep2)
+            self.assertEqual(called_ids, [d_ep1["draft_id"], d_ep2["draft_id"]])
+
+        # Cancel scheduled draft reverts cleanly to pending_approval
+        self.assertTrue(cancel_scheduled_draft(d_a["draft_id"], queue_path=q_path))
+        q_after = {it["draft_id"]: it for it in load_draft_queue(queue_path=q_path)}
+        self.assertEqual(q_after[d_a["draft_id"]]["status"], "pending_approval")
+
+        # Stale 'publishing' (>30 min old) recovers safely to 'failed' without duplicate publish
+        q_cur = load_draft_queue(queue_path=q_path)
+        for it in q_cur:
+            if it["draft_id"] == d_b["draft_id"]:
+                it["status"] = "publishing"
+                it["publishing_started_at"] = "2026-12-15T10:00:00"
+        save_draft_queue(q_cur, queue_path=q_path)
+        maybe_run_scheduled_sns_publish(
+            now=datetime(2026, 12, 15, 11, 0, 0),
+            queue_path=q_path,
+            settings_path=s_path,
+            history_path=h_path,
+        )
+        q_rec = {it["draft_id"]: it for it in load_draft_queue(queue_path=q_path)}
+        self.assertEqual(q_rec[d_b["draft_id"]]["status"], "failed")
+
+    def test_voice_single_speaker_lock_tail_preservation_and_no_silent_editor_rewrite(self):
+        import math
+        import struct
+        import wave
+        from unittest.mock import MagicMock, patch
+        from modules.sns.shorts_editor_window import build_shorts_editor_view
+        from modules.sns.shorts_pipeline import compress_storyboard_to_target_duration
+        from modules.sns.tts_narrator import (
+            VOICE_PROFILES,
+            _trim_and_normalize_voice,
+            probe_audio_duration,
+            synthesize_storyboard_voices,
+        )
+        from modules.sns.two_track_automator import enqueue_shorts_draft, load_draft_queue
+
+        # 1) Gender-safe VOICE_PROFILES fallbacks (never silently swap woman <-> man)
+        self.assertEqual(VOICE_PROFILES["female_bright"].get("fallback"), "")
+        self.assertEqual(VOICE_PROFILES["gemini_story"].get("fallback"), "hyunsu_bright")
+        self.assertEqual(VOICE_PROFILES["openai_story"].get("fallback"), "gemini_bright_f")
+        self.assertEqual(VOICE_PROFILES["gemini_bright_f"].get("fallback"), "female_bright")
+
+        # 2) Storyboard-wide single-voice lock: if Scene 2 permanently fails on gemini_bright_f,
+        # ALL scenes (Scene 1 AND Scene 2) are uniformly re-synthesized with fallback female_bright
+        img = _create_synthetic_image(os.path.join(self.tmp_dir, "single_voice.jpg"), (720, 960), (45, 75, 120))
+        work = os.path.join(self.tmp_dir, "single_voice_work")
+        os.makedirs(work, exist_ok=True)
+        sb_gem = ShortsStoryboard(
+            voice_style="gemini_bright_f",
+            scenes=[
+                SceneItem(media_path=img, caption="컷1", narration="첫 번째 문장입니다.", order=0),
+                SceneItem(media_path=img, caption="컷2", narration="두 번째 문장입니다.", order=1),
+            ],
+        )
+        voice_by_file: dict[str, str] = {}
+
+        def _fake_gem_partial_fail(text, out_mp3, voice_style="female_bright", timeout_sec=65.0):
+            bn = os.path.basename(out_mp3)
+            if voice_style == "gemini_bright_f" and bn == "voice_01.mp3":
+                raise RuntimeError("HTTP 429 quota")
+            voice_by_file[bn] = voice_style
+            with open(out_mp3, "wb") as f:
+                f.write(b"ID3" + b"\x00" * 512)
+            return out_mp3, 3.2
+
+        with (
+            patch("modules.sns.tts_narrator.synthesize_text", side_effect=_fake_gem_partial_fail),
+            patch("modules.sns.tts_narrator.time.sleep"),
+        ):
+            ok_gem = synthesize_storyboard_voices(sb_gem, work)
+        self.assertTrue(ok_gem)
+        self.assertEqual(voice_by_file, {"voice_00.mp3": "female_bright", "voice_01.mp3": "female_bright"})
+
+        # 3) Transient failure on female_bright recovers via Pass 2 with exact same female_bright (no male switch)
+        sb_fem = ShortsStoryboard(
+            voice_style="female_bright",
+            scenes=[
+                SceneItem(media_path=img, caption="컷1", narration="첫 번째 문장입니다.", order=0),
+                SceneItem(media_path=img, caption="컷2", narration="두 번째 문장입니다.", order=1),
+            ],
+        )
+        fem_calls: list[tuple[str, str]] = []
+
+        def _fake_fem_transient(text, out_mp3, voice_style="female_bright", timeout_sec=65.0):
+            bn = os.path.basename(out_mp3)
+            fem_calls.append((bn, voice_style))
+            if bn == "voice_01.mp3" and sum(1 for f, _ in fem_calls if f == "voice_01.mp3") == 1:
+                raise TimeoutError("transient edge wss drop")
+            with open(out_mp3, "wb") as f:
+                f.write(b"ID3" + b"\x00" * 512)
+            return out_mp3, 3.0
+
+        with (
+            patch("modules.sns.tts_narrator.synthesize_text", side_effect=_fake_fem_transient),
+            patch("modules.sns.tts_narrator.time.sleep"),
+        ):
+            ok_fem = synthesize_storyboard_voices(sb_fem, work)
+        self.assertTrue(ok_fem)
+        self.assertTrue(all(vs == "female_bright" for _, vs in fem_calls))
+
+        # 4) _trim_and_normalize_voice preserves soft -38dB trailing syllable decay (even with tempo=1.18)
+        sr = 16000
+        raw_wav = os.path.join(self.tmp_dir, "soft_tail.wav")
+        norm_mp3 = os.path.join(self.tmp_dir, "soft_tail_norm.mp3")
+        samples: list[int] = []
+        # 0.25s lead silence + 1.2s loud speech (-12dB) + 0.22s soft final syllable (-38dB) + 0.35s dead silence
+        samples.extend([0] * int(sr * 0.25))
+        for i in range(int(sr * 1.20)):
+            samples.append(int(8000 * math.sin(2 * math.pi * 320 * i / sr)))
+        for i in range(int(sr * 0.22)):
+            samples.append(int(410 * math.sin(2 * math.pi * 240 * i / sr)))
+        samples.extend([0] * int(sr * 0.35))
+        with wave.open(raw_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+        _trim_and_normalize_voice(raw_wav, norm_mp3, tempo=1.18)
+        norm_dur = probe_audio_duration(norm_mp3)
+        # Active speech + soft tail = 1.42s / 1.18 = 1.203s (+ ~0.11s preserved silence)
+        self.assertGreaterEqual(norm_dur, 1.20)
+
+        # 5) 3-scene 30s fast render keeps video/audio durations tightly synced with zero clipping
+        v_paths = []
+        for i, freq in enumerate((330.0, 440.0, 550.0)):
+            vp = os.path.join(self.tmp_dir, f"sync30_v{i}.wav")
+            n_samp = int(sr * 1.6)
+            data = struct.pack(f"<{n_samp}h", *[int(9000 * math.sin(2 * math.pi * freq * k / sr)) for k in range(n_samp)])
+            with wave.open(vp, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(data)
+            v_paths.append(vp)
+        sb_sync = ShortsStoryboard(
+            title="30초 싱크 테스트 #Shorts",
+            voice_style="none",
+            theme="series",
+            scenes=[
+                SceneItem(media_path=img, media_type="image", duration=2.0, voice_path=vp, caption=f"컷{i+1}", narration="테스트 문장입니다.", order=i)
+                for i, vp in enumerate(v_paths)
+            ],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(width=540, height=960, fps=24, transition_sec=0.22, target_duration_sec=30.0, speech_speed="fast"),
+        )
+        sync_mp4 = os.path.join(self.tmp_dir, "sync30_out.mp4")
+        ShortsMaker().render(sb_sync, sync_mp4)
+        probe_res = _ffprobe_streams(sync_mp4)
+        streams = {s["codec_type"]: float(s.get("duration") or 0.0) for s in probe_res.get("streams") or []}
+        self.assertIn("video", streams)
+        self.assertIn("audio", streams)
+        self.assertLessEqual(abs(streams["video"] - streams["audio"]), 0.06)
+
+        # 6) compress_storyboard_to_target_duration preserves distinct manually chosen motions
+        sb_mot = ShortsStoryboard(
+            title="모션 보존 테스트",
+            scenes=[
+                SceneItem(media_path=img, media_type="image", motion="zoom_out", caption="1", narration="첫 번째 대본입니다.", order=0),
+                SceneItem(media_path=img, media_type="image", motion="pan_left", caption="2", narration="두 번째 대본입니다.", order=1),
+                SceneItem(media_path=img, media_type="image", motion="zoom_in", caption="3", narration="세 번째 대본입니다.", order=2),
+            ],
+        )
+        compress_storyboard_to_target_duration(sb_mot, target_sec=30.0, speech_speed="normal", use_ai=False)
+        self.assertEqual([s.motion for s in sb_mot.scenes], ["zoom_out", "pan_left", "zoom_in"])
+
+        # 7) Editor target_dur_dd change does NOT auto-rewrite script, and saving with bgm_dd='auto' preserves 'auto'
+        q_path = os.path.join(self.tmp_dir, "editor_no_mut_queue.json")
+        orig_nar = "이 문장은 사용자가 직접 편집하고 있으며 드롭다운을 바꾼다고 멋대로 덮어쓰면 안 됩니다."
+        sb_ed = ShortsStoryboard(
+            title="에디터 무변경 테스트",
+            bgm_path="auto",
+            scenes=[
+                SceneItem(media_path=img, media_type="image", duration=8.0, caption="1", narration=orig_nar, order=0),
+                SceneItem(media_path=img, media_type="image", duration=8.0, caption="2", narration=orig_nar, order=1),
+                SceneItem(media_path=img, media_type="image", duration=8.0, caption="3", narration=orig_nar, order=2),
+                SceneItem(media_path=img, media_type="image", duration=8.0, caption="4", narration=orig_nar, order=3),
+                SceneItem(media_path=img, media_type="image", duration=8.0, caption="5", narration=orig_nar, order=4),
+            ],
+            render=RenderConfig(target_duration_sec=40.0),
+        )
+        entry = enqueue_shorts_draft(sb_ed, source_type="studio", queue_path=q_path)
+        mock_page = MagicMock()
+        mock_page.overlay = []
+        mock_page.window = MagicMock()
+        view = build_shorts_editor_view(mock_page, draft_id=entry["draft_id"], queue_path=q_path)
+
+        # Find target_dur_dd and btn_save in the widget tree
+        found_ctrls: dict[str, object] = {}
+
+        def _walk(ctrl):
+            lbl = getattr(ctrl, "label", None)
+            txt = getattr(ctrl, "text", None)
+            if lbl == "목표 길이":
+                found_ctrls["target_dur_dd"] = ctrl
+            if txt == "💾 초안 저장":
+                found_ctrls["btn_save"] = ctrl
+            if getattr(ctrl, "content", None) is not None:
+                _walk(ctrl.content)
+            for ch in (getattr(ctrl, "controls", None) or []):
+                _walk(ch)
+
+        _walk(view)
+        self.assertIn("target_dur_dd", found_ctrls)
+        self.assertIn("btn_save", found_ctrls)
+
+        with patch("modules.sns.shorts_editor_window.compress_storyboard_to_target_duration") as mock_cmp:
+            found_ctrls["target_dur_dd"].value = "30"
+            found_ctrls["target_dur_dd"].on_change(None)
+            found_ctrls["btn_save"].on_click(None)
+            mock_cmp.assert_not_called()
+
+        reloaded = load_draft_queue(queue_path=q_path)
+        self.assertEqual(reloaded[0]["storyboard"]["bgm_path"], "auto")
+        self.assertEqual(reloaded[0]["storyboard"]["scenes"][0]["narration"], orig_nar)
+
+    def test_readable_korean_filenames_series_thumbnails_and_no_dangling_30s_chop(self):
+        from modules.sns.card_renderer import build_thumbnail_series_texts, render_thumbnail_card
+        from modules.sns.shorts_pipeline import (
+            _clean_short_caption,
+            _offline_tighten_text,
+            compress_storyboard_to_target_duration,
+        )
+        from modules.sns.storage_cleanup import build_readable_output_filename, remove_managed_output_artifacts
+
+        # 1) Readable Korean output filenames (1부/2부 + title summary + OS-safe sanitization + cleanup dedup)
+        sb_ep1 = ShortsStoryboard(
+            title="아이 대련이 두뇌를 깨우는 진짜 이유? #Shorts",
+            hook_text="대련이 두뇌를 깨운다?",
+            series_name="대련이 뇌를 깨운다",
+            episode_number=1,
+            total_episodes=2,
+            theme="series",
+        )
+        sb_ep2 = ShortsStoryboard(
+            title="대련 효과 높이는 호흡법/눈 피로: 실전편 #Shorts",
+            hook_text="집에서 하는 1분 시각 휴식",
+            thumbnail_title="*눈 8자 굴리기* 홈 루틴",
+            series_name="대련이 뇌를 깨운다",
+            episode_number=2,
+            total_episodes=2,
+            theme="series",
+        )
+        fn1 = build_readable_output_filename(sb_ep1, draft_id="draft_1797254963_a39bae")
+        fn2 = build_readable_output_filename(sb_ep2, draft_id="draft_1797254963_354d2b")
+        self.assertTrue(fn1.startswith("1부_") and fn1.endswith("_da39bae.mp4"), fn1)
+        self.assertTrue(fn2.startswith("2부_") and fn2.endswith("_d354d2b.mp4"), fn2)
+        for bad_ch in ('?', '/', ':', '*', '<', '>', '|', '"', '\\'):
+            self.assertNotIn(bad_ch, fn1)
+            self.assertNotIn(bad_ch, fn2)
+
+        # Cleanup removes both legacy draft_..._a39bae.mp4 and old Korean 1부_이전제목_a39bae.mp4 while preserving keep_mp4
+        fake_app = os.path.join(self.tmp_dir, "readable_clean_app")
+        outs = os.path.join(fake_app, "sns_outputs")
+        os.makedirs(outs, exist_ok=True)
+        old_legacy = os.path.join(outs, "draft_1797254963_a39bae.mp4")
+        old_korean = os.path.join(outs, "1부_예전제목_a39bae.mp4")
+        old_korean_thumb = os.path.join(outs, "1부_예전제목_a39bae_thumb.jpg")
+        new_korean = os.path.join(outs, fn1)
+        for p in (old_legacy, old_korean, old_korean_thumb, new_korean):
+            with open(p, "wb") as f:
+                f.write(b"x" * 64)
+        removed = remove_managed_output_artifacts(
+            mp4_path=old_legacy,
+            draft_id="draft_1797254963_a39bae",
+            keep_mp4=new_korean,
+            app_data_dir=fake_app,
+            queue_path=os.path.join(fake_app, "config", "sns_draft_queue.json"),
+        )
+        self.assertGreaterEqual(removed, 3)
+        self.assertFalse(os.path.exists(old_legacy))
+        self.assertFalse(os.path.exists(old_korean))
+        self.assertFalse(os.path.exists(old_korean_thumb))
+        self.assertTrue(os.path.exists(new_korean))
+
+        # 2) Series-connected 1부 / 2부 thumbnails share identical series_label & clear 1부/2부 badges
+        t1 = build_thumbnail_series_texts(sb_ep1)
+        t2 = build_thumbnail_series_texts(sb_ep2)
+        self.assertEqual(t1["series_label"], t2["series_label"])
+        self.assertEqual(t1["badge_text"], "대련이 뇌를 깨운다 | 1부")
+        self.assertEqual(t2["badge_text"], "대련이 뇌를 깨운다 | 2부")
+        self.assertIn("2부", t2["subtitle_text"])
+
+        img = _create_synthetic_image(os.path.join(self.tmp_dir, "series_thumb_src.jpg"), (1080, 1440), (40, 75, 115))
+        th1 = render_thumbnail_card(
+            image_path=img,
+            title_text=t1["title_text"],
+            theme=sb_ep1.theme,
+            badge_text=t1["badge_text"],
+            subtitle_text=t1["subtitle_text"],
+            footer_text=t1["footer_text"],
+            series_name=sb_ep1.series_name,
+            episode_number=sb_ep1.episode_number,
+            total_episodes=sb_ep1.total_episodes,
+        )
+        th2 = render_thumbnail_card(
+            image_path=img,
+            title_text=t2["title_text"],
+            theme=sb_ep2.theme,
+            badge_text=t2["badge_text"],
+            subtitle_text=t2["subtitle_text"],
+            footer_text=t2["footer_text"],
+            series_name=sb_ep2.series_name,
+            episode_number=sb_ep2.episode_number,
+            total_episodes=sb_ep2.total_episodes,
+        )
+        self.assertEqual(th1.size, (1080, 1920))
+        self.assertEqual(th2.size, (1080, 1920))
+
+        # 3) No mid-phrase dangling chopping ('안전한.') on 30s compression & captions
+        tricky_nar = "거리와 호흡은 혼자 익히기 어렵잖아요. 지도자와 반복 수련해야 실전에서 통하는 안전한 움직임이 나옵니다."
+        tight_30 = _offline_tighten_text(tricky_nar, 34)
+        self.assertFalse(tight_30.endswith("안전한."), tight_30)
+        self.assertFalse(tight_30.endswith("통하는."), tight_30)
+        self.assertIn("어렵잖아요.", tight_30)
+
+        single_long = "지도자와 반복 수련해야 실전에서 통하는 안전한 움직임이 나옵니다."
+        tight_single = _offline_tighten_text(single_long, 30)
+        self.assertFalse(tight_single.endswith("안전한."), tight_single)
+        self.assertTrue(tight_single.endswith("나옵니다."), tight_single)
+
+        self.assertEqual(_clean_short_caption("안전한 *실전* 수련.", max_chars=14), "안전한 *실전* 수련")
+        bad_cap = _clean_short_caption("실전에서 통하는 안전한", max_chars=12)
+        self.assertFalse(bad_cap.endswith("안전한"), bad_cap)
+        self.assertEqual(_clean_short_caption("눈 피로 *8자 운동", max_chars=14).count("*") % 2, 0)
+
+        sb_30 = ShortsStoryboard(
+            title="30초 압축 품질 테스트",
+            scenes=[
+                SceneItem(media_path=img, media_type="image", caption="실전에서 통하는 안전한", narration=tricky_nar, order=i)
+                for i in range(6)
+            ],
+        )
+        compress_storyboard_to_target_duration(sb_30, target_sec=30.0, speech_speed="fast", use_ai=False)
+        for sc in sb_30.scenes:
+            self.assertFalse(sc.narration.endswith("안전한."), sc.narration)
+            self.assertFalse(sc.caption.endswith("안전한"), sc.caption)
+
+    def test_audit_fixes_regression_all_critical_and_warning_guards(self):
+        from datetime import datetime
+        import random
+        import re
+        from unittest.mock import MagicMock, patch
+
+        from modules.sns.bgm_generator import pick_rotated_bgm, record_bgm_publish_outcome
+        from modules.sns.blog_to_shorts import (
+            approve_and_publish_draft,
+            enqueue_shorts_draft,
+            load_draft_queue,
+            plan_blog_to_shorts,
+            save_draft_queue,
+        )
+        from modules.sns.card_renderer import (
+            _clean_render_text,
+            _summarize_series_label,
+            render_thumbnail_card,
+        )
+        from modules.sns.news_researcher import audit_series_facts
+        from modules.sns.publish_scheduler import (
+            get_effective_pacing,
+            maybe_run_scheduled_sns_publish,
+            save_auto_publish_settings,
+            schedule_drafts_in_order,
+        )
+        from modules.sns.shorts_pipeline import (
+            _clean_short_caption,
+            clean_mismatched_duration_phrases,
+        )
+        from modules.sns.storage_cleanup import (
+            _extract_draft_group_key,
+            build_readable_output_filename,
+            cleanup_sns_storage,
+            remove_managed_output_artifacts,
+        )
+        from modules.sns.topic_matcher import _load_media_history_records, record_used_media
+        from modules.sns.two_track_automator import on_informative_blog_published
+
+        # C1: keep_paths protects newly rendered readable MP4 even while queue still points to legacy draft_<ts>_<hex>.mp4
+        app_c1 = os.path.join(self.tmp_dir, "c1_app")
+        outs_c1 = os.path.join(app_c1, "sns_outputs")
+        cfg_c1 = os.path.join(app_c1, "config")
+        os.makedirs(outs_c1, exist_ok=True)
+        os.makedirs(cfg_c1, exist_ok=True)
+        old_mp4 = os.path.join(outs_c1, "draft_1797254963_a39bae.mp4")
+        new_mp4 = os.path.join(outs_c1, "1부_대련이_뇌를_깨운다_da39bae.mp4")
+        new_thumb = os.path.join(outs_c1, "1부_대련이_뇌를_깨운다_da39bae_thumb.jpg")
+        for p in (old_mp4, new_mp4, new_thumb):
+            with open(p, "wb") as f:
+                f.write(b"x" * 256)
+        q_c1 = os.path.join(cfg_c1, "sns_draft_queue.json")
+        save_draft_queue(
+            [{"draft_id": "draft_1797254963_a39bae", "status": "pending_approval", "output_mp4": old_mp4}],
+            queue_path=q_c1,
+        )
+        cleanup_sns_storage(app_data_dir=app_c1, queue_path=q_c1, aggressive=False, keep_paths=[new_mp4])
+        self.assertTrue(os.path.isfile(new_mp4))
+        self.assertTrue(os.path.isfile(new_thumb))
+
+        # C2: build.yml includes --hidden-import modules.sns.publish_scheduler in both Windows and macOS jobs
+        build_yml = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".github", "workflows", "build.yml"))
+        with open(build_yml, "r", encoding="utf-8") as f:
+            yml_txt = f.read()
+        self.assertGreaterEqual(yml_txt.count("--hidden-import modules.sns.publish_scheduler"), 2)
+
+        # C3/C4/C5: runtime off-hours block, Part 2 -> Part 1 re-slotting, render failure -> failed (not stuck), duplicate guard, event_mode cap <= 5
+        q_sc = os.path.join(self.tmp_dir, "sched_reg_q.json")
+        s_sc = os.path.join(self.tmp_dir, "sched_reg_s.json")
+        h_sc = os.path.join(self.tmp_dir, "sched_reg_h.json")
+        save_auto_publish_settings(enabled=True, daily_limit=5, event_mode=True, settings_path=s_sc)
+        self.assertEqual(get_effective_pacing({"daily_limit": 5, "event_mode": True})["daily_limit"], 5)
+        save_auto_publish_settings(enabled=True, daily_limit=3, event_mode=False, settings_path=s_sc)
+
+        img = _create_synthetic_image(os.path.join(self.tmp_dir, "reg_img.jpg"), (540, 960), (45, 75, 115))
+        sb1 = ShortsStoryboard(title="시리즈1 #Shorts", series_name="회귀시리즈", episode_number=1, total_episodes=2, scenes=[SceneItem(media_path=img, narration="1부.")])
+        sb2 = ShortsStoryboard(title="시리즈2 #Shorts", series_name="회귀시리즈", episode_number=2, total_episodes=2, scenes=[SceneItem(media_path=img, narration="2부.")])
+        e1 = enqueue_shorts_draft(sb1, queue_path=q_sc)
+        e2 = enqueue_shorts_draft(sb2, queue_path=q_sc)
+        base_dt = datetime(2026, 12, 15, 10, 0, 0)
+        # Schedule Part 2 FIRST, then Part 1 -> Part 1 MUST still end up strictly before Part 2
+        schedule_drafts_in_order(draft_ids=[e2["draft_id"]], queue_path=q_sc, settings_path=s_sc, history_path=h_sc, now=base_dt, rng=random.Random(1), start_daemon=False)
+        res_re = schedule_drafts_in_order(draft_ids=[e1["draft_id"]], queue_path=q_sc, settings_path=s_sc, history_path=h_sc, now=base_dt, rng=random.Random(2), start_daemon=False)
+        slot_map = {r["draft_id"]: r["scheduled_publish_at"] for r in res_re}
+        self.assertLess(slot_map[e1["draft_id"]], slot_map[e2["draft_id"]])
+
+        # Off-hours (02:30 AM) MUST NOT publish even if overdue
+        with patch("modules.sns.publish_scheduler.approve_and_publish_draft") as mock_pub:
+            res_night = maybe_run_scheduled_sns_publish(
+                now=datetime(2026, 12, 16, 2, 30, 0),
+                queue_path=q_sc,
+                settings_path=s_sc,
+                history_path=h_sc,
+            )
+            self.assertIsNone(res_night)
+            mock_pub.assert_not_called()
+
+        # Render failure inside approve_and_publish_draft transitions status immediately to 'failed' (never stuck 'publishing')
+        with patch("modules.sns.blog_to_shorts.render_storyboard", side_effect=RuntimeError("ffmpeg boom")):
+            with self.assertRaises(RuntimeError):
+                approve_and_publish_draft(e1["draft_id"], ["youtube"], queue_path=q_sc, history_path=h_sc)
+        q_fail = {d["draft_id"]: d for d in load_draft_queue(queue_path=q_sc)}
+        self.assertEqual(q_fail[e1["draft_id"]]["status"], "failed")
+
+        # Duplicate upload guard rejects already-publishing draft
+        items_dup = load_draft_queue(queue_path=q_sc)
+        for it in items_dup:
+            if it["draft_id"] == e1["draft_id"]:
+                it["status"] = "publishing"
+        save_draft_queue(items_dup, queue_path=q_sc)
+        with self.assertRaises(RuntimeError):
+            approve_and_publish_draft(e1["draft_id"], ["youtube"], queue_path=q_sc, history_path=h_sc)
+
+        # C6: bgm_volume=0.0 calls _finalize_no_bgm (never reverts to 0.24 default)
+        maker = ShortsMaker()
+        sb_mute = ShortsStoryboard(
+            title="음소거 테스트",
+            voice_style="none",
+            bgm_path=img,  # exists check bypassed via patch below
+            bgm_volume=0.0,
+            scenes=[SceneItem(media_path=img, duration=2.0, narration="테스트.")],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(width=540, height=960, fps=24),
+        )
+        mute_out = os.path.join(self.tmp_dir, "mute_bgm.mp4")
+        with patch.object(maker, "_mix_bgm") as mock_mix:
+            maker.render(sb_mute, mute_out)
+            mock_mix.assert_not_called()
+        self.assertTrue(os.path.isfile(mute_out))
+
+        # C8: All-flagged user BGM falls back to safe built-in track (never picks flagged user track)
+        ubgm_dir = os.path.join(self.tmp_dir, "flagged_bgm_dir")
+        os.makedirs(ubgm_dir, exist_ok=True)
+        bad_track = os.path.join(ubgm_dir, "NEFFEX - Flagged.mp3")
+        with open(bad_track, "wb") as f:
+            f.write(b"ID3" + b"\x00" * 512)
+        wl_p = os.path.join(self.tmp_dir, "wl_flagged.json")
+        bh_p = os.path.join(self.tmp_dir, "bh_flagged.json")
+        record_bgm_publish_outcome(bad_track, [], flagged_reason="YouTube copyright claim", whitelist_path=wl_p)
+        with (
+            patch("modules.sns.bgm_generator.get_user_bgm_dir", return_value=ubgm_dir),
+            patch("modules.sns.bgm_generator._get_bgm_whitelist_path", return_value=wl_p),
+            patch("modules.sns.bgm_generator._get_bgm_history_path", return_value=bh_p),
+        ):
+            picked_bgm = pick_rotated_bgm(mood="epic", prefer_user_bgm=True)
+        self.assertNotEqual(os.path.abspath(picked_bgm), os.path.abspath(bad_track))
+
+        # C9: News thumbnail ribbon never prints kids dojo promo; BMP emojis stripped; protected nouns intact
+        self.assertEqual(_clean_render_text("⭐⏰⏳⭕ 테스트"), "테스트")
+        self.assertEqual(_summarize_series_label("호신술 전문가 양성을 위한 실전 훈련", max_chars=12), "호신술 전문가")
+        captured_ribbons: list[str] = []
+        orig_strip = __import__("modules.sns.card_renderer", fromlist=["render_top_ticker_strip"]).render_top_ticker_strip
+
+        def _spy_strip(text, *args, **kwargs):
+            captured_ribbons.append(text)
+            return orig_strip(text, *args, **kwargs)
+
+        with patch("modules.sns.card_renderer.render_top_ticker_strip", side_effect=_spy_strip):
+            render_thumbnail_card(image_path=img, title_text="전국체전 판정 논란", theme="news", badge_text="합기도 뉴스")
+        self.assertTrue(captured_ribbons)
+        self.assertIn("LIVE", captured_ribbons[0])
+        self.assertNotIn("라이온 체육관", captured_ribbons[0])
+
+        # C10: _clean_short_caption preserves valid Korean nouns & clean_mismatched_duration_phrases avoids duplicate '핵심만'
+        for valid_cap in ("건강한 *어린이*", "작은 습관의 *차이*", "눈 *피로*", "대련 *효과*", "꿀잠 *수면*"):
+            self.assertEqual(_clean_short_caption(valid_cap, max_chars=14), valid_cap)
+        no_dup = clean_mismatched_duration_phrases("딱 1분 만에 핵심만 알려드릴게요.", 40.0)
+        self.assertEqual(no_dup.count("핵심만"), 1, no_dup)
+
+        # C11: record_used_media resolves blurred cache path to original photo and skips visual cards
+        hist_m = os.path.join(self.tmp_dir, "media_hist_c11.json")
+        fake_blur = os.path.join(self.tmp_dir, "sns_privacy_cache", "blur_abc.jpg")
+        fake_card = os.path.join(self.tmp_dir, "sns_visual_cards", "edu_card_1.jpg")
+        with (
+            patch("modules.sns.topic_matcher._get_media_history_path", return_value=hist_m),
+            patch("modules.sns.topic_matcher.get_original_photo_path", side_effect=lambda p: img if p == fake_blur else ""),
+        ):
+            record_used_media([fake_blur, fake_blur, fake_card])
+            _, recs = _load_media_history_records()
+        self.assertEqual(len(recs), 1)
+        only_rec = next(iter(recs.values()))
+        self.assertEqual(only_rec["count"], 1)
+
+        # C12: Non-draft timestamped _1215_143022.mp4 does NOT collide with draft_1797336000_143022; CON/NUL guarded
+        self.assertEqual(_extract_draft_group_key("아이_대련_두뇌_1215_143022"), "")
+        self.assertEqual(_extract_draft_group_key("1부_제목_d143022"), "143022")
+        self.assertFalse(build_readable_output_filename(title="CON", draft_id="초안").upper().startswith("CON."))
+        standalone_mp4 = os.path.join(outs_c1, "단독영상_1215_143022.mp4")
+        with open(standalone_mp4, "wb") as f:
+            f.write(b"z" * 128)
+        remove_managed_output_artifacts(draft_id="draft_1797336000_143022", app_data_dir=app_c1, queue_path=q_c1)
+        self.assertTrue(os.path.isfile(standalone_mp4))
+
+        # C13: Canonical shared series_name across Part 1 & Part 2, queue order [Part 1, Part 2], and batched audit_series_facts
+        divergent_ai = [
+            {"part_number": 1, "series_short_title": "대련 두뇌 깨우기", "hook_text": "1부 훅", "scene_captions": ["1"]*6, "scene_narrations": ["1부입니다."]*6, "title": "1부 #Shorts"},
+            {"part_number": 2, "series_short_title": "전혀 다른 2부명", "hook_text": "2부 훅", "scene_captions": ["2"]*6, "scene_narrations": ["2부입니다."]*6, "title": "2부 #Shorts"},
+        ]
+        vc_c13 = os.path.join(self.tmp_dir, "vc_c13")
+        with (
+            patch("modules.sns.blog_to_shorts._call_gemini_blog_parts", return_value=divergent_ai),
+            patch("modules.sns.visual_cards.get_visual_cards_dir", return_value=vc_c13),
+        ):
+            plan_div = plan_blog_to_shorts(
+                title="대련과 두뇌 발달",
+                body="대련은 두뇌 발달에 좋습니다. " * 60,
+                media_paths=[img],
+                use_ai=True,
+                allow_ai_illustration=False,
+            )
+        self.assertEqual(len(plan_div["storyboards"]), 2)
+        self.assertEqual(plan_div["storyboards"][0].series_name, "대련 두뇌 깨우기")
+        self.assertEqual(plan_div["storyboards"][1].series_name, "대련 두뇌 깨우기")
+
+        q_ord = os.path.join(self.tmp_dir, "q_ord_c13.json")
+        st_ord = os.path.join(self.tmp_dir, "st_ord_c13")
+        with (
+            patch("modules.sns.blog_to_shorts._call_gemini_blog_parts", return_value=divergent_ai),
+            patch("modules.sns.visual_cards.get_visual_cards_dir", return_value=vc_c13),
+        ):
+            created_ord = on_informative_blog_published(
+                title="대련과 두뇌 발달",
+                content="대련은 두뇌 발달에 좋습니다. " * 60,
+                image_paths=[img],
+                use_ai=True,
+                queue_path=q_ord,
+                stage_root=st_ord,
+            )
+        self.assertEqual([c["episode_number"] for c in created_ord], [1, 2])
+        q_loaded = load_draft_queue(queue_path=q_ord)
+        self.assertEqual([d["episode_number"] for d in q_loaded[:2]], [1, 2])
+
+        # Batched audit_series_facts preserves all 5 episodes without truncation
+        five_eps = [{"episode_number": i, "title": f"EP{i}", "scenes": [{"caption": f"c{i}", "narration": f"n{i}"}]} for i in range(1, 6)]
+        batch_calls: list[int] = []
+
+        def _fake_audit_gem(parts, **kwargs):
+            prompt_t = parts[0]["text"]
+            m_cnt = re.search(r"총 (\d+)개 에피소드", prompt_t)
+            cnt = int(m_cnt.group(1)) if m_cnt else 0
+            batch_calls.append(cnt)
+            return json.dumps(
+                {
+                    "episodes": [{"episode_number": k + 1, "fact_check_notes": ["✅ OK"]} for k in range(cnt)],
+                    "fact_check_summary": [f"batch {cnt}"],
+                },
+                ensure_ascii=False,
+            )
+
+        with patch("modules.sns.news_researcher._gemini_generate_content", side_effect=_fake_audit_gem):
+            aud_res = audit_series_facts({"episodes": five_eps}, source_text="공식 자료", gemini_key="fake_k")
+        self.assertEqual(len(aud_res["episodes"]), 5)
+        self.assertEqual(batch_calls, [3, 2])
+
+    def test_meta_token_190_invalidation_and_partial_retry_safety(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from modules.sns.blog_to_shorts import (
+            approve_and_publish_draft,
+            enqueue_shorts_draft,
+            load_draft_queue,
+            save_draft_queue,
+        )
+        from modules.sns.meta_uploader import connect_meta_account, upload_instagram_reel
+        from modules.sns.token_store import (
+            get_connection_status,
+            get_meta_config,
+            is_meta_token_expired,
+            save_meta_config,
+        )
+
+        cred_path = os.path.join(self.tmp_dir, "meta_190_creds.json")
+        save_meta_config(
+            {
+                "app_id": "2184826825452403",
+                "app_secret": "stored_meta_secret_xyz",
+                "user_access_token": "old_user_tok",
+                "page_id": "pg_100",
+                "page_name": "라이온 Masters",
+                "page_access_token": "old_page_tok",
+                "ig_user_id": "ig_100",
+                "ig_username": "kwanwonl",
+                "token_expires_at": "2027-02-12",
+            },
+            config_path=cred_path,
+        )
+        dummy_mp4 = os.path.join(self.tmp_dir, "meta_190_dummy.mp4")
+        with open(dummy_mp4, "wb") as f:
+            f.write(b"0" * 2048)
+
+        # 1) HTTP 400 code=190/460 auto-flags token_invalidated and flips status to expired
+        resp_190 = MagicMock()
+        resp_190.ok = False
+        resp_190.status_code = 400
+        resp_190.reason = "Bad Request"
+        resp_190.json.return_value = {
+            "error": {
+                "code": 190,
+                "error_subcode": 460,
+                "message": "Error validating access token: session invalidated",
+            }
+        }
+        with patch("modules.sns.meta_uploader.requests.post", return_value=resp_190):
+            with self.assertRaises(RuntimeError) as ctx:
+                upload_instagram_reel(dummy_mp4, caption="test", config_path=cred_path)
+        self.assertIn("로그인 세션이 만료되었습니다", str(ctx.exception))
+
+        meta_after_190 = get_meta_config(config_path=cred_path)
+        self.assertEqual(meta_after_190["token_invalidated"], "1")
+        self.assertTrue(is_meta_token_expired(meta_after_190))
+        st_190 = get_connection_status(config_path=cred_path)
+        self.assertFalse(st_190["instagram"]["connected"])
+        self.assertTrue(st_190["instagram"]["expired"])
+        self.assertIn("세션 만료", st_190["instagram"]["label"])
+        self.assertFalse(st_190["facebook"]["connected"])
+        self.assertTrue(st_190["facebook"]["expired"])
+
+        # 2) Reconnecting with empty app_id/app_secret reuses saved values, exchanges long-lived token, and clears flag
+        with patch(
+            "modules.sns.meta_uploader.exchange_long_lived_token",
+            return_value={"access_token": "long_tok_new", "expires_in": 5184000},
+        ) as mock_ex, patch(
+            "modules.sns.meta_uploader.discover_meta_pages_and_ig",
+            return_value=[
+                {
+                    "page_id": "pg_100",
+                    "page_name": "라이온 Masters",
+                    "page_access_token": "new_perm_page_tok",
+                    "ig_user_id": "ig_100",
+                    "ig_username": "kwanwonl",
+                }
+            ],
+        ):
+            info = connect_meta_account(
+                user_access_token="fresh_short_tok",
+                app_id="",
+                app_secret="",
+                config_path=cred_path,
+            )
+        mock_ex.assert_called_once_with("2184826825452403", "stored_meta_secret_xyz", "fresh_short_tok")
+        self.assertTrue(info["long_lived_exchanged"])
+        meta_reconn = get_meta_config(config_path=cred_path)
+        self.assertEqual(meta_reconn["token_invalidated"], "")
+        self.assertFalse(is_meta_token_expired(meta_reconn))
+        st_ok = get_connection_status(config_path=cred_path)
+        self.assertTrue(st_ok["instagram"]["connected"])
+        self.assertFalse(st_ok["instagram"]["expired"])
+        self.assertTrue(st_ok["facebook"]["connected"])
+        self.assertFalse(st_ok["facebook"]["expired"])
+
+        # 3) Retrying a partial_failed draft that fails again keeps status='partial_failed' & preserves succeeded_platforms
+        q_path = os.path.join(self.tmp_dir, "partial_retry_queue.json")
+        img = _create_synthetic_image(os.path.join(self.tmp_dir, "partial_retry.jpg"), (900, 1600), (30, 50, 80))
+        sb = ShortsStoryboard(
+            title="부분 실패 재시도 #Shorts",
+            scenes=[SceneItem(media_path=img, media_type="image", duration=3.0, caption="테스트", narration="테스트", order=0)],
+            outro=OutroConfig(enabled=False),
+        )
+        entry = enqueue_shorts_draft(sb, output_mp4=dummy_mp4, queue_path=q_path)
+        did = entry["draft_id"]
+        q_items = load_draft_queue(queue_path=q_path)
+        q_items[0]["status"] = "partial_failed"
+        q_items[0]["succeeded_platforms"] = ["youtube"]
+        q_items[0]["remaining_platforms"] = ["instagram", "facebook"]
+        save_draft_queue(q_items, queue_path=q_path)
+
+        with patch(
+            "modules.sns.blog_to_shorts.publish_video_to_platforms",
+            return_value={
+                "succeeded": [],
+                "failed": ["instagram", "facebook"],
+                "success_msgs": [],
+                "failure_msgs": ["인스타 실패", "페북 실패"],
+                "results": {},
+            },
+        ):
+            approve_and_publish_draft(did, platforms=["instagram", "facebook"], queue_path=q_path)
+        q_after = load_draft_queue(queue_path=q_path)
+        self.assertEqual(q_after[0]["status"], "partial_failed")
+        self.assertEqual(q_after[0]["succeeded_platforms"], ["youtube"])
+        self.assertEqual(q_after[0]["remaining_platforms"], ["instagram", "facebook"])
+
+    def test_blog_to_shorts_part2_deep_dive_no_forced_home_routine(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from modules.sns.blog_to_shorts import (
+            _build_default_visual_cards_for_part,
+            _call_gemini_blog_parts,
+            plan_blog_to_shorts,
+        )
+
+        # 1) Gemini prompt for 2-part blog shorts focuses on child growth/brain deep-dive (not forced 1-min home routine)
+        captured_prompts: list[str] = []
+
+        def _fake_post(_url, **kwargs):
+            payload = kwargs.get("json") or {}
+            txt = payload["contents"][0]["parts"][0]["text"]
+            captured_prompts.append(txt)
+            resp = MagicMock()
+            resp.ok = True
+            resp.status_code = 200
+            resp.json.return_value = {"candidates": []}
+            return resp
+
+        with (
+            patch("modules.sns.blog_to_shorts._resolve_api_keys", return_value=("fake_gem_key", "")),
+            patch("modules.sns.blog_to_shorts.requests.post", side_effect=_fake_post),
+        ):
+            _call_gemini_blog_parts(
+                title="아이 두뇌와 지능 발달에 대련이 주는 진짜 효과",
+                body="전두엽과 소뇌 발달은 성장기 아이의 집중력과 감정 조절에 결정적입니다. " * 20,
+                n_parts=2,
+                scenes_per_part=6,
+                dojang_name="라이온 체육관",
+                target_duration_sec=40.0,
+            )
+        self.assertEqual(len(captured_prompts), 1)
+        prompt_str = captured_prompts[0]
+        for must_have in ("심화", "성장", "발달", "지도자", "전두엽", "70%", "30%", "실행기능"):
+            self.assertIn(must_have, prompt_str)
+        self.assertNotIn("실전 홈 루틴", prompt_str)
+        self.assertNotIn('"series_short_title": "대련이 뇌를 깨운다"', prompt_str)
+
+        # Hallucinated example series_short_title ('대련이 뇌를 깨운다') on non-sparring topic is rejected
+        img_guard = _create_synthetic_image(os.path.join(self.tmp_dir, "series_guard.jpg"), (900, 1600), (45, 75, 115))
+        bad_series_ai = [
+            {
+                "part_number": 1,
+                "series_short_title": "대련이 뇌를 깨운다",
+                "hook_text": "호신술 1부",
+                "scene_captions": ["호신술 *원리*"] * 6,
+                "scene_narrations": ["호신술은 위기 대처와 판단력을 키워줍니다."] * 6,
+                "title": "호신술 1부 #Shorts",
+            },
+            {
+                "part_number": 2,
+                "series_short_title": "대련이 뇌를 깨운다",
+                "hook_text": "호신술 2부",
+                "scene_captions": ["집중력 *심화*"] * 6,
+                "scene_narrations": ["창의적 움직임이 실행기능을 단련합니다."] * 6,
+                "title": "호신술 2부 #Shorts",
+            },
+        ]
+        vc_guard = os.path.join(self.tmp_dir, "vc_series_guard")
+        with (
+            patch("modules.sns.blog_to_shorts._call_gemini_blog_parts", return_value=bad_series_ai),
+            patch("modules.sns.visual_cards.get_visual_cards_dir", return_value=vc_guard),
+        ):
+            plan_guard = plan_blog_to_shorts(
+                title="일상의 안전을 지키는 호신술과 창의적 움직임",
+                body="호신술과 창의적 움직임은 아이의 공간 인지와 상황 판단력을 키워줍니다. " * 40,
+                media_paths=[img_guard],
+                use_ai=True,
+                allow_ai_illustration=False,
+            )
+        self.assertNotIn("대련", plan_guard["storyboards"][0].series_name)
+        self.assertEqual(plan_guard["storyboards"][0].series_name, plan_guard["storyboards"][1].series_name)
+
+        # 2) Default Part 2 visual cards use key_points / compare_table instead of forced step_guide home routine
+        p2_cards = _build_default_visual_cards_for_part(
+            p_idx=1,
+            n_parts=2,
+            title="아이 두뇌와 지능 발달",
+            captions=["1", "2", "3"],
+            narrations=["전두엽 발달 원리.", "집중력과 감정 조절.", "장기 성장 자산."],
+        )
+        self.assertTrue(len(p2_cards) >= 1)
+        self.assertTrue(all(c.get("kind") != "step_guide" for c in p2_cards))
+        self.assertFalse(any("1분 홈 루틴" in str(c.get("kicker") or "") for c in p2_cards))
+
+        # 3) AI response with only key_points in Part 2 does NOT inject a forced step_guide card
+        img = _create_synthetic_image(os.path.join(self.tmp_dir, "deep_dive.jpg"), (900, 1600), (40, 70, 110))
+        ai_two = [
+            {
+                "part_number": 1,
+                "series_short_title": "대련과 두뇌 발달",
+                "hook_text": "아이 두뇌 발달 1부",
+                "scene_captions": ["두뇌 *원리*"] * 6,
+                "scene_narrations": ["전두엽과 소뇌 자극이 아이 판단력을 키웁니다."] * 6,
+                "visual_cards": [
+                    {
+                        "scene_index": 2,
+                        "kind": "compare_table",
+                        "kicker": "발달 비교",
+                        "title": "단순 반복 vs 복합 자극",
+                        "left_title": "단순 반복",
+                        "left_items": ["고정 패턴", "사고 자극 부족"],
+                        "right_title": "대련 수련",
+                        "right_items": ["전두엽 활성", "즉각 상황 판단"],
+                    }
+                ],
+                "ending_cta": "2부에서 집중력·일상 변화 심화 해설!",
+                "title": "아이 두뇌 발달 1부 #Shorts",
+            },
+            {
+                "part_number": 2,
+                "series_short_title": "대련과 두뇌 발달",
+                "hook_text": "아이 두뇌 발달 2부",
+                "scene_captions": ["집중력 *심화*"] * 6,
+                "scene_narrations": ["판단 경험이 쌓이면 학습 집중력과 감정 조절로 이어집니다."] * 6,
+                "visual_cards": [
+                    {
+                        "scene_index": 2,
+                        "kind": "key_points",
+                        "kicker": "심화 관점",
+                        "title": "부모가 볼 발달 기준 3가지",
+                        "items": ["상황 판단 경험", "감정 조절 습관", "스스로 해결하는 힘"],
+                    }
+                ],
+                "ending_cta": "우리 아이 성장 고민 댓글로 나눠주세요!",
+                "title": "아이 두뇌 발달 2부 심화 #Shorts",
+            },
+        ]
+        vc_dir = os.path.join(self.tmp_dir, "vc_deep_dive")
+        mat_kinds: list[str] = []
+        from modules.sns.visual_cards import materialize_visual_card as _orig_mat
+
+        def _spy_mat(*args, **kwargs):
+            spec = kwargs.get("spec") if "spec" in kwargs else (args[0] if args else {})
+            mat_kinds.append(str((spec or {}).get("kind") or ""))
+            return _orig_mat(*args, **kwargs)
+
+        with (
+            patch("modules.sns.blog_to_shorts._call_gemini_blog_parts", return_value=ai_two),
+            patch("modules.sns.blog_to_shorts.materialize_visual_card", side_effect=_spy_mat),
+            patch("modules.sns.visual_cards.get_visual_cards_dir", return_value=vc_dir),
+        ):
+            plan = plan_blog_to_shorts(
+                title="아이 두뇌와 지능 발달",
+                body="전두엽과 소뇌 발달은 아이 성장에 중요합니다. " * 60,
+                media_paths=[img],
+                use_ai=True,
+                allow_ai_illustration=False,
+            )
+        self.assertEqual(len(plan["storyboards"]), 2)
+        self.assertEqual(mat_kinds, ["compare_table", "key_points"])
+        self.assertNotIn("step_guide", mat_kinds)
+
+    def test_instagram_rupload_400_debug_info_and_transcode_retry(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from modules.sns.meta_uploader import _raise_meta_http_error, upload_instagram_reel
+        from modules.sns.token_store import save_meta_config
+
+        # 1) _raise_meta_http_error exposes rupload debug_info (type, retriable, message)
+        dbg_resp = MagicMock()
+        dbg_resp.ok = False
+        dbg_resp.status_code = 400
+        dbg_resp.reason = "Bad Request"
+        dbg_resp.json.return_value = {
+            "debug_info": {
+                "retriable": True,
+                "type": "ProcessingFailedError",
+                "message": "Request timeout during ingestion",
+            }
+        }
+        with self.assertRaises(RuntimeError) as dbg_ctx:
+            _raise_meta_http_error(dbg_resp, "인스타 릴스 바이너리 전송")
+        self.assertIn("ProcessingFailedError", str(dbg_ctx.exception))
+        self.assertIn("retriable=True", str(dbg_ctx.exception))
+
+        cred_path = os.path.join(self.tmp_dir, "ig_rupload_creds.json")
+        save_meta_config(
+            {
+                "page_id": "pg_1",
+                "page_name": "라이온 Masters",
+                "page_access_token": "valid_pg_tok",
+                "ig_user_id": "ig_1",
+                "ig_username": "kwanwonl",
+            },
+            config_path=cred_path,
+        )
+        orig_mp4 = os.path.join(self.tmp_dir, "ig_orig.mp4")
+        with open(orig_mp4, "wb") as f:
+            f.write(b"A" * 4096)
+
+        # 2) Cycle 1 fails with rupload 400 retriable -> Cycle 2 succeeds with fresh session without transcoding
+        rupload_hits_a = {"n": 0}
+
+        def _fake_post_a(url, **kwargs):
+            resp = MagicMock()
+            if "/media_publish" in url:
+                resp.ok = True
+                resp.status_code = 200
+                resp.json.return_value = {"id": "pub_ok_a"}
+                return resp
+            if "/media" in url:
+                resp.ok = True
+                resp.status_code = 200
+                resp.json.return_value = {"id": f"cid_a_{rupload_hits_a['n']}", "uri": f"https://rupload.facebook.com/ig-api-upload/v22.0/cid_a_{rupload_hits_a['n']}"}
+                return resp
+            rupload_hits_a["n"] += 1
+            if rupload_hits_a["n"] == 1:
+                resp.ok = False
+                resp.status_code = 400
+                resp.reason = "Bad Request"
+                resp.json.return_value = {"debug_info": {"retriable": True, "type": "ProcessingFailedError", "message": "temp"}}
+                return resp
+            resp.ok = True
+            resp.status_code = 200
+            resp.json.return_value = {"success": True}
+            return resp
+
+        def _fake_get_ok(url, **kwargs):
+            resp = MagicMock()
+            resp.ok = True
+            resp.status_code = 200
+            resp.json.return_value = {"status_code": "FINISHED", "permalink": "https://www.instagram.com/reel/ok_retry/"}
+            return resp
+
+        with (
+            patch("modules.sns.meta_uploader.requests.post", side_effect=_fake_post_a),
+            patch("modules.sns.meta_uploader.requests.get", side_effect=_fake_get_ok),
+            patch("modules.sns.meta_uploader._transcode_instagram_safe_mp4") as mock_tc_a,
+            patch("modules.sns.meta_uploader.time.sleep", return_value=None),
+        ):
+            res_a = upload_instagram_reel(orig_mp4, caption="test", poll_interval=0.0, config_path=cred_path)
+        self.assertEqual(res_a["url"], "https://www.instagram.com/reel/ok_retry/")
+        self.assertEqual(rupload_hits_a["n"], 2)
+        mock_tc_a.assert_not_called()
+
+        # 3) Cycle 1 fails with ProcessingFailedError(retriable=False) -> immediately transcodes to 720p on Cycle 2, succeeds, and cleans up temp file
+        rupload_hits_b = {"n": 0}
+        transcoded_file = os.path.join(self.tmp_dir, "ig_safe_mock.mp4")
+
+        def _fake_transcode(_src):
+            with open(transcoded_file, "wb") as tf:
+                tf.write(b"B" * 2048)
+            return transcoded_file
+
+        def _fake_post_b(url, **kwargs):
+            resp = MagicMock()
+            if "/media_publish" in url:
+                resp.ok = True
+                resp.status_code = 200
+                resp.json.return_value = {"id": "pub_ok_b"}
+                return resp
+            if "/media" in url:
+                resp.ok = True
+                resp.status_code = 200
+                resp.json.return_value = {"id": f"cid_b_{rupload_hits_b['n']}", "uri": f"https://rupload.facebook.com/ig-api-upload/v22.0/cid_b_{rupload_hits_b['n']}"}
+                return resp
+            rupload_hits_b["n"] += 1
+            if rupload_hits_b["n"] == 1:
+                resp.ok = False
+                resp.status_code = 400
+                resp.reason = "Bad Request"
+                resp.json.return_value = {"debug_info": {"retriable": False, "type": "ProcessingFailedError", "message": "too heavy"}}
+                return resp
+            self.assertEqual(kwargs.get("headers", {}).get("Content-Length"), "2048")
+            resp.ok = True
+            resp.status_code = 200
+            resp.json.return_value = {"success": True}
+            return resp
+
+        with (
+            patch("modules.sns.meta_uploader.requests.post", side_effect=_fake_post_b),
+            patch("modules.sns.meta_uploader.requests.get", side_effect=_fake_get_ok),
+            patch("modules.sns.meta_uploader._transcode_instagram_safe_mp4", side_effect=_fake_transcode) as mock_tc_b,
+            patch("modules.sns.meta_uploader.time.sleep", return_value=None),
+        ):
+            res_b = upload_instagram_reel(orig_mp4, caption="test", poll_interval=0.0, config_path=cred_path)
+        self.assertEqual(res_b["media_id"], "pub_ok_b")
+        self.assertEqual(rupload_hits_b["n"], 2)
+        mock_tc_b.assert_called_once()
+        self.assertFalse(os.path.exists(transcoded_file))
+
+        # 4) Verify _transcode_instagram_safe_mp4 uses 720p main@3.1 faststart FFmpeg flags
+        from modules.sns.meta_uploader import _transcode_instagram_safe_mp4
+
+        captured_ff_cmds: list[list[str]] = []
+
+        def _fake_ff_run(cmd, **kwargs):
+            captured_ff_cmds.append(list(cmd))
+            out_p = cmd[-1]
+            with open(out_p, "wb") as f:
+                f.write(b"C" * 2048)
+            pr = MagicMock()
+            pr.returncode = 0
+            return pr
+
+        with (
+            patch("modules.sns.meta_uploader.find_ffmpeg", return_value="ffmpeg"),
+            patch("modules.sns.meta_uploader.run_subprocess_safe", side_effect=_fake_ff_run),
+        ):
+            out_720 = _transcode_instagram_safe_mp4(orig_mp4)
+        self.assertIsNotNone(out_720)
+        try:
+            joined = " ".join(captured_ff_cmds[0])
+            self.assertIn("scale=720:1280", joined)
+            self.assertIn("-profile:v main", joined)
+            self.assertIn("-level 3.1", joined)
+            self.assertIn("+faststart", joined)
+        finally:
+            if out_720 and os.path.isfile(out_720):
+                os.remove(out_720)
+
+    def test_thumbnail_all_faces_protection_preserves_body_scenes(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from modules.sns.models import SceneItem, ShortsStoryboard
+        from modules.sns.privacy_blur import prepare_safe_thumbnail_source
+        from modules.sns.shorts_maker import ShortsMaker
+
+        real_photo = os.path.join(self.tmp_dir, "dojo_kid.jpg")
+        Image.new("RGB", (600, 600), (40, 80, 120)).save(real_photo, format="JPEG")
+        ai_photo = os.path.join(self.tmp_dir, "양양v4_sample.jpg")
+        Image.new("RGB", (600, 600), (40, 80, 120)).save(ai_photo, format="JPEG")
+        card_photo = os.path.join(self.tmp_dir, "edu_card_sample.jpg")
+        Image.new("RGB", (600, 600), (240, 240, 240)).save(card_photo, format="JPEG")
+
+        # Visual cards and synthetic AI photos bypass thumbnail blur completely
+        self.assertEqual(prepare_safe_thumbnail_source(ai_photo), ai_photo)
+        self.assertEqual(prepare_safe_thumbnail_source(card_photo), card_photo)
+
+        cache_dir = os.path.join(self.tmp_dir, "thumb_cache")
+        fake_face = {"category": "face", "pixel_box": [120, 120, 260, 260], "label": "얼굴 #1"}
+        with patch(
+            "modules.sns.privacy_blur.detect_privacy_regions",
+            return_value={"is_public_event_or_has_third_party": True, "regions": [fake_face]},
+        ) as mock_det:
+            safe_thumb = prepare_safe_thumbnail_source(real_photo, cache_dir=cache_dir)
+
+        mock_det.assert_called_once()
+        self.assertEqual(mock_det.call_args.kwargs.get("mode"), "all_faces")
+        self.assertNotEqual(safe_thumb, real_photo)
+        self.assertTrue(os.path.isfile(safe_thumb))
+
+        # _export_thumbnail must use safe blurred thumbnail without mutating first_scene.media_path
+        sb = ShortsStoryboard(
+            theme="series",
+            title="테스트 썸네일 보호 #Shorts",
+            hook_text="아이 성장의 원리",
+            scenes=[SceneItem(media_path=real_photo, media_type="image", duration=3.0, caption="핵심 1")],
+        )
+        out_mp4 = os.path.join(self.tmp_dir, "thumb_test.mp4")
+        seen_thumb_inputs: list[str] = []
+
+        def _capture_thumb(image_path, **kwargs):
+            seen_thumb_inputs.append(image_path)
+            return Image.new("RGB", (1080, 1920), (10, 20, 30))
+
+        maker = ShortsMaker()
+        with (
+            patch("modules.sns.shorts_maker.prepare_safe_thumbnail_source", return_value=safe_thumb) as mock_prep,
+            patch("modules.sns.shorts_maker.render_thumbnail_card", side_effect=_capture_thumb),
+        ):
+            maker._export_thumbnail(sb, sb.scenes[0], self.tmp_dir, out_mp4)
+
+        mock_prep.assert_called_once_with(real_photo)
+        self.assertEqual(seen_thumb_inputs, [safe_thumb])
+        self.assertEqual(sb.scenes[0].media_path, real_photo)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp_dir, "thumb_test_thumb.jpg")))
+
+    def test_channel_auto_routing_blog_vs_field_reel(self):
+        from datetime import datetime
+        import random
+        from modules.sns.blog_to_shorts import enqueue_shorts_draft, load_draft_queue
+        from modules.sns.models import SceneItem, ShortsStoryboard
+        from modules.sns.publish_scheduler import (
+            default_platforms_for_source_type,
+            schedule_drafts_in_order,
+        )
+
+        self.assertEqual(default_platforms_for_source_type("blog"), ["youtube"])
+        self.assertEqual(default_platforms_for_source_type("band_daily"), ["youtube"])
+        self.assertEqual(default_platforms_for_source_type("field_reel"), ["instagram", "facebook"])
+        self.assertEqual(default_platforms_for_source_type("drive_reel"), ["instagram", "facebook"])
+
+        q_path = os.path.join(self.tmp_dir, "route_queue.json")
+        s_path = os.path.join(self.tmp_dir, "route_settings.json")
+        h_path = os.path.join(self.tmp_dir, "route_history.json")
+        dummy_img = os.path.join(self.tmp_dir, "r_img.jpg")
+        from PIL import Image
+        Image.new("RGB", (400, 400), (10, 30, 50)).save(dummy_img, format="JPEG")
+
+        sb_blog = ShortsStoryboard(
+            theme="series",
+            title="블로그 정보 쇼츠 #Shorts",
+            scenes=[SceneItem(media_path=dummy_img, media_type="image", duration=3.0)],
+        )
+        sb_reel = ShortsStoryboard(
+            theme="reel",
+            voice_style="none",
+            title="매트 위의 집중, 실전 한 수",
+            scenes=[SceneItem(media_path=dummy_img, media_type="image", duration=3.0)],
+        )
+        d_blog = enqueue_shorts_draft(sb_blog, source_type="blog", queue_path=q_path)
+        d_reel = enqueue_shorts_draft(sb_reel, source_type="field_reel", queue_path=q_path)
+
+        scheduled = schedule_drafts_in_order(
+            draft_ids=None,
+            platforms=None,
+            queue_path=q_path,
+            settings_path=s_path,
+            history_path=h_path,
+            now=datetime(2026, 12, 16, 10, 0, 0),
+            rng=random.Random(42),
+            start_daemon=False,
+            auto_route_by_source=True,
+        )
+        self.assertEqual(len(scheduled), 2)
+        by_id = {d["draft_id"]: d for d in load_draft_queue(queue_path=q_path)}
+        self.assertEqual(by_id[d_blog["draft_id"]]["scheduled_platforms"], ["youtube"])
+        self.assertEqual(by_id[d_reel["draft_id"]]["scheduled_platforms"], ["instagram", "facebook"])
+
+        # Explicit platforms override still works identically for backward compatibility
+        res_explicit = schedule_drafts_in_order(
+            draft_ids=[d_blog["draft_id"]],
+            platforms=("youtube", "facebook"),
+            queue_path=q_path,
+            settings_path=s_path,
+            history_path=h_path,
+            now=datetime(2026, 12, 16, 10, 0, 0),
+            rng=random.Random(7),
+            start_daemon=False,
+        )
+        self.assertEqual(res_explicit[0]["platforms"], ["youtube", "facebook"])
+
+    def test_field_reel_highlight_cuts_slowmo_and_anti_ad_copy(self):
+        from modules.sns.bgm_generator import ensure_default_bgms
+        from modules.sns.media_utils import find_ffmpeg, probe_media, run_subprocess_safe
+        from modules.sns.reel_editor import (
+            analyze_video_highlight_segments,
+            build_field_reel_storyboard,
+            sanitize_reel_copy,
+        )
+        from modules.sns.shorts_maker import ShortsMaker
+
+        # 1) Sanitizer must strip forbidden parent/promo/AI-slop phrases and emojis for Pillow overlays
+        dirty = "학부모님께 알려드릴게요 🔥 지금 바로 상담 문의! 🦁"
+        clean_ov = sanitize_reel_copy(dirty, strip_emoji=True)
+        for banned in ("학부모", "알려드릴게요", "지금 바로", "상담 문의", "🔥", "🦁"):
+            self.assertNotIn(banned, clean_ov)
+
+        # 2) Generate a real 24s portrait synthetic video with varying motion & loud audio peak
+        ff = find_ffmpeg()
+        test_vid = os.path.join(self.tmp_dir, "sparring_raw.mp4")
+        gen_cmd = [
+            ff,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=720x1280:rate=30:duration=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=24",
+            "-af",
+            "volume='if(between(t,10,13),0.85,0.12)':eval=frame",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            test_vid,
+        ]
+        p_gen = run_subprocess_safe(gen_cmd, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p_gen.returncode, 0, p_gen.stderr[-300:])
+
+        segs = analyze_video_highlight_segments(test_vid, max_segments=5, min_seg_dur=1.6, max_seg_dur=2.6)
+        self.assertGreaterEqual(len(segs), 4)
+
+        # 3) Build sparring/competition field reel (use_ai=False deterministic path)
+        bgms = ensure_default_bgms()
+        sb = build_field_reel_storyboard(
+            media_paths=[test_vid],
+            memo="초등부 대련 실전 경기",
+            preset="auto",
+            target_duration_sec=18.0,
+            bgm_path=bgms["epic"],
+            use_ai=False,
+            use_vision=False,
+        )
+        self.assertEqual(sb.theme, "reel")
+        self.assertEqual(sb.voice_style, "none")
+        self.assertFalse(sb.render.show_top_ticker)
+        self.assertTrue(sb.render.bgm_ducking)
+        self.assertEqual(sb.render.reel_preset, "action_match")
+        self.assertEqual(sb.render.color_grade, "cinema_punch")
+        self.assertTrue(any(sc.speed_factor < 0.9 for sc in sb.scenes), "action_match must apply climax slow-mo")
+        self.assertNotIn("한 뼘", sb.ending_cta)
+        self.assertNotIn("학부모", sb.description)
+        self.assertNotIn("#Shorts", sb.title)
+
+        # 4) Render actual 1080x1920 MP4 with slow-mo + color grade + dynaudnorm + sidechaincompress ducking
+        out_reel = os.path.join(self.tmp_dir, "sparring_reel_out.mp4")
+        ShortsMaker().render(sb, out_reel)
+        self.assertTrue(os.path.isfile(out_reel))
+        info = probe_media(out_reel)
+        self.assertEqual(info["width"], 1080)
+        self.assertEqual(info["height"], 1920)
+        self.assertTrue(info["has_audio"])
+        self.assertGreaterEqual(info["duration"], 14.0)
+        self.assertLessEqual(info["duration"], 23.0)
+
+    def test_drive_reel_multipart_2h_schedule_snapshot_and_autodelete(self):
+        from datetime import datetime
+        from PIL import Image
+        from modules.sns.blog_to_shorts import load_draft_queue, save_draft_queue
+        from modules.sns.media_utils import find_ffmpeg, run_subprocess_safe
+        from modules.sns.reel_drive_watcher import (
+            cleanup_completed_drive_reel_sources,
+            maybe_process_reel_drive_folder,
+            save_reel_drive_settings,
+        )
+        from modules.sns.reel_editor import determine_reel_part_count
+        from modules.sns.two_track_automator import build_daily_band_digest_draft, record_band_field_media
+
+        # 1) Verify part count thresholds (1 / 2 / 3 parts)
+        self.assertEqual(determine_reel_part_count(25.0), 1)
+        self.assertEqual(determine_reel_part_count(45.0), 2)
+        self.assertEqual(determine_reel_part_count(95.0), 3)
+
+        # 2) Generate a 44s synthetic sparring video inside mock Google Drive '릴스자동업로드'
+        drive_dir = os.path.join(self.tmp_dir, "릴스자동업로드")
+        os.makedirs(drive_dir, exist_ok=True)
+        drive_vid = os.path.join(drive_dir, "초등부_대련_실전.mp4")
+        ff = find_ffmpeg()
+        p_gen = run_subprocess_safe(
+            [
+                ff,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=540x960:rate=24:duration=44",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=44",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                drive_vid,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(p_gen.returncode, 0, p_gen.stderr[-300:])
+
+        q_path = os.path.join(self.tmp_dir, "drive_queue.json")
+        s_path = os.path.join(self.tmp_dir, "drive_settings.json")
+        st_path = os.path.join(self.tmp_dir, "drive_state.json")
+        save_reel_drive_settings(
+            folder=drive_dir,
+            enabled=True,
+            auto_delete=True,
+            auto_schedule=True,
+            stability_sec=0,
+            settings_path=s_path,
+        )
+
+        # 3) Run Drive watcher -> must split 44s video into 2 parts, schedule 2h apart on IG+FB
+        now_dt = datetime(2026, 12, 16, 14, 0, 0)
+        res = maybe_process_reel_drive_folder(
+            settings_path=s_path,
+            queue_path=q_path,
+            state_path=st_path,
+            stability_sec_override=0,
+            use_ai=False,
+            use_vision=False,
+            now=now_dt,
+            start_daemon=False,
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["parts_count"], 2)
+
+        # Second poll must NOT re-ingest the same Drive video
+        res2 = maybe_process_reel_drive_folder(
+            settings_path=s_path,
+            queue_path=q_path,
+            state_path=st_path,
+            stability_sec_override=0,
+            use_ai=False,
+            use_vision=False,
+            now=now_dt,
+            start_daemon=False,
+        )
+        self.assertIsNone(res2)
+
+        queue_items = load_draft_queue(queue_path=q_path)
+        self.assertEqual(len(queue_items), 2)
+        by_ep = {int(it["episode_number"]): it for it in queue_items}
+        ep1, ep2 = by_ep[1], by_ep[2]
+        self.assertEqual(ep1["source_type"], "drive_reel")
+        self.assertEqual(ep1["scheduled_platforms"], ["instagram", "facebook"])
+        self.assertEqual(ep2["scheduled_platforms"], ["instagram", "facebook"])
+
+        # Verify 20-minute continuous series spacing (~21..24 min) between Part 1 and Part 2
+        t1 = datetime.strptime(ep1["scheduled_publish_at"], "%Y-%m-%dT%H:%M:%S")
+        t2 = datetime.strptime(ep2["scheduled_publish_at"], "%Y-%m-%dT%H:%M:%S")
+        gap_mins = (t2 - t1).total_seconds() / 60.0
+        self.assertGreaterEqual(gap_mins, 19.0)
+        self.assertLessEqual(gap_mins, 26.0)
+
+        # Verify an UNRELATED second Meta reel still keeps >= 115 min anti-spam separation
+        from datetime import timedelta
+        from unittest.mock import patch as _patch
+        from modules.sns.blog_to_shorts import enqueue_shorts_draft
+        from modules.sns.models import SceneItem, ShortsStoryboard
+        from modules.sns.publish_scheduler import maybe_run_scheduled_sns_publish, schedule_drafts_in_order
+
+        unrelated_sb = ShortsStoryboard(
+            theme="reel",
+            voice_style="none",
+            series_name="별도 캠프 행사 영상",
+            title="별도 캠프 행사 영상",
+            scenes=[SceneItem(media_path=drive_vid, media_type="video", duration=3.0)],
+        )
+        unrel_d = enqueue_shorts_draft(unrelated_sb, source_type="drive_reel", queue_path=q_path)
+        unrel_sched = schedule_drafts_in_order(
+            draft_ids=[unrel_d["draft_id"]],
+            platforms=None,
+            queue_path=q_path,
+            settings_path=s_path,
+            now=now_dt,
+            start_daemon=False,
+            auto_route_by_source=True,
+        )
+        t_unrel = datetime.strptime(unrel_sched[0]["scheduled_publish_at"], "%Y-%m-%dT%H:%M:%S")
+        self.assertGreaterEqual((t_unrel - t2).total_seconds() / 60.0, 115.0)
+        # Remove unrelated draft before continuing auto-delete check
+        queue_items = [it for it in load_draft_queue(queue_path=q_path) if it["draft_id"] != unrel_d["draft_id"]]
+        save_draft_queue(queue_items, queue_path=q_path)
+        by_ep = {int(it["episode_number"]): it for it in queue_items}
+        ep1, ep2 = by_ep[1], by_ep[2]
+
+        # Verify maybe_run_scheduled_sns_publish releases Part 2 at t1 + 25 min (NOT blocked by 115m cross-series gap)
+        ep1["status"] = "published"
+        ep1["published_at"] = t1.strftime("%Y-%m-%dT%H:%M:%S")
+        save_draft_queue(queue_items, queue_path=q_path)
+        with _patch(
+            "modules.sns.publish_scheduler.approve_and_publish_draft",
+            return_value={"succeeded": ["instagram", "facebook"], "failed": []},
+        ) as mock_pub2:
+            pub_res2 = maybe_run_scheduled_sns_publish(
+                now=t1 + timedelta(minutes=26),
+                queue_path=q_path,
+                settings_path=s_path,
+            )
+        self.assertIsNotNone(pub_res2)
+        self.assertEqual(pub_res2["draft_id"], ep2["draft_id"])
+        mock_pub2.assert_called_once()
+        # Reset ep1/ep2 statuses for downstream assertions below
+        queue_items = load_draft_queue(queue_path=q_path)
+        by_ep = {int(it["episode_number"]): it for it in queue_items}
+        ep1, ep2 = by_ep[1], by_ep[2]
+        ep1["status"] = "scheduled"
+        ep2["status"] = "scheduled"
+        save_draft_queue(queue_items, queue_path=q_path)
+
+        # Verify disjoint chronological windows AND Training Finish Snapshot ending on both parts
+        ep1_scenes = ep1["storyboard"]["scenes"]
+        ep2_scenes = ep2["storyboard"]["scenes"]
+        self.assertEqual(ep1_scenes[-1]["caption_mode"], "snapshot")
+        self.assertEqual(ep2_scenes[-1]["caption_mode"], "snapshot")
+        self.assertTrue(os.path.isfile(ep1_scenes[-1]["media_path"]))
+        self.assertTrue(os.path.isfile(ep2_scenes[-1]["media_path"]))
+        with Image.open(ep2_scenes[-1]["media_path"]) as snap_im:
+            self.assertEqual(snap_im.size, (1080, 1920))
+        ep1_max_start = max(float(s["start_sec"]) for s in ep1_scenes if s["media_type"] == "video")
+        ep2_min_start = min(float(s["start_sec"]) for s in ep2_scenes if s["media_type"] == "video")
+        self.assertLessEqual(ep1_max_start, ep2_min_start + 0.1)
+
+        # 4) Publish Part 1 ONLY -> Drive original video MUST still exist!
+        ep1["status"] = "published"
+        save_draft_queue(queue_items, queue_path=q_path)
+        del_partial = cleanup_completed_drive_reel_sources(
+            queue_path=q_path, settings_path=s_path, state_path=st_path
+        )
+        self.assertEqual(del_partial, [])
+        self.assertTrue(os.path.isfile(drive_vid))
+
+        # 5) Publish Part 2 -> Drive original video MUST be auto-deleted!
+        ep2["status"] = "published"
+        save_draft_queue(queue_items, queue_path=q_path)
+        del_done = cleanup_completed_drive_reel_sources(
+            queue_path=q_path, settings_path=s_path, state_path=st_path
+        )
+        self.assertEqual(len(del_done), 1)
+        self.assertFalse(os.path.exists(drive_vid))
+
+        # 6) Verify Band daily highlights stay YouTube Shorts (NOT theme='reel')
+        pool_p = os.path.join(self.tmp_dir, "band_pool.json")
+        band_q = os.path.join(self.tmp_dir, "band_q.json")
+        img1 = os.path.join(self.tmp_dir, "b1.jpg")
+        img2 = os.path.join(self.tmp_dir, "b2.jpg")
+        Image.new("RGB", (500, 500), (20, 60, 90)).save(img1, format="JPEG")
+        Image.new("RGB", (500, 500), (60, 20, 90)).save(img2, format="JPEG")
+        record_band_field_media([img1, img2], memo="3시부 수련", date_str="2026-12-16", pool_path=pool_p, stage_root=os.path.join(self.tmp_dir, "bstage"))
+        b_draft = build_daily_band_digest_draft(date_str="2026-12-16", force=True, use_ai=False, pool_path=pool_p, queue_path=band_q)
+        self.assertIsNotNone(b_draft)
+        self.assertEqual(b_draft["source_type"], "band_daily")
+        self.assertNotEqual(b_draft["storyboard"]["theme"], "reel")
+
+    def test_studio_ui_defaults_persistence(self):
+        from modules.sns.two_track_automator import (
+            get_auto_shorts_target_duration,
+            get_studio_ui_defaults,
+            save_auto_shorts_target_duration,
+            save_studio_ui_defaults,
+        )
+
+        s_path = os.path.join(self.tmp_dir, "studio_defaults_settings.json")
+        save_auto_shorts_target_duration(40, settings_path=s_path)
+
+        # Initial defaults
+        init = get_studio_ui_defaults(settings_path=s_path)
+        self.assertEqual(init["theme"], "action")
+        self.assertEqual(init["pace"], "standard")
+        self.assertEqual(init["voice"], "female_bright")
+        self.assertEqual(init["bgm"], "auto")
+
+        # Save user preferences -> must persist & not clobber auto_shorts_target_sec
+        saved = save_studio_ui_defaults(
+            theme="series",
+            pace="teaching",
+            voice="hyunsu_news",
+            bgm="none",
+            settings_path=s_path,
+        )
+        self.assertEqual(saved["theme"], "series")
+        self.assertEqual(saved["pace"], "teaching")
+        self.assertEqual(saved["voice"], "hyunsu_news")
+        self.assertEqual(saved["bgm"], "none")
+        self.assertEqual(get_studio_ui_defaults(settings_path=s_path), saved)
+        self.assertEqual(get_auto_shorts_target_duration(settings_path=s_path), 40)
+
+    def test_vision_timeline_director_pcm_rms_and_slowmo_mute(self):
+        import json as _json
+        from unittest.mock import MagicMock, patch
+        from modules.sns.media_utils import find_ffmpeg, run_subprocess_safe
+        from modules.sns.models import RenderConfig, SceneItem, ShortsStoryboard
+        from modules.sns.reel_editor import (
+            _sample_audio_rms_per_sec,
+            plan_field_reel_series,
+            select_action_timestamps_with_vision,
+        )
+        from modules.sns.shorts_maker import ShortsMaker
+
+        ff = find_ffmpeg()
+        # 1) 24s video with loud audio spike strictly at 10..13s
+        v_long = os.path.join(self.tmp_dir, "match_spike.mp4")
+        p1 = run_subprocess_safe(
+            [
+                ff, "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=24:duration=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=24",
+                "-af", "volume='if(between(t,10,13),0.90,0.08)':eval=frame",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "48000", "-ac", "2",
+                v_long,
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(p1.returncode, 0, p1.stderr[-300:])
+
+        rms = _sample_audio_rms_per_sec(v_long, max_scan_sec=30.0)
+        self.assertGreaterEqual(len(rms), 22)
+        peak_sec = max(range(len(rms)), key=lambda i: rms[i])
+        self.assertIn(peak_sec, (10, 11, 12, 13))
+        self.assertGreater(rms[peak_sec], rms[2] + 10.0)
+
+        # 2) Mock Gemini Vision Timeline Director -> picks active tiles [3, 5, 7], rejects idle [1, 2]
+        fake_resp = MagicMock()
+        fake_resp.ok = True
+        fake_resp.json.return_value = {
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": _json.dumps({
+                            "preset": "action_match",
+                            "action_tile_ids": [3, 5, 7],
+                            "climax_tile_id": 5,
+                            "finish_tile_id": 8,
+                            "scene_summary": "합기도 대련 발차기 공방",
+                        })
+                    }]
+                }
+            }]
+        }
+        with (
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("fake-key", "")),
+            patch("modules.sns.reel_editor.requests.post", return_value=fake_resp) as mock_post,
+        ):
+            v_res = select_action_timestamps_with_vision(v_long, memo="대련", use_ai=True)
+        self.assertIsNotNone(v_res)
+        self.assertEqual(v_res["preset"], "action_match")
+        self.assertEqual(len(v_res["action_times"]), 3)
+        self.assertIsNotNone(v_res["finish_time"])
+        # Verify API key passed in header, never in URL
+        call_url = mock_post.call_args.args[0]
+        self.assertNotIn("?key=", call_url)
+
+        # 3) Verify slow-mo reel cut smoothly fades original audio to silence (no distorted atempo)
+        sb_slow = ShortsStoryboard(
+            theme="reel",
+            voice_style="none",
+            scenes=[SceneItem(media_path=v_long, media_type="video", duration=2.4, start_sec=5.0, keep_original_audio=True, speed_factor=0.62)],
+            render=RenderConfig(show_top_ticker=False, color_grade="cinema_punch", bgm_ducking=True),
+        )
+        captured_cmds: list[list[str]] = []
+
+        def _fake_ff(base_cmd, cfg, out_path):
+            captured_cmds.append(list(base_cmd))
+            with open(out_path, "wb") as f:
+                f.write(b"0" * 2048)
+
+        maker = ShortsMaker()
+        with patch.object(maker, "_run_ffmpeg_with_fallback", side_effect=_fake_ff):
+            maker._render_video_scene(sb_slow.scenes[0], 0, 1, sb_slow, self.tmp_dir, os.path.join(self.tmp_dir, "slow_clip.mp4"))
+        joined = " ".join(captured_cmds[0])
+        self.assertIn("atrim=0:0.25,afade=t=out:st=0:d=0.25", joined)
+        self.assertNotIn("atempo=", joined)
+
+        # 4) Dominant long (42s) + tiny short (5s) -> balanced 2 parts (no tiny 5s Part 2!)
+        v_42 = os.path.join(self.tmp_dir, "dom_42.mp4")
+        v_05 = os.path.join(self.tmp_dir, "bonus_05.mp4")
+        for out_p, dur_s in ((v_42, 42), (v_05, 5)):
+            pr = run_subprocess_safe(
+                [
+                    ff, "-y",
+                    "-f", "lavfi", "-i", f"testsrc2=size=320x180:rate=15:duration={dur_s}",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    out_p,
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(pr.returncode, 0)
+        sbs = plan_field_reel_series([v_42, v_05], memo="대련", use_ai=False, use_vision=False, target_duration_sec=18.0)
+        self.assertEqual(len(sbs), 2)
+        for sb_p in sbs:
+            tot_d = sum(sc.duration for sc in sb_p.scenes)
+            self.assertGreaterEqual(tot_d, 13.0)
+
+    def test_native_video_director_5_categories_and_20min_series_pacing(self):
+        import json as _json
+        from unittest.mock import MagicMock, patch
+        from modules.sns.media_utils import find_ffmpeg, run_subprocess_safe
+        from modules.sns.publish_scheduler import get_auto_publish_settings, save_auto_publish_settings
+        from modules.sns.reel_editor import (
+            REEL_EVENT_CATEGORIES,
+            _build_cuts_from_directed_highlights,
+            build_field_reel_storyboard,
+            direct_reel_video_with_gemini,
+            infer_event_category_from_memo,
+        )
+
+        # 1) 5-category martial arts classification from memo
+        self.assertEqual(len(REEL_EVENT_CATEGORIES), 5)
+        self.assertEqual(infer_event_category_from_memo("청 홍 대련 결승전"), "sparring_competition")
+        self.assertEqual(infer_event_category_from_memo("시범단 송판 격파 공연"), "demonstration")
+        self.assertEqual(infer_event_category_from_memo("12월 승급심사 품새"), "promotion_test")
+        self.assertEqual(infer_event_category_from_memo("주말 합숙 캠프 놀이체육"), "camp_event")
+        self.assertEqual(infer_event_category_from_memo("오후 정규 수련 미트차기"), "daily_training")
+
+        # 2) Meta series gap setting persists cleanly (default 20 min)
+        cfg_p = os.path.join(self.tmp_dir, "meta_gap_settings.json")
+        self.assertEqual(get_auto_publish_settings(settings_path=cfg_p)["meta_series_gap_minutes"], 20)
+        saved_cfg = save_auto_publish_settings(meta_series_gap_minutes=25, settings_path=cfg_p)
+        self.assertEqual(saved_cfg["meta_series_gap_minutes"], 25)
+
+        # 3) Synthetic 20s video -> direct_reel_video_with_gemini uses gemini-2.5-flash, x-goog-api-key header,
+        #    MEDIA_RESOLUTION_LOW, and strictly drops out-of-range hallucinated timestamps (638.0s)
+        ff = find_ffmpeg()
+        v_20 = os.path.join(self.tmp_dir, "sparring_20s.mp4")
+        p_gen = run_subprocess_safe(
+            [
+                ff, "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=24:duration=20",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=20",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "48000", "-ac", "2",
+                v_20,
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(p_gen.returncode, 0, p_gen.stderr[-300:])
+
+        fake_resp = MagicMock()
+        fake_resp.ok = True
+        fake_resp.json.return_value = {
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": _json.dumps({
+                            "event_category": "sparring_competition",
+                            "highlights": [
+                                {
+                                    "start_sec": 3.0,
+                                    "end_sec": 5.2,
+                                    "action_tag": "throw_takedown",
+                                    "reason_ko": "청 선수가 홍 선수를 매트로 넘기는 메치기 득점",
+                                    "impact_score": 9,
+                                    "caption_hint_ko": "결정적 메치기 한 판",
+                                },
+                                {
+                                    "start_sec": 11.0,
+                                    "end_sec": 13.5,
+                                    "action_tag": "head_kick",
+                                    "reason_ko": "홍 선수의 상단 얼굴 발차기 적중",
+                                    "impact_score": 10,
+                                    "caption_hint_ko": "얼굴을 향한 상단 발차기",
+                                },
+                                {
+                                    "start_sec": 638.0,
+                                    "end_sec": 641.0,
+                                    "action_tag": "combo_exchange",
+                                    "reason_ko": "범위 초과 환각 타임스탬프",
+                                    "impact_score": 8,
+                                    "caption_hint_ko": "제외되어야 함",
+                                },
+                            ],
+                            "climax_index": 1,
+                            "finish_sec": 18.0,
+                            "scene_summary": "청·홍 선수가 메치기와 얼굴 발차기를 주고받는 대련 경기",
+                        })
+                    }]
+                }
+            }]
+        }
+        with (
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("fake-key-123", "")),
+            patch("modules.sns.reel_editor.requests.post", return_value=fake_resp) as mock_post,
+        ):
+            nv = direct_reel_video_with_gemini(v_20, memo="대련", use_ai=True)
+
+        self.assertIsNotNone(nv)
+        self.assertEqual(nv["event_category"], "sparring_competition")
+        self.assertEqual(nv["preset"], "action_match")
+        self.assertEqual(nv["director_mode"], "native_video")
+        # Hallucinated 638.0s MUST be dropped -> only 2 valid highlights remain
+        self.assertEqual(len(nv["highlights"]), 2)
+        self.assertTrue(all(h["start_sec"] < 20.0 for h in nv["highlights"]))
+
+        call_url = mock_post.call_args.args[0]
+        call_headers = mock_post.call_args.kwargs.get("headers") or {}
+        call_json = mock_post.call_args.kwargs.get("json") or {}
+        self.assertIn("gemini-2.5-flash", call_url)
+        self.assertNotIn("?key=", call_url)
+        self.assertEqual(call_headers.get("x-goog-api-key"), "fake-key-123")
+        self.assertEqual(call_json["generationConfig"]["mediaResolution"], "MEDIA_RESOLUTION_LOW")
+
+        # 4) _build_cuts_from_directed_highlights preserves pre-roll (~0.35s) & action_tag without +/-3s drifting
+        cuts = _build_cuts_from_directed_highlights(v_20, nv["highlights"], total_dur=20.0, max_segments=4)
+        self.assertEqual(len(cuts), 2)
+        self.assertAlmostEqual(cuts[0]["start_sec"], 2.65, delta=0.1)
+        self.assertEqual(cuts[0]["action_tag"], "throw_takedown")
+        self.assertAlmostEqual(cuts[1]["start_sec"], 10.65, delta=0.1)
+        self.assertEqual(cuts[1]["action_tag"], "head_kick")
+
+        # 5) Finish Snapshot anchors to last picked action cut when finish_time_hint is None
+        captured_snap_windows = []
+
+        def _spy_snap(source_video_path, closing_text, **kw):
+            captured_snap_windows.append((kw.get("window_start"), kw.get("window_end")))
+            return None
+
+        with patch("modules.sns.reel_editor._build_finish_snapshot_scene", side_effect=_spy_snap):
+            build_field_reel_storyboard(
+                media_paths=[v_20],
+                memo="대련",
+                use_ai=False,
+                use_vision=False,
+                window_start=0.0,
+                window_end=20.0,
+                episode_number=1,
+                total_episodes=3,
+                preselected_cuts=cuts,
+                finish_time_hint=None,
+                event_category="sparring_competition",
+            )
+        self.assertEqual(len(captured_snap_windows), 1)
+        self.assertAlmostEqual(captured_snap_windows[0][0], cuts[-1]["start_sec"], delta=0.1)
+        self.assertAlmostEqual(captured_snap_windows[0][1], cuts[-1]["start_sec"] + cuts[-1]["duration"], delta=0.1)
+
+    def test_tournament_referee_tight_blur_and_hapkido_24s_rules(self) -> None:
+        """Verify tight referee face blur (portrait exclusion + video clip), MMA term ban, and 24s reel target."""
+        from unittest.mock import patch
+        import numpy as np
+        from modules.sns.media_utils import probe_media
+        from modules.sns.models import RenderConfig
+        from modules.sns.privacy_blur import (
+            blur_image_referee_faces_tight,
+            blur_video_clip_referee_faces,
+            detect_tournament_bystander_faces,
+        )
+        from modules.sns.reel_editor import (
+            build_field_reel_storyboard,
+            plan_field_reel_series,
+            sanitize_reel_copy,
+        )
+
+        # 1) RenderConfig.blur_referee_faces round-trip (default False)
+        cfg_def = RenderConfig()
+        self.assertFalse(cfg_def.blur_referee_faces)
+        cfg_on = RenderConfig.from_dict({**cfg_def.to_dict(), "blur_referee_faces": True})
+        self.assertTrue(cfg_on.blur_referee_faces)
+
+        # 2) Hapkido sparring bans MMA mislabeling terms while keeping Hapkido terms
+        cleaned_mma = sanitize_reel_copy(
+            "날카로운 태클 테이크다운 뒤돌려차기 상단 2점 KO",
+            strip_emoji=True,
+            event_category="sparring_competition",
+        )
+        self.assertNotIn("테이크다운", cleaned_mma)
+        self.assertNotIn("태클", cleaned_mma)
+        self.assertNotIn("KO", cleaned_mma)
+        self.assertIn("뒤돌려차기 상단 2점", cleaned_mma)
+
+        # 3) detect_tournament_bystander_faces excludes monochrome top wall portraits & tight-scales real faces
+        canvas = np.full((720, 1280, 3), (200, 180, 160), dtype=np.uint8)
+        # Monochrome portrait region at top center (y=0..160, x=560..700)
+        canvas[0:160, 560:700] = (140, 140, 140)
+        # Colorful referee face + green jacket torso below
+        canvas[300:345, 200:236] = (130, 165, 225)  # warm skin BGR
+        canvas[345:460, 180:256] = (120, 195, 95)   # green blazer BGR
+
+        fake_rows = np.array(
+            [
+                # Monochrome portrait at top (should be skipped)
+                [560, 5, 130, 150, 590, 60, 650, 60, 620, 90, 595, 125, 645, 125, 0.91],
+                # Colorful referee face (should be kept & tight-scaled)
+                [200, 300, 36, 45, 210, 315, 226, 315, 218, 325, 212, 336, 224, 336, 0.88],
+            ],
+            dtype=np.float32,
+        )
+
+        class _StubDetector:
+            def setInputSize(self, sz):
+                pass
+
+            def detect(self, img):
+                return 1, fake_rows
+
+        dets = detect_tournament_bystander_faces(canvas, tight_scale=0.78, detector=_StubDetector())
+        self.assertEqual(len(dets), 1)
+        x1, y1, x2, y2 = dets[0]["pixel_box"]
+        # Tight box must be smaller than raw 36x45 box
+        self.assertLess(x2 - x1, 36)
+        self.assertLess(y2 - y1, 45)
+        self.assertGreaterEqual(x1, 200)
+        self.assertLessEqual(x2, 236)
+
+        # 4) blur_image_referee_faces_tight and blur_video_clip_referee_faces run cleanly
+        img_in = os.path.join(self.tmp_dir, "tourney_frame.jpg")
+        img_out = os.path.join(self.tmp_dir, "tourney_frame_blur.jpg")
+        _create_synthetic_image(img_in, (640, 360), (60, 120, 180))
+        res_img = blur_image_referee_faces_tight(img_in, img_out)
+        self.assertTrue(os.path.isfile(res_img))
+
+        v_short = os.path.join(self.tmp_dir, "tourney_short.mp4")
+        v_blur_out = os.path.join(self.tmp_dir, "tourney_short_blur.mp4")
+        _create_synthetic_video(v_short, duration=3.0, size="320x180")
+        res_vid = blur_video_clip_referee_faces(v_short, v_blur_out, start_sec=0.2, duration=2.0, sample_every=3)
+        self.assertTrue(os.path.isfile(res_vid))
+        vinfo = probe_media(res_vid)
+        self.assertTrue(vinfo.get("has_audio"))
+        self.assertGreater(float(vinfo.get("duration") or 0.0), 1.5)
+
+        # 5) Default 28s (<30s) target produces >20s reel storyboard & auto-enables blur_referee_faces on sparring
+        v_long = os.path.join(self.tmp_dir, "tourney_30s.mp4")
+        _create_synthetic_video(v_long, duration=30.0, size="320x180")
+        sb = build_field_reel_storyboard(
+            media_paths=[v_long],
+            memo="합기도 대회 대련",
+            use_ai=False,
+            use_vision=False,
+            event_category="sparring_competition",
+        )
+        self.assertAlmostEqual(sb.render.target_duration_sec, 28.0, delta=0.1)
+        self.assertTrue(sb.render.blur_referee_faces)
+        total_dur = sum(s.duration for s in sb.scenes)
+        self.assertGreater(total_dur, 20.0)
+
+        # 6) plan_field_reel_series analyzes bonus short clip peak instead of blindly slicing 0.25*bd
+        v_main = os.path.join(self.tmp_dir, "tourney_main_45s.mp4")
+        v_bonus = os.path.join(self.tmp_dir, "tourney_bonus_6s.mp4")
+        _create_synthetic_video(v_main, duration=45.0, size="320x180")
+        _create_synthetic_video(v_bonus, duration=6.0, size="320x180")
+        fake_nv = {
+            "event_category": "sparring_competition",
+            "preset": "action_match",
+            "highlights": [
+                {"start_sec": 4.0 + i * 5.0, "end_sec": 6.5 + i * 5.0, "action_tag": "head_kick",
+                 "reason_ko": "상단 발차기", "impact_score": 9, "caption_hint_ko": "상단 발차기", "is_climax": i == 2}
+                for i in range(7)
+            ],
+            "action_times": [4.0 + i * 5.0 for i in range(7)],
+            "climax_time": 14.0,
+            "finish_time": 42.0,
+            "scene_summary": "합기도 대련 경기",
+            "video_duration": 45.0,
+            "director_mode": "native_video",
+        }
+        with (
+            patch("modules.sns.reel_editor.direct_reel_video_with_gemini", return_value=fake_nv),
+            patch(
+                "modules.sns.reel_editor.analyze_video_highlight_segments",
+                return_value=[{"start_sec": 3.4, "duration": 2.4, "score": 0.95, "video_duration": 6.0}],
+            ) as mock_bonus_hl,
+        ):
+            sbs = plan_field_reel_series([v_main, v_bonus], memo="대련", use_ai=True, use_vision=True)
+        self.assertGreaterEqual(len(sbs), 2)
+        mock_bonus_hl.assert_called_once()
+        last_ep_bonus = [sc for sc in sbs[-1].scenes if sc.media_path == v_bonus]
+        self.assertEqual(len(last_ep_bonus), 1)
+        self.assertAlmostEqual(last_ep_bonus[0].start_sec, 3.4, delta=0.1)
+
+    def test_pro_sports_reel_zoom_rewind_score_popup_coach_note_and_2part_blue_focus(self) -> None:
+        """Verify SceneItem zoom/rewind/popup/coach_note round-trip, badge rendering, FFmpeg render, and 2-part default."""
+        from modules.sns.card_renderer import render_reel_overlay, render_score_popup_badge
+        from modules.sns.media_utils import probe_media
+        from modules.sns.models import RenderConfig, SceneItem, ShortsStoryboard
+        from modules.sns.reel_editor import estimate_athlete_focus_box, plan_field_reel_series
+        from modules.sns.shorts_maker import ShortsMaker
+
+        # 1) SceneItem round-trip with new pro-sports fields (including 0.75s rewind, multi-popup, & 0.42x/1.65x speed)
+        sc_raw = SceneItem(
+            media_path="match.mp4",
+            media_type="video",
+            duration=0.75,
+            start_sec=5.0,
+            speed_factor=1.65,
+            reverse=True,
+            video_zoom=1.62,
+            video_focus_x=0.54,
+            video_focus_y=0.51,
+            replay_badge="REWIND · 다시 보기",
+            score_popup_text="+2점",
+            score_popup_x=0.60,
+            score_popup_y=0.38,
+            score_popup_delay=0.95,
+            score_popup_side="blue",
+            coach_note="승패보다 값진 예의입니다",
+            score_popups=[
+                {"text": "+1점", "x": 0.44, "y": 0.40, "delay": 0.55, "side": "blue"},
+                {"text": "+1점", "x": 0.58, "y": 0.37, "delay": 1.15, "side": "blue"},
+            ],
+        )
+        sc_rt = SceneItem.from_dict(sc_raw.to_dict())
+        self.assertAlmostEqual(sc_rt.duration, 0.75, delta=0.01)
+        self.assertAlmostEqual(sc_rt.speed_factor, 1.65, delta=0.01)
+        self.assertTrue(sc_rt.reverse)
+        self.assertAlmostEqual(sc_rt.video_zoom, 1.62, delta=0.01)
+        self.assertEqual(sc_rt.replay_badge, "REWIND · 다시 보기")
+        self.assertEqual(sc_rt.score_popup_text, "+2점")
+        self.assertEqual(sc_rt.score_popup_side, "blue")
+        self.assertEqual(sc_rt.coach_note, "승패보다 값진 예의입니다")
+        self.assertEqual(len(sc_rt.score_popups), 2)
+        self.assertEqual(sc_rt.score_popups[0]["text"], "+1점")
+        self.assertAlmostEqual(sc_rt.score_popups[1]["delay"], 1.15, delta=0.01)
+
+        # 1b) Procedural score chime SFX & readable filename preserving athlete parentheses
+        import wave as _wave
+        from modules.sns.bgm_generator import build_scene_score_sfx_track, generate_score_sfx_wav
+        from modules.sns.storage_cleanup import build_readable_output_filename
+
+        sfx_1 = generate_score_sfx_wav(os.path.join(self.tmp_dir, "chime_1pt.wav"), points=1, side="blue")
+        sfx_2 = generate_score_sfx_wav(os.path.join(self.tmp_dir, "chime_2pt_red.wav"), points=2, side="red")
+        sfx_trk = build_scene_score_sfx_track(
+            os.path.join(self.tmp_dir, "chime_track.wav"),
+            duration_sec=2.5,
+            events=[
+                {"text": "+1점", "delay": 0.45, "side": "blue"},
+                {"text": "+2점", "delay": 1.25, "side": "gold"},
+            ],
+        )
+        for wp in (sfx_1, sfx_2, sfx_trk):
+            self.assertTrue(os.path.isfile(wp))
+            with _wave.open(wp, "rb") as wf:
+                self.assertEqual(wf.getnchannels(), 2)
+                self.assertEqual(wf.getframerate(), 48000)
+                self.assertGreater(wf.getnframes(), 8000)
+
+        fn_ath = build_readable_output_filename(title="합기도 대회 청(이서율) 하이라이트", episode_number=1, total_episodes=2)
+        self.assertIn("청(이서율)", fn_ath)
+
+        sc_slow = SceneItem(media_path="match.mp4", media_type="video", duration=3.0, speed_factor=0.42)
+        self.assertAlmostEqual(sc_slow.speed_factor, 0.42, delta=0.01)
+
+        # 2) Score popup badge & upgraded reel overlay (replay badge + big caption + coach note)
+        b1 = render_score_popup_badge("+1점", side="blue")
+        b2 = render_score_popup_badge("+2점", side="blue")
+        self.assertEqual(b1.mode, "RGBA")
+        self.assertGreater(b1.width, 150)
+        self.assertGreater(b2.height, 90)
+
+        ov_rep = render_reel_overlay(
+            caption="상단 직격! 휘청이는 상대 선수",
+            replay_badge="SLOW REPLAY · 0.42x",
+            scene_index=2,
+        )
+        ov_coach = render_reel_overlay(
+            coach_note="승패보다 빛나는 건 끝까지 포기하지 않은 자세와 예의입니다",
+            scene_index=5,
+        )
+        self.assertEqual(ov_rep.size, (1080, 1920))
+        self.assertEqual(ov_coach.size, (1080, 1920))
+
+        # 3) End-to-end ShortsMaker render: zoom + reverse rewind + slow-mo with rising +2점 popup + coach_note
+        src_vid = os.path.join(self.tmp_dir, "pro_sports_src.mp4")
+        _create_synthetic_video(src_vid, duration=8.0, size="640x360")
+        fbox = estimate_athlete_focus_box(src_vid, 1.0, focus_athlete="blue")
+        self.assertIn("focus_x", fbox)
+        self.assertGreaterEqual(fbox["zoom"], 1.0)
+
+        sb_pro = ShortsStoryboard(
+            theme="reel",
+            voice_style="none",
+            series_name="청선수 테스트",
+            episode_number=1,
+            total_episodes=2,
+            hook_text="청선수 폭발! 상단 뒤돌려차기",
+            title="청선수 하이라이트 1부",
+            scenes=[
+                SceneItem(
+                    media_path=src_vid, media_type="video", duration=2.2, start_sec=0.5,
+                    caption="몸통 2연타 적중!", order=0,
+                    video_zoom=1.55, video_focus_x=0.50, video_focus_y=0.55,
+                    score_popups=[
+                        {"text": "+1점", "x": 0.44, "y": 0.40, "delay": 0.35, "side": "blue"},
+                        {"text": "+1점", "x": 0.58, "y": 0.37, "delay": 0.85, "side": "red"},
+                    ],
+                ),
+                SceneItem(
+                    media_path=src_vid, media_type="video", duration=0.90, start_sec=1.0,
+                    caption="", order=1, speed_factor=0.50, reverse=True, keep_original_audio=False,
+                    video_zoom=1.45, replay_badge="SLOW REWIND · 느리게 되감기",
+                ),
+                SceneItem(
+                    media_path=src_vid, media_type="video", duration=2.4, start_sec=1.0,
+                    caption="상단 직격! 휘청이는 상대", order=2, speed_factor=0.45,
+                    video_zoom=1.50, replay_badge="VAR 확인 · 0.45x",
+                    score_popup_text="+2점", score_popup_side="gold", score_popup_delay=0.5,
+                ),
+                SceneItem(
+                    media_path=src_vid, media_type="video", duration=2.2, start_sec=4.0,
+                    caption="", order=3, video_zoom=1.40,
+                    coach_note="끝까지 포기하지 않은 자세와 예의가 실력입니다",
+                ),
+            ],
+            render=RenderConfig(
+                width=540, height=960, fps=24, transition_sec=0.0,
+                show_top_ticker=False, target_duration_sec=28.0,
+                reel_preset="action_match", color_grade="cinema_punch", bgm_ducking=True,
+            ),
+        )
+        out_pro = os.path.join(self.tmp_dir, "pro_sports_out.mp4")
+        ShortsMaker().render(sb_pro, out_pro)
+        self.assertTrue(os.path.isfile(out_pro))
+        pinfo = probe_media(out_pro)
+        self.assertEqual(pinfo["width"], 540)
+        self.assertEqual(pinfo["height"], 960)
+        self.assertTrue(pinfo["has_audio"])
+        self.assertGreaterEqual(float(pinfo["duration"]), 6.8)
+        self.assertLessEqual(float(pinfo["duration"]), 8.2)
+
+        # 4) plan_field_reel_series defaults to max_parts=2 and target_duration_sec=28.0 (<30s) even on 100s video
+        v_100 = os.path.join(self.tmp_dir, "long_100s.mp4")
+        _create_synthetic_video(v_100, duration=100.0, size="320x180")
+        sbs_2 = plan_field_reel_series([v_100], memo="합기도 대회 대련", use_ai=False, use_vision=False, focus_athlete="blue")
+        self.assertEqual(len(sbs_2), 2)
+        for sb_ep in sbs_2:
+            self.assertAlmostEqual(sb_ep.render.target_duration_sec, 28.0, delta=0.1)
+
+        # 5) High zoom clamp (up to 4.50x) & ultra-slow (0.20x) + immediate live impact popup + opponent normal-speed only
+        sc_zoom_ok = SceneItem(media_path="m.mp4", media_type="video", video_zoom=4.25, speed_factor=0.22)
+        sc_zoom_cap = SceneItem(media_path="m.mp4", media_type="video", video_zoom=5.00)
+        self.assertAlmostEqual(sc_zoom_ok.video_zoom, 4.25, delta=0.01)
+        self.assertAlmostEqual(sc_zoom_ok.speed_factor, 0.22, delta=0.01)
+        self.assertAlmostEqual(sc_zoom_cap.video_zoom, 4.50, delta=0.01)
+
+        from modules.sns.reel_editor import build_field_reel_storyboard
+
+        sb_focus = build_field_reel_storyboard(
+            media_paths=[src_vid],
+            memo="합기도 대회 대련",
+            preset="action_match",
+            use_ai=False,
+            use_vision=False,
+            include_finish_snapshot=False,
+            focus_athlete="blue",
+            preselected_cuts=[
+                {
+                    "media_path": src_vid,
+                    "media_type": "video",
+                    "start_sec": 0.2,
+                    "duration": 1.8,
+                    "speed_factor": 0.5,
+                    "scorer": "red",
+                    "points": 1,
+                    "action_tag": "body_kick",
+                    "needs_replay": True,
+                    "impact_sec": 0.8,
+                },
+                {
+                    "media_path": src_vid,
+                    "media_type": "video",
+                    "start_sec": 0.5,
+                    "duration": 2.4,
+                    "speed_factor": 0.5,
+                    "scorer": "red",
+                    "points": 2,
+                    "action_tag": "throw",
+                    "needs_replay": True,
+                    "impact_sec": 1.4,
+                },
+                {
+                    "media_path": src_vid,
+                    "media_type": "video",
+                    "start_sec": 2.6,
+                    "duration": 1.8,
+                    "speed_factor": 1.0,
+                    "scorer": "blue",
+                    "points": 1,
+                    "action_tag": "body_kick",
+                    "needs_replay": False,
+                    "impact_sec": 3.1,
+                },
+                {
+                    "media_path": src_vid,
+                    "media_type": "video",
+                    "start_sec": 4.6,
+                    "duration": 2.2,
+                    "speed_factor": 1.0,
+                    "scorer": "blue",
+                    "points": 2,
+                    "action_tag": "head_kick",
+                    "needs_replay": True,
+                    "impact_sec": 5.3,
+                },
+            ],
+        )
+        # Expect: Red +1pt (idx 0, no popup) + Red +2pt (idx 1) + Blue +1pt (idx 2) + Blue +2pt live (idx 3) + 3 Blue replay cuts (idx 4,5,6)
+        self.assertEqual(len(sb_focus.scenes), 7)
+
+        red_1pt = sb_focus.scenes[0]
+        self.assertAlmostEqual(red_1pt.speed_factor, 1.0, delta=0.01)
+        self.assertFalse(red_1pt.reverse)
+        self.assertEqual(red_1pt.score_popup_text, "")
+
+        red_2pt = sb_focus.scenes[1]
+        self.assertAlmostEqual(red_2pt.speed_factor, 1.0, delta=0.01)
+        self.assertFalse(red_2pt.reverse)
+        self.assertEqual(red_2pt.score_popup_text, "+2점")
+        self.assertEqual(red_2pt.score_popup_side, "red")
+        self.assertAlmostEqual(red_2pt.score_popup_delay, 0.9, delta=0.02)
+
+        blue_1pt = sb_focus.scenes[2]
+        self.assertEqual(blue_1pt.score_popup_text, "+1점")
+        self.assertEqual(blue_1pt.score_popup_side, "blue")
+        self.assertAlmostEqual(blue_1pt.score_popup_delay, 0.5, delta=0.02)
+
+        blue_live = sb_focus.scenes[3]
+        self.assertEqual(blue_live.score_popup_text, "+2점")
+        self.assertEqual(blue_live.score_popup_side, "blue")
+        self.assertAlmostEqual(blue_live.score_popup_delay, 0.7, delta=0.02)
+
+        for rep_sc in sb_focus.scenes[4:]:
+            self.assertGreaterEqual(rep_sc.video_zoom, 2.20)
+            self.assertEqual(rep_sc.score_popup_text, "")
+            self.assertEqual(rep_sc.score_popups, [])
 
 
 if __name__ == "__main__":

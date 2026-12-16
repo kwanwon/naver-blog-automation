@@ -10,6 +10,10 @@ import io
 import json
 import os
 import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -18,11 +22,13 @@ import unicodedata
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 import requests
 
-from modules.sns.media_utils import IMAGE_EXTS, resolve_korean_font
+from modules.sns.media_utils import IMAGE_EXTS, find_ffmpeg, resolve_korean_font, run_subprocess_safe
 from modules.sns.sns_copywriter import _resolve_api_keys, _strip_json_fences, get_gemini_model
 from utils.path_utils import get_app_data_dir, get_resource_path
 
 _CACHE_LOCK = threading.RLock()
+_YUNET_BYTES_LOCK = threading.RLock()
+_YUNET_BYTES_CACHE: Dict[str, bytes] = {}
 _CARD_PREFIXES = ("edu_card_", "ai_illust_", "z_99_guide_card", "card_")
 _SYNTHETIC_AI_PREFIXES = ("양양v4_", "ai_")
 _FACE_CATEGORIES = {
@@ -758,3 +764,524 @@ def protect_media_paths_privacy(
         "unverified_files": unverified_files,
         "unverified_reasons": unverified_reasons,
     }
+
+
+def prepare_safe_thumbnail_source(
+    image_path: str,
+    cache_dir: Optional[str] = None,
+) -> str:
+    """Return a cached all-faces blurred copy for real-photo thumbnails without mutating source files."""
+    if not image_path:
+        return ""
+    abs_in = os.path.abspath(str(image_path))
+    if not os.path.isfile(abs_in):
+        return image_path
+    ext = os.path.splitext(abs_in)[1].lower()
+    if ext not in IMAGE_EXTS or is_visual_card_path(abs_in) or is_synthetic_ai_photo_path(abs_in):
+        return image_path
+    try:
+        res = protect_image_privacy(abs_in, mode="all_faces", force=False, cache_dir=cache_dir)
+        cand = str(res.get("path") or "").strip()
+        if cand and os.path.isfile(cand):
+            return cand
+    except Exception as ex:
+        print(f"[Step 2] [PrivacyBlur] 썸네일 얼굴 보호 건너뜀(원본 유지): {os.path.basename(abs_in)} - {ex}")
+    return image_path
+
+
+def _load_yunet_model_bytes(model_path: str = "") -> Tuple[str, bytes]:
+    """Thread-safely load and cache YuNet ONNX model bytes for fast multi-frame video inference."""
+    resolved = _resolve_yunet_model_path(model_path)
+    if not os.path.isfile(resolved):
+        raise FileNotFoundError(f"YuNet model file missing: {resolved}")
+    with _YUNET_BYTES_LOCK:
+        cached = _YUNET_BYTES_CACHE.get(resolved)
+        if cached is not None:
+            return resolved, cached
+        with open(resolved, "rb") as mf:
+            data = mf.read()
+        _YUNET_BYTES_CACHE[resolved] = data
+        return resolved, data
+
+
+def _create_yunet_detector(resolved_model: str, model_bytes: bytes, size_wh: Tuple[int, int], min_score: float) -> Any:
+    """Create an OpenCV FaceDetectorYN instance with cross-version constructor fallback."""
+    import cv2
+
+    try:
+        return cv2.FaceDetectorYN.create(
+            "onnx",
+            model_bytes,
+            b"",
+            size_wh,
+            float(min_score),
+            0.30,
+            60,
+        )
+    except TypeError:
+        return cv2.FaceDetectorYN.create(
+            resolved_model,
+            "",
+            size_wh,
+            score_threshold=float(min_score),
+            nms_threshold=0.30,
+            top_k=60,
+        )
+
+
+def detect_tournament_bystander_faces(
+    image_bgr_or_path: Any,
+    min_score: float = 0.56,
+    min_rel_height: float = 0.014,
+    tight_scale: float = 0.78,
+    model_path: str = "",
+    detector: Any = None,
+) -> List[Dict[str, Any]]:
+    """Detect tight small face boxes for tournament referees/officials while protecting wall portraits and athletes."""
+    import cv2
+    import numpy as np
+
+    if isinstance(image_bgr_or_path, (str, os.PathLike)):
+        with Image.open(str(image_bgr_or_path)) as raw_im:
+            pil_im = ImageOps.exif_transpose(raw_im).convert("RGB")
+        bgr_orig = cv2.cvtColor(np.array(pil_im), cv2.COLOR_RGB2BGR)
+    else:
+        bgr_orig = image_bgr_or_path
+        if bgr_orig is None or not hasattr(bgr_orig, "shape") or len(bgr_orig.shape) < 2:
+            return []
+
+    orig_h, orig_w = int(bgr_orig.shape[0]), int(bgr_orig.shape[1])
+    if orig_w < 16 or orig_h < 16:
+        return []
+
+    max_side = max(orig_w, orig_h)
+    scale = 1600.0 / float(max_side) if max_side > 1600 else 1.0
+    if scale < 1.0:
+        work_w = max(16, int(round(orig_w * scale)))
+        work_h = max(16, int(round(orig_h * scale)))
+        work_bgr = cv2.resize(bgr_orig, (work_w, work_h), interpolation=cv2.INTER_AREA)
+    else:
+        work_w, work_h = orig_w, orig_h
+        work_bgr = bgr_orig
+
+    if detector is None:
+        resolved_model, model_bytes = _load_yunet_model_bytes(model_path)
+        detector = _create_yunet_detector(resolved_model, model_bytes, (work_w, work_h), min_score)
+    else:
+        try:
+            detector.setInputSize((work_w, work_h))
+        except Exception:
+            pass
+
+    _, raw_faces = detector.detect(work_bgr)
+    if raw_faces is None or len(raw_faces) == 0:
+        return []
+
+    hsv_orig = cv2.cvtColor(bgr_orig, cv2.COLOR_BGR2HSV)
+    inv_scale = 1.0 / scale
+    min_px_h = max(14, int(round(orig_h * float(min_rel_height))))
+    w_scale = max(0.55, min(1.05, float(tight_scale)))
+    h_scale = max(0.60, min(1.05, w_scale + 0.04))
+
+    results: List[Dict[str, Any]] = []
+    for row in raw_faces:
+        score = float(row[14])
+        if score < float(min_score):
+            continue
+        rx = float(row[0]) * inv_scale
+        ry = float(row[1]) * inv_scale
+        rfw = float(row[2]) * inv_scale
+        rfh = float(row[3]) * inv_scale
+        if rfh < min_px_h or rfw < 10:
+            continue
+
+        raw_x1 = max(0, int(round(rx)))
+        raw_y1 = max(0, int(round(ry)))
+        raw_x2 = min(orig_w, int(round(rx + rfw)))
+        raw_y2 = min(orig_h, int(round(ry + rfh)))
+        if raw_x2 <= raw_x1 or raw_y2 <= raw_y1:
+            continue
+
+        face_hsv = hsv_orig[raw_y1:raw_y2, raw_x1:raw_x2]
+        if face_hsv.size == 0:
+            continue
+        mean_sat = float(np.mean(face_hsv[:, :, 1]))
+
+        # Exclude monochrome wall portraits / banners (e.g. Dojunim portrait)
+        if mean_sat < 18.0 or (mean_sat < 28.0 and (raw_y1 < orig_h * 0.08 or rfh > orig_h * 0.11)):
+            continue
+        # Exclude solid neon red/blue headgear false positives
+        if mean_sat > 125.0:
+            continue
+
+        # Protect competing athletes wearing red/blue chest hogu in the central mat area
+        cx = rx + rfw * 0.5
+        cy = ry + rfh * 0.5
+        ty1 = min(orig_h, raw_y2)
+        ty2 = min(orig_h, raw_y2 + int(round(rfh * 2.6)))
+        tx1 = max(0, int(round(rx - rfw * 0.5)))
+        tx2 = min(orig_w, int(round(rx + rfw * 1.5)))
+        if ty2 > ty1 and tx2 > tx1:
+            torso_hsv = hsv_orig[ty1:ty2, tx1:tx2]
+            g_mask = (
+                (torso_hsv[:, :, 0] >= 55)
+                & (torso_hsv[:, :, 0] <= 100)
+                & (torso_hsv[:, :, 1] >= 45)
+                & (torso_hsv[:, :, 2] >= 60)
+            )
+            green_jacket_ratio = float(np.mean(g_mask))
+            r_hogu = (
+                ((torso_hsv[:, :, 0] <= 10) | (torso_hsv[:, :, 0] >= 168))
+                & (torso_hsv[:, :, 1] >= 120)
+                & (torso_hsv[:, :, 2] >= 75)
+            )
+            b_hogu = (
+                (torso_hsv[:, :, 0] >= 102)
+                & (torso_hsv[:, :, 0] <= 130)
+                & (torso_hsv[:, :, 1] >= 120)
+                & (torso_hsv[:, :, 2] >= 75)
+            )
+            hogu_ratio = float(np.mean(r_hogu | b_hogu))
+            in_center_mat = (orig_w * 0.18 <= cx <= orig_w * 0.82) and (raw_y2 >= orig_h * 0.28)
+            if in_center_mat and green_jacket_ratio < 0.06 and hogu_ratio >= 0.18:
+                continue
+
+        # Tight small face-core box centered on raw face rectangle (no large head/neck padding)
+        tw = max(8.0, rfw * w_scale)
+        th = max(8.0, rfh * h_scale)
+        x1 = max(0, int(round(cx - tw * 0.5)))
+        y1 = max(0, int(round(cy - th * 0.5)))
+        x2 = min(orig_w, int(round(cx + tw * 0.5)))
+        y2 = min(orig_h, int(round(cy + th * 0.5)))
+        if x2 - x1 < 6 or y2 - y1 < 6:
+            continue
+
+        results.append(
+            {
+                "category": "referee_face",
+                "pixel_box": [x1, y1, x2, y2],
+                "center": [round(cx, 2), round(cy, 2)],
+                "score": round(score, 4),
+            }
+        )
+
+    results.sort(key=lambda item: (item["pixel_box"][0], item["pixel_box"][1]))
+    for idx, item in enumerate(results, start=1):
+        item["id"] = idx
+    return results
+
+
+def apply_tight_face_blur_bgr(frame_bgr: Any, boxes: Sequence[Dict[str, Any]]) -> Any:
+    """Apply tight, subtle elliptical face blur in-place onto a BGR OpenCV frame."""
+    import cv2
+    import numpy as np
+
+    if frame_bgr is None or not boxes:
+        return frame_bgr
+    h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+
+    for item in boxes:
+        pbox = item.get("pixel_box") if isinstance(item, dict) else item
+        if not pbox or len(pbox) != 4:
+            continue
+        x1 = max(0, min(w - 1, int(round(pbox[0]))))
+        y1 = max(0, min(h - 1, int(round(pbox[1]))))
+        x2 = max(x1 + 1, min(w, int(round(pbox[2]))))
+        y2 = max(y1 + 1, min(h, int(round(pbox[3]))))
+        bw = x2 - x1
+        bh = y2 - y1
+        if bw < 6 or bh < 6:
+            continue
+
+        roi = frame_bgr[y1:y2, x1:x2]
+        # Mild downscale-upsample + tight Gaussian blur so small referee faces stay cleanly obscured
+        small_w = max(5, bw // 6)
+        small_h = max(5, bh // 6)
+        blurred = cv2.resize(roi, (small_w, small_h), interpolation=cv2.INTER_LINEAR)
+        blurred = cv2.resize(blurred, (bw, bh), interpolation=cv2.INTER_LINEAR)
+        ksize = min(31, max(9, (min(bw, bh) // 3) * 2 + 1))
+        blurred = cv2.GaussianBlur(blurred, (ksize, ksize), 0)
+
+        mask = np.zeros((bh, bw), dtype=np.float32)
+        ax = max(2, int(round(bw * 0.46)))
+        ay = max(2, int(round(bh * 0.46)))
+        cv2.ellipse(mask, (bw // 2, bh // 2), (ax, ay), 0, 0, 360, 1.0, -1)
+        f_ksize = min(15, max(3, (min(bw, bh) // 6) * 2 + 1))
+        mask = cv2.GaussianBlur(mask, (f_ksize, f_ksize), 0)
+        alpha = mask[:, :, None]
+
+        blended = (blurred.astype(np.float32) * alpha + roi.astype(np.float32) * (1.0 - alpha))
+        frame_bgr[y1:y2, x1:x2] = np.clip(blended, 0, 255).astype(np.uint8)
+
+    return frame_bgr
+
+
+def blur_image_referee_faces_tight(
+    image_path: str,
+    output_path: str,
+    tight_scale: float = 0.78,
+) -> str:
+    """Apply local 0-cost tight referee/official face blur to one tournament frame or thumbnail."""
+    import cv2
+    import numpy as np
+
+    abs_in = os.path.abspath(str(image_path))
+    abs_out = os.path.abspath(str(output_path))
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    with Image.open(abs_in) as raw_im:
+        pil_im = ImageOps.exif_transpose(raw_im).convert("RGB")
+    bgr = cv2.cvtColor(np.array(pil_im), cv2.COLOR_RGB2BGR)
+    faces = detect_tournament_bystander_faces(bgr, tight_scale=tight_scale)
+    if faces:
+        apply_tight_face_blur_bgr(bgr, faces)
+    out_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    Image.fromarray(out_rgb).save(abs_out, format="JPEG", quality=93, subsampling=0)
+    return abs_out
+
+
+def _interpolate_tracked_face_boxes(
+    prev_boxes: Sequence[Dict[str, Any]],
+    next_boxes: Sequence[Dict[str, Any]],
+    alpha: float,
+) -> List[Dict[str, Any]]:
+    """Smoothly interpolate detected referee boxes between keyframes by nearest-center matching."""
+    if not prev_boxes and not next_boxes:
+        return []
+    if not prev_boxes:
+        return [dict(b) for b in next_boxes]
+    if not next_boxes:
+        return [dict(b) for b in prev_boxes]
+
+    matched_next: set[int] = set()
+    blended: List[Dict[str, Any]] = []
+    for pb in prev_boxes:
+        px1, py1, px2, py2 = pb["pixel_box"]
+        pcx = (px1 + px2) * 0.5
+        pcy = (py1 + py2) * 0.5
+        pbh = max(10.0, float(py2 - py1))
+        max_dist = max(42.0, pbh * 1.6)
+        best_j = -1
+        best_d = max_dist + 1.0
+        for j, nb in enumerate(next_boxes):
+            if j in matched_next:
+                continue
+            nx1, ny1, nx2, ny2 = nb["pixel_box"]
+            ncx = (nx1 + nx2) * 0.5
+            ncy = (ny1 + ny2) * 0.5
+            dist = ((ncx - pcx) ** 2 + (ncy - pcy) ** 2) ** 0.5
+            if dist <= max_dist and dist < best_d:
+                best_d = dist
+                best_j = j
+        if best_j >= 0:
+            matched_next.add(best_j)
+            nb = next_boxes[best_j]
+            nx1, ny1, nx2, ny2 = nb["pixel_box"]
+            blended.append(
+                {
+                    "pixel_box": [
+                        int(round(px1 + (nx1 - px1) * alpha)),
+                        int(round(py1 + (ny1 - py1) * alpha)),
+                        int(round(px2 + (nx2 - px2) * alpha)),
+                        int(round(py2 + (ny2 - py2) * alpha)),
+                    ]
+                }
+            )
+        elif alpha < 0.65:
+            blended.append({"pixel_box": [px1, py1, px2, py2]})
+
+    for j, nb in enumerate(next_boxes):
+        if j not in matched_next and alpha >= 0.35:
+            blended.append({"pixel_box": list(nb["pixel_box"])})
+    return blended
+
+
+def blur_video_clip_referee_faces(
+    video_path: str,
+    output_path: str,
+    start_sec: float = 0.0,
+    duration: float = 0.0,
+    sample_every: int = 3,
+    tight_scale: float = 0.78,
+) -> str:
+    """Trim a tournament video clip and apply tight local YuNet referee face blur, preserving audio."""
+    import cv2
+
+    abs_in = os.path.abspath(str(video_path))
+    abs_out = os.path.abspath(str(output_path))
+    if not os.path.isfile(abs_in):
+        raise FileNotFoundError(f"Video file missing: {abs_in}")
+    parent = os.path.dirname(abs_out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    ffmpeg = find_ffmpeg()
+    step = max(1, int(sample_every or 3))
+    tmp_dir = tempfile.mkdtemp(prefix="lion_vblur_")
+    try:
+        trim_mp4 = os.path.join(tmp_dir, "trim_src.mp4")
+        trim_cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+        if start_sec > 0.01:
+            trim_cmd.extend(["-ss", f"{float(start_sec):.3f}"])
+        if duration > 0.05:
+            trim_cmd.extend(["-t", f"{float(duration):.3f}"])
+        trim_cmd.extend(
+            [
+                "-i",
+                abs_in,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "16",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                trim_mp4,
+            ]
+        )
+        proc_trim = run_subprocess_safe(trim_cmd, capture_output=True, text=True, timeout=60)
+        if proc_trim.returncode != 0 or not os.path.isfile(trim_mp4):
+            raise RuntimeError(f"FFmpeg trim failed: {(proc_trim.stderr or '')[:200]}")
+
+        cap = cv2.VideoCapture(trim_mp4)
+        if not cap.isOpened():
+            raise RuntimeError(f"OpenCV failed to open trimmed clip: {trim_mp4}")
+
+        frames: List[Any] = []
+        try:
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            if fps < 1.0 or fps > 240.0:
+                fps = 30.0
+            while True:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                frames.append(frame)
+        finally:
+            cap.release()
+
+        if not frames:
+            raise RuntimeError("Trimmed video clip contained zero readable frames")
+
+        h, w = int(frames[0].shape[0]), int(frames[0].shape[1])
+        max_side = max(w, h)
+        scale = 1600.0 / float(max_side) if max_side > 1600 else 1.0
+        work_w = max(16, int(round(w * scale))) if scale < 1.0 else w
+        work_h = max(16, int(round(h * scale))) if scale < 1.0 else h
+        resolved_model, model_bytes = _load_yunet_model_bytes()
+        detector = _create_yunet_detector(resolved_model, model_bytes, (work_w, work_h), 0.56)
+
+        n_frames = len(frames)
+        key_indices = list(range(0, n_frames, step))
+        if key_indices[-1] != n_frames - 1:
+            key_indices.append(n_frames - 1)
+
+        key_dets: Dict[int, List[Dict[str, Any]]] = {}
+        for ki in key_indices:
+            key_dets[ki] = detect_tournament_bystander_faces(
+                frames[ki],
+                min_score=0.56,
+                min_rel_height=0.014,
+                tight_scale=tight_scale,
+                detector=detector,
+            )
+
+        # Build per-frame boxes with smooth interpolation between keyframes
+        enc_cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-s",
+            f"{w}x{h}",
+            "-r",
+            f"{fps:.4f}",
+            "-i",
+            "pipe:0",
+        ]
+        if start_sec > 0.01:
+            enc_cmd.extend(["-ss", f"{float(start_sec):.3f}"])
+        if duration > 0.05:
+            enc_cmd.extend(["-t", f"{float(duration):.3f}"])
+        enc_cmd.extend(
+            [
+                "-i",
+                abs_in,
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a?",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "17",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-shortest",
+                abs_out,
+            ]
+        )
+
+        stderr_log = os.path.join(tmp_dir, "ffmpeg_err.log")
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        with open(stderr_log, "wb") as err_f:
+            proc = subprocess.Popen(
+                enc_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=err_f,
+                creationflags=creationflags,
+            )
+            try:
+                assert proc.stdin is not None
+                for k_pos, ki in enumerate(key_indices):
+                    next_ki = key_indices[k_pos + 1] if k_pos + 1 < len(key_indices) else ki
+                    end_i = next_ki if k_pos + 1 < len(key_indices) else n_frames
+                    prev_b = key_dets[ki]
+                    next_b = key_dets[next_ki]
+                    span_i = max(1, next_ki - ki)
+                    for fi in range(ki, end_i):
+                        if fi == ki:
+                            cur_boxes = prev_b
+                        else:
+                            alpha = float(fi - ki) / float(span_i)
+                            cur_boxes = _interpolate_tracked_face_boxes(prev_b, next_b, alpha)
+                        if cur_boxes:
+                            apply_tight_face_blur_bgr(frames[fi], cur_boxes)
+                        proc.stdin.write(frames[fi].tobytes())
+            finally:
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                ret = proc.wait(timeout=120)
+
+        if ret != 0 or not os.path.isfile(abs_out) or os.path.getsize(abs_out) <= 1024:
+            err_msg = ""
+            try:
+                with open(stderr_log, "r", encoding="utf-8", errors="ignore") as ef:
+                    err_msg = ef.read()[:300]
+            except OSError:
+                pass
+            raise RuntimeError(f"FFmpeg blurred video encode failed (rc={ret}): {err_msg}")
+        return abs_out
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

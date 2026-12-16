@@ -4,12 +4,19 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
 import requests
 
-from modules.sns.token_store import get_meta_config, is_meta_token_expired, save_meta_config
+from modules.sns.media_utils import find_ffmpeg, run_subprocess_safe
+from modules.sns.token_store import (
+    get_meta_config,
+    is_meta_token_expired,
+    mark_meta_token_invalidated,
+    save_meta_config,
+)
 
 GRAPH_API_VERSION = "v22.0"
 GRAPH_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
@@ -29,23 +36,124 @@ def _assert_meta_token_not_expired(meta: Dict[str, Any]) -> None:
         raise RuntimeError("Meta(인스타/페북) 액세스 토큰이 만료되었습니다. [계정 연결]에서 다시 연결해 주세요.")
 
 
-def _raise_meta_http_error(resp: requests.Response, step_label: str) -> None:
+def _raise_meta_http_error(
+    resp: requests.Response,
+    step_label: str,
+    config_path: Optional[str] = None,
+    mark_invalid_on_190: bool = True,
+) -> None:
     """Raise a clear sanitized Korean RuntimeError parsed from Meta Graph API JSON when HTTP status fails."""
     if getattr(resp, "ok", True):
         return
     try:
-        err = (resp.json() or {}).get("error") or {}
-        if isinstance(err, dict) and (err.get("message") or err.get("code")):
-            code = err.get("code", "")
-            sub = err.get("error_subcode", "")
-            msg = str(err.get("error_user_msg") or err.get("message") or getattr(resp, "reason", "") or "").strip()
-            code_part = f"code={code}" + (f"/{sub}" if sub else "")
-            raise RuntimeError(f"{step_label} 실패 (HTTP {resp.status_code}, {code_part}): {msg}")
+        payload = resp.json() or {}
+        if isinstance(payload, dict):
+            err = payload.get("error") or {}
+            if isinstance(err, dict) and (err.get("message") or err.get("code")):
+                code = err.get("code", "")
+                sub = err.get("error_subcode", "")
+                msg = str(err.get("error_user_msg") or err.get("message") or getattr(resp, "reason", "") or "").strip()
+                code_part = f"code={code}" + (f"/{sub}" if sub else "")
+                if str(code) == "190":
+                    if mark_invalid_on_190:
+                        try:
+                            mark_meta_token_invalidated(msg, config_path=config_path)
+                        except Exception:
+                            pass
+                    raise RuntimeError(
+                        f"{step_label} 실패: Meta(인스타·페북) 로그인 세션이 만료되었습니다. "
+                        f"[④ SNS 계정 연결 → 인스타·페북 연동]에서 새 토큰을 다시 저장해주세요. "
+                        f"(HTTP {resp.status_code}, {code_part}: {msg})"
+                    )
+                raise RuntimeError(f"{step_label} 실패 (HTTP {resp.status_code}, {code_part}): {msg}")
+            dbg = payload.get("debug_info")
+            if isinstance(dbg, dict) and (dbg.get("message") or dbg.get("type")):
+                d_type = str(dbg.get("type") or "RuploadError").strip()
+                d_msg = str(dbg.get("message") or getattr(resp, "reason", "") or "").strip()
+                retriable = dbg.get("retriable")
+                ret_part = f", retriable={retriable}" if retriable is not None else ""
+                raise RuntimeError(f"{step_label} 실패 (HTTP {resp.status_code}, {d_type}{ret_part}): {d_msg}")
     except RuntimeError:
         raise
     except Exception:
         pass
-    raise RuntimeError(f"{step_label} 실패 (HTTP {getattr(resp, 'status_code', 'unknown')}): {getattr(resp, 'reason', '')}")
+    raw_body = ""
+    try:
+        raw_body = str(getattr(resp, "text", "") or "").strip().replace("\n", " ")[:220]
+    except Exception:
+        raw_body = ""
+    reason_txt = str(getattr(resp, "reason", "") or "").strip()
+    detail = f"{reason_txt} — {raw_body}" if (raw_body and raw_body != reason_txt) else (raw_body or reason_txt)
+    raise RuntimeError(f"{step_label} 실패 (HTTP {getattr(resp, 'status_code', 'unknown')}): {detail}")
+
+
+def _transcode_instagram_safe_mp4(src_path: str) -> Optional[str]:
+    """Transcode an MP4 into an Instagram Reels-optimal lightweight H.264/AAC faststart copy."""
+    if not src_path or not os.path.isfile(src_path):
+        return None
+    try:
+        ffmpeg_bin = find_ffmpeg()
+    except Exception:
+        return None
+    fd, tmp_out = tempfile.mkstemp(prefix="ig_safe_", suffix=".mp4")
+    os.close(fd)
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        src_path,
+        "-vf",
+        "scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-profile:v",
+        "main",
+        "-level",
+        "3.1",
+        "-pix_fmt",
+        "yuv420p",
+        "-r",
+        "30",
+        "-g",
+        "30",
+        "-bf",
+        "0",
+        "-crf",
+        "24",
+        "-maxrate",
+        "2500k",
+        "-bufsize",
+        "5000k",
+        "-c:a",
+        "aac",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        tmp_out,
+    ]
+    try:
+        proc = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=240)
+        if proc.returncode == 0 and os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 1024:
+            print(
+                f"[Step 2] [MetaAPI] 인스타 호환 경량 재인코딩 완료 "
+                f"({os.path.getsize(src_path) // 1024}KB -> {os.path.getsize(tmp_out) // 1024}KB) (상태: 성공)"
+            )
+            return tmp_out
+    except Exception as ex:
+        print(f"[Step 2] [MetaAPI] 인스타 경량 재인코딩 건너뜀: {ex} (상태: 실패)")
+    try:
+        if os.path.isfile(tmp_out):
+            os.remove(tmp_out)
+    except OSError:
+        pass
+    return None
 
 
 def exchange_long_lived_token(
@@ -66,7 +174,7 @@ def exchange_long_lived_token(
         },
         timeout=timeout,
     )
-    _raise_meta_http_error(resp, "Meta 장기 액세스 토큰 교환")
+    _raise_meta_http_error(resp, "Meta 장기 액세스 토큰 교환", mark_invalid_on_190=False)
     data = resp.json()
     print("[Step 2] [MetaAPI] 장기 액세스 토큰 교환 완료 (상태: 성공)")
     return {
@@ -85,7 +193,7 @@ def discover_meta_pages_and_ig(user_access_token: str, timeout: int = 20) -> Lis
         },
         timeout=timeout,
     )
-    _raise_meta_http_error(resp, "페이스북 페이지·인스타 계정 조회")
+    _raise_meta_http_error(resp, "페이스북 페이지·인스타 계정 조회", mark_invalid_on_190=False)
     data = resp.json()
     pages: List[Dict[str, Any]] = []
     for item in (data.get("data") or []):
@@ -112,12 +220,24 @@ def connect_meta_account(
     if not token:
         raise ValueError("Meta 액세스 토큰을 입력해주세요.")
 
+    eff_app_id = str(app_id or "").strip()
+    eff_app_secret = str(app_secret or "").strip()
+    if not eff_app_id or not eff_app_secret:
+        try:
+            saved_meta = get_meta_config(config_path=config_path)
+            if not eff_app_id:
+                eff_app_id = str(saved_meta.get("app_id") or "").strip()
+            if not eff_app_secret:
+                eff_app_secret = str(saved_meta.get("app_secret") or "").strip()
+        except Exception:
+            pass
+
     expires_at = ""
     long_lived_exchanged = False
     exchange_warning = ""
-    if app_id.strip() and app_secret.strip():
+    if eff_app_id and eff_app_secret:
         try:
-            ex = exchange_long_lived_token(app_id, app_secret, token)
+            ex = exchange_long_lived_token(eff_app_id, eff_app_secret, token)
             if ex.get("access_token"):
                 token = ex["access_token"]
                 long_lived_exchanged = True
@@ -126,7 +246,7 @@ def connect_meta_account(
                         "%Y-%m-%d", time.localtime(time.time() + int(ex["expires_in"]))
                     )
         except Exception as ex_err:
-            safe_err = _sanitize_meta_text(str(ex_err), secrets=(app_secret, token))
+            safe_err = _sanitize_meta_text(str(ex_err), secrets=(eff_app_secret, token))
             exchange_warning = f"장기 토큰 교환 실패로 1시간 단기 토큰으로 연결되었습니다: {safe_err[:120]}"
             print(f"[Step 1] [MetaAPI] 장기 토큰 교환 건너뜀(기존 토큰 사용): {safe_err}")
 
@@ -151,8 +271,8 @@ def connect_meta_account(
 
     save_meta_config(
         {
-            "app_id": app_id.strip(),
-            "app_secret": app_secret.strip(),
+            "app_id": eff_app_id,
+            "app_secret": eff_app_secret,
             "user_access_token": token,
             "page_id": chosen["page_id"],
             "page_name": chosen["page_name"],
@@ -160,6 +280,8 @@ def connect_meta_account(
             "ig_user_id": chosen["ig_user_id"],
             "ig_username": chosen["ig_username"],
             "token_expires_at": expires_at,
+            "token_invalidated": "",
+            "token_invalid_reason": "",
             "connected_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         },
         config_path=config_path,
@@ -195,46 +317,86 @@ def upload_instagram_reel(
     file_size = os.path.getsize(video_path)
     if file_size <= 0:
         raise ValueError(f"업로드할 영상 파일이 비어 있습니다(0바이트): {video_path}")
-    print(f"[Step 1] [MetaAPI] 인스타그램 릴스 업로드 세션 생성 ({os.path.basename(video_path)}) (상태: 시도)")
-    init_resp = None
-    for attempt in range(2):
-        init_resp = requests.post(
-            f"{GRAPH_BASE}/{ig_user_id}/media",
-            data={
-                "media_type": "REELS",
-                "upload_type": "resumable",
-                "caption": str(caption or "").strip()[:2200],
-                "share_to_feed": "true" if share_to_feed else "false",
-                "access_token": token,
-            },
-            timeout=30,
-        )
-        sc = getattr(init_resp, "status_code", 200)
-        if not isinstance(sc, int) or sc < 500 or attempt == 1:
-            break
-        time.sleep(1.5)
-    assert init_resp is not None
-    _raise_meta_http_error(init_resp, "인스타 릴스 세션 생성")
-    init_data = init_resp.json()
-    creation_id = str(init_data.get("id") or "").strip()
-    upload_uri = str(init_data.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{GRAPH_API_VERSION}/{creation_id}").strip()
-    if not creation_id:
-        raise RuntimeError(f"인스타 미디어 컨테이너 ID 생성 실패: {init_data}")
 
-    print("[Step 2] [MetaAPI] 인스타그램 릴스 바이너리 전송 시도 (상태: 시도)")
-    with open(video_path, "rb") as vf:
-        up_resp = requests.post(
-            upload_uri,
-            headers={
-                "Authorization": f"OAuth {token}",
-                "offset": "0",
-                "file_size": str(file_size),
-                "Content-Type": "application/octet-stream",
-            },
-            data=vf,
-            timeout=180,
-        )
-    _raise_meta_http_error(up_resp, "인스타 릴스 바이너리 전송")
+    creation_id = ""
+    transcoded_tmp: Optional[str] = None
+    active_video_path = video_path
+    last_rupload_err: Optional[Exception] = None
+    need_transcode = False
+    try:
+        for cycle in range(3):
+            if (need_transcode or cycle == 2) and not transcoded_tmp:
+                transcoded_tmp = _transcode_instagram_safe_mp4(video_path)
+                if not transcoded_tmp:
+                    if last_rupload_err is not None:
+                        raise last_rupload_err
+                    break
+                active_video_path = transcoded_tmp
+
+            cur_size = os.path.getsize(active_video_path)
+            cycle_tag = "" if cycle == 0 else f" [재시도 {cycle + 1}/3]"
+            print(f"[Step 1] [MetaAPI] 인스타그램 릴스 업로드 세션 생성 ({os.path.basename(video_path)}){cycle_tag} (상태: 시도)")
+            init_resp = None
+            for attempt in range(2):
+                init_resp = requests.post(
+                    f"{GRAPH_BASE}/{ig_user_id}/media",
+                    data={
+                        "media_type": "REELS",
+                        "upload_type": "resumable",
+                        "caption": str(caption or "").strip()[:2200],
+                        "share_to_feed": "true" if share_to_feed else "false",
+                        "access_token": token,
+                    },
+                    timeout=30,
+                )
+                sc = getattr(init_resp, "status_code", 200)
+                if not isinstance(sc, int) or sc < 500 or attempt == 1:
+                    break
+                time.sleep(1.5)
+            assert init_resp is not None
+            _raise_meta_http_error(init_resp, "인스타 릴스 세션 생성", config_path=config_path)
+            init_data = init_resp.json()
+            creation_id = str(init_data.get("id") or "").strip()
+            upload_uri = str(init_data.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{GRAPH_API_VERSION}/{creation_id}").strip()
+            if not creation_id:
+                raise RuntimeError(f"인스타 미디어 컨테이너 ID 생성 실패: {init_data}")
+
+            print(f"[Step 2] [MetaAPI] 인스타그램 릴스 바이너리 전송 시도 ({cur_size // 1024}KB){cycle_tag} (상태: 시도)")
+            try:
+                with open(active_video_path, "rb") as vf:
+                    up_resp = requests.post(
+                        upload_uri,
+                        headers={
+                            "Authorization": f"OAuth {token}",
+                            "offset": "0",
+                            "file_size": str(cur_size),
+                            "Content-Length": str(cur_size),
+                            "Content-Type": "application/octet-stream",
+                        },
+                        data=vf,
+                        timeout=180,
+                    )
+                _raise_meta_http_error(up_resp, "인스타 릴스 바이너리 전송", config_path=config_path)
+                last_rupload_err = None
+                break
+            except Exception as up_ex:
+                err_txt = _sanitize_meta_text(str(up_ex), (token,))
+                if "로그인 세션이 만료되었습니다" in err_txt or "code=190" in err_txt:
+                    raise
+                last_rupload_err = up_ex
+                print(f"[Step 2] [MetaAPI] 인스타 바이너리 전송 {cycle + 1}차 실패: {err_txt} (상태: 실패)")
+                if "ProcessingFailedError" in err_txt and "retriable=False" in err_txt and not transcoded_tmp:
+                    need_transcode = True
+                if cycle < 2:
+                    time.sleep(1.5)
+                    continue
+                raise
+    finally:
+        if transcoded_tmp and os.path.isfile(transcoded_tmp):
+            try:
+                os.remove(transcoded_tmp)
+            except OSError:
+                pass
 
     status_code = ""
     transient_errs = 0
@@ -248,7 +410,7 @@ def upload_instagram_reel(
             sc = getattr(st_resp, "status_code", 200)
             if isinstance(sc, int) and sc >= 500:
                 raise RuntimeError(f"HTTP {sc}")
-            _raise_meta_http_error(st_resp, "인스타 릴스 상태 확인")
+            _raise_meta_http_error(st_resp, "인스타 릴스 상태 확인", config_path=config_path)
             transient_errs = 0
         except requests.RequestException as net_err:
             transient_errs += 1
@@ -280,7 +442,7 @@ def upload_instagram_reel(
         data={"creation_id": creation_id, "access_token": token},
         timeout=30,
     )
-    _raise_meta_http_error(pub_resp, "인스타 릴스 최종 게시")
+    _raise_meta_http_error(pub_resp, "인스타 릴스 최종 게시", config_path=config_path)
     pub_id = str((pub_resp.json() or {}).get("id") or creation_id)
 
     permalink = "https://www.instagram.com/"
@@ -324,7 +486,7 @@ def upload_facebook_reel(
         data={"upload_phase": "start", "access_token": token},
         timeout=30,
     )
-    _raise_meta_http_error(start_resp, "페이스북 릴스 시작")
+    _raise_meta_http_error(start_resp, "페이스북 릴스 시작", config_path=config_path)
     start_data = start_resp.json()
     video_id = str(start_data.get("video_id") or "").strip()
     upload_url = str(start_data.get("upload_url") or "").strip()
@@ -332,19 +494,31 @@ def upload_facebook_reel(
         raise RuntimeError(f"페이스북 릴스 세션 생성 실패: {start_data}")
 
     print("[Step 2] [MetaAPI] 페이스북 릴스 바이너리 전송 시도 (상태: 시도)")
-    with open(video_path, "rb") as vf:
-        up_resp = requests.post(
-            upload_url,
-            headers={
-                "Authorization": f"OAuth {token}",
-                "offset": "0",
-                "file_size": str(file_size),
-                "Content-Type": "application/octet-stream",
-            },
-            data=vf,
-            timeout=180,
-        )
-    _raise_meta_http_error(up_resp, "페이스북 릴스 바이너리 전송")
+    up_resp = None
+    for fb_attempt in range(2):
+        try:
+            with open(video_path, "rb") as vf:
+                up_resp = requests.post(
+                    upload_url,
+                    headers={
+                        "Authorization": f"OAuth {token}",
+                        "offset": "0",
+                        "file_size": str(file_size),
+                        "Content-Length": str(file_size),
+                        "Content-Type": "application/octet-stream",
+                    },
+                    data=vf,
+                    timeout=180,
+                )
+            sc = getattr(up_resp, "status_code", 200)
+            if not isinstance(sc, int) or sc < 500 or fb_attempt == 1:
+                break
+        except requests.RequestException:
+            if fb_attempt == 1:
+                raise
+        time.sleep(1.5)
+    assert up_resp is not None
+    _raise_meta_http_error(up_resp, "페이스북 릴스 바이너리 전송", config_path=config_path)
 
     fin_resp = requests.post(
         f"{GRAPH_BASE}/{page_id}/video_reels",
@@ -357,7 +531,7 @@ def upload_facebook_reel(
         },
         timeout=30,
     )
-    _raise_meta_http_error(fin_resp, "페이스북 릴스 게시 완료")
+    _raise_meta_http_error(fin_resp, "페이스북 릴스 게시 완료", config_path=config_path)
     try:
         fin_data = fin_resp.json()
     except Exception:
@@ -403,7 +577,7 @@ def fetch_instagram_comments(
         params={"fields": "id,permalink,caption", "limit": limit_media, "access_token": token},
         timeout=20,
     )
-    _raise_meta_http_error(media_resp, "인스타그램 댓글 조회")
+    _raise_meta_http_error(media_resp, "인스타그램 댓글 조회", config_path=config_path)
     out: List[Dict[str, Any]] = []
     for m in (media_resp.json().get("data") or []):
         mid = str(m.get("id") or "")
@@ -449,7 +623,7 @@ def reply_instagram_comment(
         data={"message": reply_text.strip(), "access_token": token},
         timeout=20,
     )
-    _raise_meta_http_error(resp, "인스타그램 댓글 답글 등록")
+    _raise_meta_http_error(resp, "인스타그램 댓글 답글 등록", config_path=config_path)
     return {"platform": "instagram", "reply_id": str((resp.json() or {}).get("id") or ""), "ok": True}
 
 
@@ -471,7 +645,7 @@ def fetch_facebook_comments(
         params={"fields": "id,permalink_url", "limit": limit_posts, "access_token": token},
         timeout=20,
     )
-    _raise_meta_http_error(posts_resp, "페이스북 댓글 조회")
+    _raise_meta_http_error(posts_resp, "페이스북 댓글 조회", config_path=config_path)
     out: List[Dict[str, Any]] = []
     for p in (posts_resp.json().get("data") or []):
         pid = str(p.get("id") or "")
@@ -518,5 +692,5 @@ def reply_facebook_comment(
         data={"message": reply_text.strip(), "access_token": token},
         timeout=20,
     )
-    _raise_meta_http_error(resp, "페이스북 댓글 답글 등록")
+    _raise_meta_http_error(resp, "페이스북 댓글 답글 등록", config_path=config_path)
     return {"platform": "facebook", "reply_id": str((resp.json() or {}).get("id") or ""), "ok": True}

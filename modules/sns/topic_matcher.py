@@ -6,10 +6,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 import unicodedata
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from modules.sns.media_utils import IMAGE_EXTS, VIDEO_EXTS
+from modules.sns.privacy_blur import get_original_photo_path, is_visual_card_path
 from utils.path_utils import (
     get_app_data_dir,
     get_config_dir,
@@ -206,43 +209,121 @@ def _get_media_history_path() -> str:
     return os.path.join(get_config_dir(), "sns_media_history.json")
 
 
+_HISTORY_LOCK = threading.RLock()
+
+
 def _norm_media_path(p: str) -> str:
-    return os.path.normcase(_nfc(os.path.abspath(str(p))))
+    raw = str(p or "")
+    if not raw:
+        return ""
+    try:
+        resolved = os.path.realpath(os.path.abspath(raw))
+    except OSError:
+        resolved = os.path.abspath(raw)
+    return os.path.normcase(unicodedata.normalize("NFC", resolved))
+
+
+def _load_media_history_records() -> Tuple[List[str], Dict[str, Dict[str, Any]]]:
+    """Load media usage history supporting both legacy list format and LRU timestamp/count records."""
+    path = _get_media_history_path()
+    with _HISTORY_LOCK:
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    raw_recs = data.get("records") if isinstance(data.get("records"), dict) else {}
+                    records: Dict[str, Dict[str, Any]] = {}
+                    for raw_p, meta in raw_recs.items():
+                        if not raw_p or not isinstance(meta, dict):
+                            continue
+                        try:
+                            ts_v = float(meta.get("last_used_ts") or 0.0)
+                            cnt_v = max(1, int(meta.get("count") or 1))
+                        except (TypeError, ValueError):
+                            continue
+                        np = _norm_media_path(raw_p)
+                        prev = records.get(np)
+                        if prev is not None:
+                            records[np] = {
+                                "last_used_ts": max(prev["last_used_ts"], ts_v),
+                                "count": max(prev["count"], cnt_v),
+                            }
+                        else:
+                            records[np] = {"last_used_ts": ts_v, "count": cnt_v}
+                    raw_order = data.get("order") if isinstance(data.get("order"), list) else []
+                    order = [_norm_media_path(p) for p in raw_order if p]
+                    if not order and records:
+                        order = [k for k, _ in sorted(records.items(), key=lambda kv: kv[1]["last_used_ts"])]
+                    return order, records
+                if isinstance(data, list):
+                    order = [_norm_media_path(p) for p in data if p]
+                    records = {
+                        p: {"last_used_ts": float(idx + 1), "count": 1}
+                        for idx, p in enumerate(order)
+                    }
+                    return order, records
+            except Exception:
+                pass
+    return [], {}
 
 
 def _load_media_history() -> List[str]:
-    path = _get_media_history_path()
-    if os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, list):
-                return [_norm_media_path(p) for p in data if p]
-        except Exception:
-            pass
-    return []
+    order, _ = _load_media_history_records()
+    return order
 
 
 def record_used_media(media_paths: List[str]) -> None:
-    """Record used media paths to prioritize fresh photos/videos on future runs."""
+    """Record used media paths with LRU timestamps and usage counts for fair round-robin rotation."""
     if not media_paths:
         return
     path = _get_media_history_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    existing = _load_media_history()
-    used_set = set(existing)
-    for item in media_paths:
-        norm_item = _norm_media_path(item)
-        if norm_item in used_set:
+    with _HISTORY_LOCK:
+        existing, records = _load_media_history_records()
+        max_prev_ts = max((float(v.get("last_used_ts") or 0.0) for v in records.values()), default=0.0)
+        base_ts = max(time.time(), max_prev_ts + 0.01)
+        seen_in_call: Set[str] = set()
+        offset = 0
+        for item in media_paths:
+            if not item or is_visual_card_path(item):
+                continue
+            orig_item = get_original_photo_path(item) or item
+            norm_item = _norm_media_path(orig_item)
+            if not norm_item or norm_item in seen_in_call:
+                continue
+            seen_in_call.add(norm_item)
+            prev = records.get(norm_item) or {}
+            records[norm_item] = {
+                "last_used_ts": base_ts + offset * 0.0001,
+                "count": int(prev.get("count") or 0) + 1,
+            }
+            offset += 1
             existing = [p for p in existing if p != norm_item]
-        existing.append(norm_item)
-        used_set.add(norm_item)
-    existing = existing[-300:]
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(existing, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+            existing.append(norm_item)
+
+        if not seen_in_call:
+            return
+
+        # Keep up to 1000 records ordered by recency
+        if len(records) > 1000:
+            keep_keys = {
+                k for k, _ in sorted(records.items(), key=lambda kv: kv[1]["last_used_ts"])[-1000:]
+            }
+            records = {k: v for k, v in records.items() if k in keep_keys}
+        existing = existing[-1000:]
+        payload = {"order": existing, "records": records}
+        tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
 
 
 def _load_smart_folder_rules() -> Dict[str, List[str]]:
@@ -280,10 +361,10 @@ def _candidate_photo_roots() -> List[str]:
     seen: Set[str] = set()
     for r in roots:
         if r and os.path.isdir(r):
-            abs_r = os.path.abspath(r)
-            if abs_r not in seen:
-                seen.add(abs_r)
-                unique.append(abs_r)
+            norm_r = _norm_media_path(r)
+            if norm_r and norm_r not in seen:
+                seen.add(norm_r)
+                unique.append(os.path.abspath(r))
     return unique
 
 
@@ -322,8 +403,12 @@ def _resolve_preset_meta(topic: str) -> Dict[str, Any]:
     }
 
 
-def match_topic_media(topic: str, max_items: int = 8) -> Dict[str, Any]:
-    """Match a topic string to local dojo photo/video folders and return unused-first media."""
+def match_topic_media(
+    topic: str,
+    max_items: int = 8,
+    exclude_paths: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Match a topic string to local dojo photo/video folders and return unused-first / LRU-rotated media."""
     preset = _resolve_preset_meta(topic)
     raw_keywords: List[str] = list(preset.get("keywords") or [])
     for tok in re.split(r"[\s,/]+", _nfc(topic)):
@@ -348,9 +433,10 @@ def match_topic_media(topic: str, max_items: int = 8) -> Dict[str, Any]:
             if not os.path.isdir(full_dir):
                 continue
             abs_dir = os.path.abspath(full_dir)
-            if abs_dir in seen_folders:
+            norm_dir = _norm_media_path(abs_dir)
+            if norm_dir in seen_folders:
                 continue
-            seen_folders.add(abs_dir)
+            seen_folders.add(norm_dir)
 
             media_list = _list_folder_media(abs_dir)
             if not media_list:
@@ -379,8 +465,9 @@ def match_topic_media(topic: str, max_items: int = 8) -> Dict[str, Any]:
     seen_media: Set[str] = set()
     for _, _, files in scored_folders:
         for fpath in files:
-            if fpath not in seen_media:
-                seen_media.add(fpath)
+            nf = _norm_media_path(fpath)
+            if nf and nf not in seen_media:
+                seen_media.add(nf)
                 candidate_media.append(fpath)
 
     # Separate oversized generated graphics (> 2.5MB .png) from real camera photos/videos
@@ -395,15 +482,26 @@ def match_topic_media(topic: str, max_items: int = 8) -> Dict[str, Any]:
     regular_media = [p for p in candidate_media if not _is_oversized_png(p)]
     oversized_pngs = [p for p in candidate_media if _is_oversized_png(p)]
 
-    # Sort regular media: unused first, then real dojo action clips/양양V4 shots before generic snapshots
-    used_history = set(_load_media_history())
+    excluded_set = {_norm_media_path(p) for p in (exclude_paths or []) if p}
+    if excluded_set:
+        filtered_regular = [p for p in regular_media if _norm_media_path(p) not in excluded_set]
+        if filtered_regular:
+            regular_media = filtered_regular
+        filtered_pngs = [p for p in oversized_pngs if _norm_media_path(p) not in excluded_set]
+        if filtered_pngs:
+            oversized_pngs = filtered_pngs
 
-    def _media_priority(p: str) -> Tuple[int, int, str]:
-        is_used = 1 if _norm_media_path(p) in used_history else 0
+    # Sort regular media: unused first, then least-used & oldest-used (true LRU round-robin)
+    _, usage_records = _load_media_history_records()
+
+    def _media_priority(p: str) -> Tuple[int, float, int, str]:
+        rec = usage_records.get(_norm_media_path(p)) or {}
+        use_count = int(rec.get("count") or 0)
+        last_ts = float(rec.get("last_used_ts") or 0.0)
         bn = _nfc(os.path.basename(p))
         is_video = 0 if os.path.splitext(p)[1].lower() in VIDEO_EXTS else 1
         is_dojo_shot = 0 if ("양양" in bn or is_video == 0) else 1
-        return (is_used, is_dojo_shot, bn)
+        return (use_count, last_ts, is_dojo_shot, bn)
 
     regular_sorted = sorted(regular_media, key=_media_priority)
     if len(regular_sorted) >= min(3, max_items):
@@ -419,12 +517,33 @@ def match_topic_media(topic: str, max_items: int = 8) -> Dict[str, Any]:
         v_take = videos[:2]
         i_take = images[: max(1, max_items - len(v_take))]
         ordered_pool = i_take[:1] + v_take[:1] + i_take[1:2] + v_take[1:2] + i_take[2:]
+        if len(ordered_pool) < max_items:
+            picked_norms = {_norm_media_path(p) for p in ordered_pool}
+            for extra in videos[2:] + pool:
+                if len(ordered_pool) >= max_items:
+                    break
+                if _norm_media_path(extra) not in picked_norms:
+                    picked_norms.add(_norm_media_path(extra))
+                    ordered_pool.append(extra)
     else:
         ordered_pool = pool
 
+    picked = ordered_pool[: max(1, int(max_items))]
+    fresh_count = sum(1 for p in picked if int((usage_records.get(_norm_media_path(p)) or {}).get("count") or 0) == 0)
+    recycled_count = len(picked) - fresh_count
+    low_fresh_warning = bool(recycled_count > 0 and fresh_count < min(3, max(1, int(max_items))))
+    if low_fresh_warning:
+        print(
+            f"[Step 2] [TopicMatcher] ⚠️ '{topic}' 폴더 새 사진 부족 "
+            f"(신규 {fresh_count}개 · 오래된 사진 순환 {recycled_count}개 — 새 사진 보충 권장)"
+        )
+
     return {
         "matched_folders": matched_folders,
-        "media_paths": ordered_pool[: max(1, int(max_items))],
+        "media_paths": picked,
+        "fresh_count": fresh_count,
+        "recycled_count": recycled_count,
+        "low_fresh_media_warning": low_fresh_warning,
         "recommended_theme": preset.get("theme", "action"),
         "recommended_mood": preset.get("mood", "energetic"),
         "recommended_voice": preset.get("voice", "female_bright"),

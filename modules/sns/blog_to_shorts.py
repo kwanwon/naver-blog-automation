@@ -3,13 +3,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import re
 import secrets
+import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import requests
 
@@ -17,14 +19,104 @@ from modules.sns.bgm_generator import pick_rotated_bgm
 from modules.sns.media_utils import detect_media_type, expand_media_inputs, load_default_outro_config
 from modules.sns.models import OutroConfig, RenderConfig, SceneItem, ShortsStoryboard
 from modules.sns.privacy_blur import protect_media_paths_privacy
-from modules.sns.shorts_pipeline import render_storyboard
+from modules.sns.shorts_pipeline import (
+    _clean_short_caption,
+    _offline_tighten_text,
+    clean_mismatched_duration_phrases,
+    compress_storyboard_to_target_duration,
+    ensure_ending_continuity,
+    estimate_storyboard_duration,
+    render_storyboard,
+)
 from modules.sns.sns_copywriter import _resolve_api_keys, _strip_json_fences, get_gemini_model
 from modules.sns.sns_dispatcher import publish_video_to_platforms
+from modules.sns.storage_cleanup import remove_managed_output_artifacts
 from modules.sns.topic_matcher import match_topic_media
 from modules.sns.visual_cards import materialize_visual_card
 from utils.path_utils import get_app_data_dir, get_config_dir
 
 _DRAFT_LOCK = threading.RLock()
+_XPROC_LOCK_STATE = threading.local()
+
+
+@contextmanager
+def _cross_process_lock(target_file: str, timeout_sec: float = 15.0) -> Iterator[None]:
+    """Re-entrant cross-process file lock (fcntl on POSIX, msvcrt on Windows) for JSON queue safety."""
+    lock_path = f"{os.path.abspath(target_file)}.lock"
+    depths: Dict[str, int] = getattr(_XPROC_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _XPROC_LOCK_STATE.depths = depths
+    if depths.get(lock_path, 0) > 0:
+        depths[lock_path] += 1
+        try:
+            yield
+        finally:
+            depths[lock_path] -= 1
+        return
+
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    fobj = None
+    locked = False
+    try:
+        fobj = open(lock_path, "a+b")
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+        while True:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    fobj.seek(0)
+                    msvcrt.locking(fobj.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fobj.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        depths[lock_path] = 1
+        yield
+    finally:
+        if depths.get(lock_path, 0) > 0:
+            depths[lock_path] -= 1
+        if fobj is not None:
+            if locked:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        fobj.seek(0)
+                        msvcrt.locking(fobj.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fobj.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                fobj.close()
+            except OSError:
+                pass
+
+
+def _trim_balanced_text(text: str, max_len: int) -> str:
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean:
+        return ""
+    if len(clean) > max_len:
+        trimmed = clean[:max_len]
+        if " " in trimmed:
+            last_sp = trimmed.rfind(" ")
+            if last_sp >= max_len // 2:
+                trimmed = trimmed[:last_sp]
+        clean = trimmed.rstrip(" ,·")
+    if clean.count("*") % 2 == 1:
+        clean = clean.replace("*", "")
+    return clean
 _MOTION_CYCLE = ("zoom_punch", "pan_right", "zoom_out", "pan_left", "zoom_in")
 _POINT_LINE_RE = re.compile(r"^\s*(?:\d+[.)]|[-•■▶✅\*]|#+\s)\s*\S")
 
@@ -68,17 +160,20 @@ def _normalize_narration_sentence(text: str) -> str:
     return clean
 
 
-def estimate_blog_parts(title: str, body: str) -> Tuple[int, str]:
-    """Recommend 1, 2, or 3 Shorts episodes prioritizing a rich ~1-minute 2-part retention structure."""
+def estimate_blog_parts(title: str, body: str, target_duration_sec: float = 40.0) -> Tuple[int, str]:
+    """Recommend 1, 2, or 3 Shorts episodes scaled to target_duration_sec (default ~40s)."""
     cleaned_body = _clean_blog_text(body)
     compact_len = len(re.sub(r"\s+", "", cleaned_body))
     point_count = sum(1 for ln in str(body or "").splitlines() if _POINT_LINE_RE.match(ln))
+    t_int = int(round(target_duration_sec)) if (target_duration_sec and float(target_duration_sec) > 0) else 40
+    lo = max(20, t_int - 4)
+    hi = t_int + 4
 
     if compact_len < 550 and point_count < 3:
-        return 1, "핵심 내용 1편 풍성 구성 (52~62초 단편)"
+        return 1, f"핵심 내용 1편 집중 구성 ({lo}~{hi}초 단편 · 약 {t_int}초)"
     if compact_len <= 3600 or point_count < 8:
-        return 2, "체류시간·정보 밀도를 높인 2부작 풍성 구성 (각 55~62초 · 약 1분)"
-    return 3, "초장문 심층 정보글 3부작 구성 (각 55~62초 · 약 1분)"
+        return 2, f"체류시간·완주율을 높인 2부작 압축 구성 (각 {lo}~{hi}초 · 약 {t_int}초)"
+    return 3, f"초장문 심층 정보글 3부작 구성 (각 {lo}~{hi}초 · 약 {t_int}초)"
 
 
 def _call_gemini_blog_parts(
@@ -87,6 +182,7 @@ def _call_gemini_blog_parts(
     n_parts: int,
     scenes_per_part: int,
     dojang_name: str,
+    target_duration_sec: float = 40.0,
 ) -> Optional[List[Dict[str, Any]]]:
     gemini_key, _ = _resolve_api_keys()
     if not gemini_key:
@@ -96,37 +192,43 @@ def _call_gemini_blog_parts(
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
     dojo = dojang_name or "라이온 체육관"
     part_desc = "1편 완결" if n_parts == 1 else f"총 {n_parts}부작(1부~{n_parts}부)"
+    t_sec = max(20.0, min(75.0, float(target_duration_sec or 40.0)))
+    t_int = int(round(t_sec))
+    lo_sec = max(18, t_int - 4)
+    hi_sec = t_int + 4
+    per_min = max(28, int(round(((t_sec - 2.5) * 7.8) / max(1, scenes_per_part))))
+    per_max = max(per_min + 12, int(round(((t_sec - 2.5) * 9.8) / max(1, scenes_per_part))))
 
     if n_parts == 2:
-        structure_guide = """[2부작 약 1분 체류시간 극대화 구성 (각 6장면 · 55~62초)]
-- 1부 (핵심 원리 & 성장기 아이·운동자의 실제 변화):
-  · 1컷(index 0): 블로그 제목의 핵심 약속/질문으로 호기심 폭발 오프닝 훅
-  · 2컷(index 1): 왜 그런 효과가 나타나는지 구체적 신체·신경 원리와 근거 설명
-  · 3컷(index 2 · ⭐비교표 인포카드): 블로그 핵심 개념 비교표(compare_table)를 화면에 띄우며 성장기 신체·두뇌 차이를 명쾌하게 해설
-  · 4컷(index 3): 실제 수련·생활에서 나타나는 자세·밸런스·체력 변화
-  · 5컷(index 4): 정서·집중력·자신감·자기방어 본능 등 내면 성장 변화
-  · 6컷(index 5): 1부 핵심 공감을 짧게 짚고, '바로 이어지는 다음 편에서 ~ 공개할게요!'처럼 자연스럽게 2부 실전 체크포인트·가정 꿀팁으로 넘어가기 ('1부였습니다' 같은 딱딱한 발표투 절대 금지)
-- 2부 (실전 적용법 & 집에서 바로 쓰는 학부모·운동자 꿀팁):
-  · 1컷(index 0): 1부 핵심을 1문장으로 짚고 실전 적용법을 약속하는 오프닝 훅
-  · 2컷(index 1): 블로그 본문에 나온 운동 효과를 높이는 자세·호흡 핵심 포인트
-  · 3컷(index 2 · ⭐체크리스트 인포카드): 흔한 실수 vs 올바른 기준 핵심 체크리스트(key_points)를 화면에 띄우며 해설
-  · 4컷(index 3): 도장에서 지도자와 함께 다질 수 있는 실전 응용 감각
-  · 5컷(index 4 · ⭐1분 홈 루틴 일러스트 가이드 카드): 글 본문의 1분 홈 루틴 3단계(step_guide + illust_prompt_en)를 화면에 띄워 부모·아이가 보고 따라 하게 안내
-  · 6컷(index 5): 전체 핵심 요약 + 학부모·시청자 경험/질문을 부르는 댓글 유도 (상업 광고·전화번호 절대 금지)"""
+        structure_guide = f"""[2부작 약 {t_int}초 완주율 극대화 심층 구성 (각 {scenes_per_part}장면 · {lo_sec}~{hi_sec}초)]
+- 1부 (핵심 원리 — 아이 성장·발달의 중요성과 종목이 주는 역할):
+  · 1컷(index 0): 학부모가 바로 멈춰 설 아이 성장·두뇌·발달 핵심 질문/통찰 오프닝 훅
+  · 2컷(index 1): 왜 이 성장·발달(두뇌·지능·자세·감각 등)이 결정적인지 구체적 신체·신경 원리와 근거 해설
+  · 3컷(index 2 · ⭐비교표 인포카드): 단편·수동 자극 vs 종목·수련이 주는 복합 발달 자극 비교표(compare_table)로 핵심 차이를 명쾌하게 해설
+  · 4컷(index 3): 해당 종목·수련이 어떤 메커니즘으로 아이 성장·두뇌를 돕는지 원리 중심 설명 (단순 체육관 동작 자랑 금지)
+  · 5컷(index 4): 이 원리가 쌓일 때 실제 아이에게 나타나는 핵심 발달 변화 (반응·집중·자세·자신감 등)
+  · 6컷(index 5): 1부 핵심 공감을 담백하게 짚고, 반드시 '이어지는 2부에서는 ~ 더 깊이 풀어드릴게요' / '다음 2부에서 ~ 자세히 살펴봅니다'처럼 2부 **심화 주제**를 명시해 자연스럽게 넘어가기 (2부 언급 없이 뚝 끊기게 끝내기 금지, '1부였습니다' 같은 딱딱한 발표투 금지)
+- 2부 (1부의 심화 — 성장·발달 메커니즘 심층 해설 & 지도자의 관점):
+  · 1컷(index 0): 1부 핵심 원리를 1문장으로 잇고, 한 단계 더 깊은 심화 질문으로 여는 오프닝 훅
+  · 2컷(index 1): 1부에서 다 못 다룬 두뇌·지능·정서·신체 발달의 심층 연결고리(예: 즉각 판단→충동 조절→학습 집중력·회복탄력성 등)를 학부모가 무릎 탁 칠 수준으로 깊이 해설
+  · 3컷(index 2 · ⭐핵심 기준 인포카드): 부모가 아이 성장·발달을 바라볼 때 꼭 알아둘 핵심 기준 3가지(key_points)를 화면에 띄우며 해설
+  · 4컷(index 3): 흔히 놓치는 오해 vs 아이 성장을 연구하는 지도자가 현장에서 보는 진짜 발달 포인트 (단순 체력 소모와 진짜 발달 자극의 차이)
+  · 5컷(index 4 · ⭐심화 비교 또는 성장 요약 카드): 단기 체력 소모 vs 장기 성장 발달 변화(compare_table) 또는 지도자가 강조하는 발달 3원칙(key_points) 시각화 — **억지 '집에서 1분 홈 루틴'(step_guide)이나 겉핥기 동작 따라하기 카드 금지!**
+  · 6컷(index 5): 1·2부를 관통하는 아이의 성장을 함께 고민하는 지도자의 진정성 있는 마무리 + 학부모 경험·생각을 묻는 자연스러운 댓글 질문 (상업 광고·전화번호·가짜 꿀팁 유도 절대 금지)"""
     elif n_parts == 1:
-        structure_guide = """[1편 완결 약 1분 구성 (6장면 · 52~62초)]
-- 1컷(index 0): 블로그 제목의 핵심 궁금증을 찌르는 강력한 훅
-- 2컷(index 1): 핵심 원리 및 왜 중요한지 구체적 근거 설명
+        structure_guide = f"""[1편 완결 약 {t_int}초 구성 ({scenes_per_part}장면 · {lo_sec}~{hi_sec}초)]
+- 1컷(index 0): 학부모가 바로 멈춰 설 아이 성장·발달 핵심 질문/통찰 훅
+- 2컷(index 1): 핵심 원리 및 왜 아이 성장·두뇌·발달에 중요한지 구체적 근거 해설
 - 3컷(index 2 · ⭐비교/요약 카드): 핵심 비교표(compare_table) 또는 핵심 포인트(key_points) 카드와 함께 해설
-- 4컷(index 3): 성장기 아이와 운동하는 사람에게 주는 실질적 변화
-- 5컷(index 4 · ⭐실전 가이드 카드): 집·일상에서 바로 따라 하는 3단계 루틴(step_guide + illust_prompt_en)
-- 6컷(index 5): 핵심 요약 + 학부모·시청자 경험/질문을 부르는 댓글 유도"""
+- 4컷(index 3): 해당 종목·수련이 아이 성장과 일상에 주는 실질적 발달 변화
+- 5컷(index 4 · ⭐핵심 관점 카드): 부모가 알아둘 아이 성장·발달 핵심 관점 3가지(key_points) — 억지 '집에서 1분 루틴' 금지
+- 6컷(index 5): 지도자의 진정성 있는 핵심 요약 + 학부모 경험·질문을 부르는 댓글 유도"""
     else:
-        structure_guide = f"""[{n_parts}부작 심층 시리즈 구성 (각 {scenes_per_part}장면 · 55~62초)]
-- 블로그 제목의 핵심 주제를 1부(원리·이유) → 중간 부(구체적 변화·사례) → 마지막 부(가정 실천법·체크리스트) 순서로 군더더기 없이 분배하세요.
-- 각 부의 index 2(비교/체크 카드)와 마지막 부의 index 4(step_guide + illust_prompt_en)에 visual_cards를 설계하세요."""
+        structure_guide = f"""[{n_parts}부작 심층 시리즈 구성 (각 {scenes_per_part}장면 · {lo_sec}~{hi_sec}초)]
+- 블로그 제목의 핵심 주제를 1부(아이 성장·발달의 중요성과 핵심 원리) → 중간 부(종목·수련이 두뇌·신체 발달에 주는 심층 효과) → 마지막 부(일상·학습·정서 변화와 부모·지도자의 성장 관점) 순서로 군더더기 없이 분배하세요.
+- 각 부의 index 2와 마지막 부의 index 4에는 `compare_table` 또는 `key_points` 중심의 visual_cards를 설계하세요(억지 '집에서 1분 홈 루틴' 카드 금지)."""
 
-    prompt = f"""당신은 성장기 자녀를 둔 학부모와 생활체육·무도 운동인이 지루해하지 않고 끝까지 시청하며 저장·공유하는 **약 55~60초** 숏폼 쇼츠 전문 호스트/PD입니다.
+    prompt = f"""당신은 아이들의 성장과 두뇌·정서 발달을 깊이 연구하고 현장에서 지도하는 신뢰감 있는 전문 지도자이자, 학부모가 끝까지 시청하며 저장·공유하는 **약 {t_int}초({lo_sec}~{hi_sec}초)** 숏폼 기획자입니다. (블로그 정보성 글의 화자와 100% 동일한 시선과 통일성을 유지하세요.)
 아래 블로그 정보성 글을 바탕으로 {part_desc} 쇼츠 대본과 화면용 인포그래픽 카드 기획안을 JSON으로 작성하세요.
 도장명: {dojo}
 블로그 제목: {title}
@@ -136,28 +238,35 @@ def _call_gemini_blog_parts(
 {structure_guide}
 
 [작성 규칙]
-1. 반드시 [블로그 제목]이 약속한 핵심 주제(예: 성장, 바른 자세, 대련이 주는 신체·두뇌·인성 변화 등)에 정면으로 맞추세요. 제목과 동떨어진 뜬금없는 팁이나 '정말 좋아요/큰 도움이 됩니다' 같은 알맹이 없는 빈말은 금지하고, 왜·어떻게 도움이 되는지 구체적으로 설명하세요.
+1. **아이 성장·발달 중심 & 종목의 실질적 역할 (70:30 황금 비율)**: 체육관 운동·동작 자체에 치우치거나 막연한 운동 홍보로 흐르지 마세요. 대중(학부모)이 진짜 관심 있는 **'아이의 성장·발달(두뇌·지능·집중력·감정조절·자세·성장)이 왜 중요한지' 약 70% + 해당 종목·수련(대련·발차기·낙법·호신술 등)과의 상관관계·실질적 도움 약 30%** 비율로 균형을 맞추세요.
+   - **적정 전문성 수위 & 뇌·지능 심층 해설**: 학부모가 단번에 이해하면서도 전문성을 느끼는 수준(**전두엽·소뇌·실행기능·상황 판단·충동 조절·위기 대처 회로** 등)으로 쉽게 풀어 쓰고, 과도한 의학 논문 전문용어나 영문 약어 남발은 피하세요. 주제에 뇌·두뇌·지능·집중력·반응속도·감정조절이 나오면 "두뇌가 좋아집니다" 같은 겉핥기는 절대 금지하고, 이 원리가 실제 아이의 학습 집중력·문제 해결력·자신감으로 어떻게 이어지는지 구체적으로 설명하세요.
+   - **억지 '집에서 1분 루틴' 및 겉핥기 동작 꿀팁 전면 금지**: 영상으로 동작을 자세히 시범 보일 수 없는데 마치 대단한 동작 꿀팁이나 1분 홈 루틴을 알려주는 척하지 마세요. 블로그 본문 맨 끝에 부록처럼 덧붙은 짧은 홈케어 팁(예: 눈 8자 굴리기 등)이 있더라도 그것을 억지로 2부 메인 주제로 끌어와 본래 주제에서 이탈하지 말고, 오직 블로그 핵심 주제(성장·발달 원리와 종목의 역할)를 1부→2부 심화로 끝까지 깊이 있게 이어가세요.
 2. 반드시 블로그 본문에 있는 정보와 상식 범위 안에서만 작성하고 없는 수치·의학 효능은 지어내지 마세요. (가짜 % 숫자 창작 금지!)
-3. 각 부는 정확히 {scenes_per_part}개 장면(index 0~{scenes_per_part - 1})으로 구성하세요 (총 50~60초 분량).
+3. 각 부는 정확히 {scenes_per_part}개 장면(index 0~{scenes_per_part - 1})으로 구성하세요 (총 {lo_sec}~{hi_sec}초 분량, 약 {t_int}초).
 4. scene_captions는 화면 중앙 하단 요약 자막(16자 이내, 핵심 1단어 *별표* 강조).
-5. scene_narrations는 **지루하고 딱딱한 설명문/논문투("~하는 행위를 넘어", "고도의 신경", "~이끌어내기 어렵습니다", "~하는 것이 중요합니다")를 절대 쓰지 말고**, 옆에서 에너지 넘치게 말 거는 **인기 쇼츠 크리에이터/사범님 구어체**로 작성하세요:
-   - 각 장면은 **88~115자(리듬감 있는 짧은 2~3문장, 6장면 합쳐 530~660자 → 실제 빠른 성우 낭독 기준 약 55~62초 분량)**로 쫀득하게 채우세요.
+5. scene_narrations는 **지루하고 딱딱한 설명문/논문투("~하는 행위를 넘어", "고도의 신경", "~이끌어내기 어렵습니다", "~하는 것이 중요합니다"), 뻔한 AI·백과사전 상투어("단순한 ~가 아닙니다", "~하는 순간입니다", "~하는 과정입니다", "~하는 법을 익힙니다", "~하는 지름길입니다", "극대화", "풀가동", "시각 정보", "신체 반응", "정교하게 연결", "예측 불허", "진짜 실전 편입니다!", "핵심 포인트, 지금 바로 확인해 보세요", "이게 바로 첫 번째 비결입니다!", "의외로 많은 부모님이 놓치시는 부분인데요!", "포착됐습니다"), 어색하거나 가벼운 어미("~먼저예요", "~해요" 도배, 느낌표 남발)를 절대 쓰지 말고**, 아이의 성장과 발달에 진심인 현직 지도자가 학부모에게 신뢰감 있고 담백하게 들려주는 구어체로 작성하세요:
+   - **어미 비중 균형 필수**: `~합니다 / ~됩니다 / ~보세요`(신뢰·핵심 설명 약 55~60%) + `~거든요 / ~잖아요 / ~더라고요` 및 문맥에 자연스러운 `~해요 / ~달라져요 / ~좋아요`(부드러운 현장 공감 약 30~35%) + 짧은 의문문 `~할까요? / ~보셨나요?`(약 10~15%) 비중으로 섞어 쓰세요. 같은 종결 어미(`~니다` 또는 `~요`) 3문장 연속 금지! (어색한 `~먼저예요`, `~비결이에요` 금지)
+   - 현장 일상어 예시: ❌ "상대의 눈빛과 발을 읽고 즉각 반응합니다. 시각 정보와 신체 반응이 정교하게 연결됩니다." → ✅ "상대 움직임을 보고 0.5초 안에 판단해야 하거든요. 이때 아이 뇌에서 판단을 맡는 전두엽이 크게 깨어납니다."
+   - 각 장면은 **공백 포함 {per_min}~{per_max}자(1~2문장)**로 간결하게 채워 전체 영상이 약 {t_int}초 내외로 끝나게 맞추되, **성우 강약·리듬감**이 살도록 `[짧은 핵심 한마디 8~16자]` + `[구체적 이유·원리 20~36자]`로 길고 짧은 문장을 교차 배치하세요.
+   - 도입이나 전환 컷에 짧은 의문문("왜 책상 앞에만 앉아선 안 될까요?")이나 대비 문장을 넣어 성우 억양의 강약·높낮이가 자연스럽게 살도록 하세요.
+   - 영상 길이를 '1분 만에 알려드릴게요', '딱 1분 안에'처럼 잘못 말하지 마세요(이번 영상 목표 길이는 약 {t_int}초입니다).
    - "'~하는 1부였습니다', '이상 1부였습니다', '1부를 마칩니다', '2부였습니다' 같은 딱딱한 발표투·보고서식 마무리 절대 금지!"
-   - 1컷(index 0)은 호기심을 확 끄는 질문·반전 훅으로 시작하세요(예: "우리 아이 대련, 그냥 힘겨루기라고 보셨나요? 알고 보면 두뇌가 풀가동되는 순간입니다!").
-   - 장면 중간에 "진짜 핵심은 바로 여기입니다!", "딱 1분만 같이 해볼까요?", "의외로 많은 부모님이 놓치시는 부분인데요!" 같은 생동감 있는 추임새와 물음표(?)/느낌표(!)를 자연스럽게 섞으세요.
+   - 느낌표는 꼭 강조할 1~2곳 이하로 절제해 쓰세요.
    - 문장 중간 호흡이 바뀌는 절에만 쉼표(,)를 쓰고, **각 장면 대본의 맨 끝은 반드시 마침표(.), 느낌표(!), 물음표(?) 중 하나로 완결하세요. 장면 끝을 쉼표(,)로 끝내면 성우 억양이 올라가며 어색해지므로 절대 금지!**
    - 대본에 '*' 기호를 넣지 마세요.
 6. visual_cards 규칙 (도장 사진이 있어도 학부모 이해·저장을 돕기 위해 편당 1~2장 필수 생성!):
-   - `kind`: `"compare_table"` (비교표: `left_title`, `left_items` 2~3개, `right_title`, `right_items` 2~3개) / `"key_points"` (핵심 체크리스트: `items` 3개) / `"step_guide"` (3단계 실천 가이드: `items` 3개 + 해당 동작을 묘사하는 글자 없는 영문 일러스트 프롬프트 `illust_prompt_en`)
-   - 카드 안의 모든 텍스트는 한눈에 읽히도록 간결하게(각 항목 18~28자 이내) 쓰세요.
-7. 마지막 부가 아닌 편(1부 등)의 ending_cta는 다음 부의 구체적 내용을 예고하세요(예: "2부에서 효과 2배 높이는 실전 루틴 공개!"). 마지막 부는 학부모·시청자 질문 유도 1줄(예: "우리 아이 운동 고민, 댓글로 남겨주세요!").
+   - `kind`: **`"compare_table"`** (발달·변화 비교표: `left_title`, `left_items` 2~3개, `right_title`, `right_items` 2~3개) / **`"key_points"`** (부모·지도자 핵심 발달 기준: `items` 3개)를 기본으로 사용하세요. (`"step_guide"`는 본문 핵심 자체가 명확한 단계별 가이드일 때만 선택 사용하며, 억지 '1분 홈 루틴' 카드는 절대 만들지 마세요.)
+   - 카드 안의 모든 텍스트는 큰 글씨로 시원하게 읽히도록 **각 항목 14~22자 이내**로 핵심 정보만 간결하고 굵직하게 쓰세요.
+7. 마지막 부가 아닌 편(1부 등)의 ending_cta는 다음 부의 **심화 내용**을 예고하세요(예: "2부에서 아이 집중력·일상 변화까지 심화 해설!"). 마지막 부는 학부모·시청자 생각/경험을 묻는 자연스러운 질문 1줄(예: "우리 아이 성장 고민, 댓글로 나눠주세요!").
 8. title 끝에는 반드시 '#Shorts'를 붙이세요.
+9. 2부작 이상 시리즈일 때는 1부와 2부 썸네일이 한눈에 이어지는 시리즈로 보이도록 **반드시 이번 블로그 제목의 핵심 주제로만** 공통 짧은 시리즈 제목 `"series_short_title"`(8~14자)을 모든 편에 동일하게 넣고(다른 주제 예시 복사 절대 금지!), 2부 이상의 hook_text/thumbnail_title에도 시리즈 연관성과 '2부'가 자연스럽게 드러나게 쓰세요.
 
 순수 JSON만 출력:
 {{
   "parts": [
     {{
       "part_number": 1,
+      "series_short_title": "이번 글 핵심 주제의 공통 짧은 시리즈명(8~14자)",
       "hook_text": "18자 이내 상단 훅",
       "thumbnail_title": "커버 *핵심* 문구",
       "scene_captions": ["자막1", "자막2", "자막3", "자막4", "자막5", "자막6"],
@@ -205,17 +314,34 @@ def _call_gemini_blog_parts(
         if not candidates:
             raise RuntimeError("Gemini returned empty candidates.")
         cand = (candidates[0].get("content") or {}).get("parts") or []
-        raw = str((cand[0] if cand else {}).get("text") or "").strip()
+        non_thought = [
+            str(p.get("text") or "")
+            for p in cand
+            if isinstance(p, dict) and not p.get("thought") and p.get("text")
+        ]
+        all_txt = [str(p.get("text") or "") for p in cand if isinstance(p, dict) and p.get("text")]
+        raw = "\n".join(non_thought or all_txt).strip()
+        if not raw:
+            return None
         parsed = json.loads(_strip_json_fences(raw))
         parts = parsed.get("parts") if isinstance(parsed, dict) else None
         if isinstance(parts, list) and parts:
-            return [p for p in parts[:n_parts] if isinstance(p, dict)]
+            valid_parts = [p for p in parts[:n_parts] if isinstance(p, dict)]
+            if valid_parts:
+                valid_parts.sort(key=lambda p: int(p.get("part_number") or 0))
+                return valid_parts
     except Exception as ex:
         print(f"[Step 2] [BlogToShorts] Gemini 블로그 요약 실패(오프라인 분할 폴백): {ex}")
     return None
 
 
-def _split_body_for_fallback(title: str, body: str, n_parts: int, scenes_per_part: int) -> List[Dict[str, Any]]:
+def _split_body_for_fallback(
+    title: str,
+    body: str,
+    n_parts: int,
+    scenes_per_part: int,
+    target_duration_sec: float = 40.0,
+) -> List[Dict[str, Any]]:
     cleaned = _clean_blog_text(body)
     raw_sentences = [
         s.strip()
@@ -226,19 +352,22 @@ def _split_body_for_fallback(title: str, body: str, n_parts: int, scenes_per_par
     if not raw_sentences:
         raw_sentences = [f"{clean_title}의 핵심 원리와 실천 포인트를 알아봅니다."]
 
-    # Pair adjacent sentences into fuller 2-sentence voiceover blocks so retention runs ~50-55s per episode
+    t_sec = max(20.0, min(75.0, float(target_duration_sec or 40.0)))
+    max_chars = max(36, int(round(((t_sec - 2.5) * 9.2) / max(1, scenes_per_part))))
+    pair_thresh = int(max_chars * 0.62)
+
     paired_blocks: List[str] = []
     idx_s = 0
     while idx_s < len(raw_sentences):
         first = _normalize_narration_sentence(raw_sentences[idx_s])
-        if idx_s + 1 < len(raw_sentences) and len(first) < 88:
+        if idx_s + 1 < len(raw_sentences) and len(first) < pair_thresh:
             second = _normalize_narration_sentence(raw_sentences[idx_s + 1])
             combined = f"{first} {second}".strip()
-            if len(combined) <= 145:
+            if len(combined) <= max_chars:
                 paired_blocks.append(combined)
                 idx_s += 2
                 continue
-        paired_blocks.append(first[:145])
+        paired_blocks.append(_offline_tighten_text(first, max_chars))
         idx_s += 1
 
     total_needed = n_parts * scenes_per_part
@@ -257,22 +386,28 @@ def _split_body_for_fallback(title: str, body: str, n_parts: int, scenes_per_par
         captions: List[str] = []
         narrations: List[str] = []
         for s_idx, block in enumerate(slice_blocks):
-            short_cap = re.sub(r"[^가-힣0-9A-Za-z\s]", "", block).strip()[:15] or f"핵심 *포인트 {s_idx + 1}*"
+            clean_block = re.sub(r"[^가-힣0-9A-Za-z\s]", "", block).strip()
+            short_cap = _clean_short_caption(clean_block, max_chars=15) or f"핵심 *포인트 {s_idx + 1}*"
             captions.append(short_cap)
-            narrations.append(_normalize_narration_sentence(block)[:145])
+            tight_nar = _offline_tighten_text(
+                clean_mismatched_duration_phrases(_normalize_narration_sentence(block), t_sec),
+                max_chars,
+            )
+            narrations.append(_normalize_narration_sentence(tight_nar))
 
         is_last = part_num == n_parts
         ending_cta = (
-            "우리 아이 운동·성장 궁금한 점 댓글 주세요!"
+            "우리 아이 성장 고민, 댓글로 나눠주세요!"
             if is_last
-            else f"{part_num + 1}부에서 핵심 실천법이 이어집니다!"
+            else f"{part_num + 1}부에서 더 깊은 성장 원리가 이어집니다!"
         )
         ep_tag = f" ({part_num}/{n_parts}부)" if n_parts > 1 else ""
+        safe_title = clean_title.replace("*", "").strip()
         parts_data.append(
             {
                 "part_number": part_num,
-                "hook_text": f"{clean_title[:14]}{f' {part_num}부' if n_parts > 1 else ''}".strip(),
-                "thumbnail_title": f"*{clean_title[:14]}*{ep_tag}".strip(),
+                "hook_text": _trim_balanced_text(f"{safe_title[:14]}{f' {part_num}부' if n_parts > 1 else ''}", 22),
+                "thumbnail_title": f"*{safe_title[:14]}*{ep_tag}".strip(),
                 "scene_captions": captions,
                 "scene_narrations": narrations,
                 "ending_cta": ending_cta[:28],
@@ -315,9 +450,9 @@ def _build_default_visual_cards_for_part(
     ]
     if len(pts) < 3:
         pts = [
-            "핵심 원리를 알고 바르게 움직이기",
-            "과한 힘은 빼고 호흡과 중심 유지",
-            "집에서 하루 1분씩 꾸준히 반복하기",
+            "아이 성장·발달의 핵심 원리 이해",
+            "종목 수련이 주는 두뇌·신체 자극",
+            "꾸준한 경험으로 쌓이는 일상 변화",
         ]
 
     if n_parts == 1:
@@ -325,20 +460,19 @@ def _build_default_visual_cards_for_part(
             {
                 "scene_index": 2,
                 "kind": "compare_table",
-                "kicker": "핵심 원리 비교",
+                "kicker": "핵심 발달 비교",
                 "title": clean_title,
-                "left_title": "무작정 따라 하기",
-                "left_items": ["정해진 동작만 기계적 반복", "자세 흐트러짐 체크 부족"],
-                "right_title": "원리 기반 바른 수련",
+                "left_title": "단편적 반복 자극",
+                "left_items": ["기계적 반복 위주의 활동", "사고·감정 조절 자극 부족"],
+                "right_title": "성장·발달 맞춤 수련",
                 "right_items": pts[:2],
             },
             {
                 "scene_index": 4,
-                "kind": "step_guide",
-                "kicker": "1분 실천 가이드",
-                "title": "오늘 밤 집에서 바로 따라 해요",
+                "kind": "key_points",
+                "kicker": "성장·발달 핵심 포인트",
+                "title": "부모가 알아둘 3가지 관점",
                 "items": pts[:3],
-                "illust_prompt_en": "",
             },
         ]
 
@@ -347,33 +481,37 @@ def _build_default_visual_cards_for_part(
             {
                 "scene_index": 2,
                 "kind": "compare_table",
-                "kicker": "핵심 효과 비교",
+                "kicker": "핵심 발달 비교",
                 "title": f"{clean_title}",
-                "left_title": "단순 반복 운동",
-                "left_items": ["예측 가능한 패턴 위주", "체력 소모 중심의 자극"],
-                "right_title": "감각 깨우는 맞춤 수련",
+                "left_title": "단순 체력 소모",
+                "left_items": ["예측 가능한 반복 패턴 위주", "두뇌·감각 자극 연결 부족"],
+                "right_title": "두뇌·신체 복합 자극",
                 "right_items": pts[:2],
             }
         ]
 
+    deep_items = [
+        re.sub(r"[\*]+", "", str(x or "")).strip()[:28]
+        for x in (narrations[3:6] if len(narrations) >= 5 else pts)
+        if str(x or "").strip()
+    ][:2] or pts[:2]
     return [
         {
             "scene_index": 2,
             "kind": "key_points",
-            "kicker": "실전 체크리스트",
-            "title": "효과 2배 높이는 3가지 기준",
+            "kicker": "심화 발달 포인트",
+            "title": "아이 성장·발달 핵심 기준 3가지",
             "items": pts[:3],
         },
         {
             "scene_index": 4,
-            "kind": "step_guide",
-            "kicker": "오늘 밤 1분 홈 루틴",
-            "title": "집에서 부모와 함께 따라 하기",
-            "items": [
-                re.sub(r"[\*]+", "", str(x or "")).strip()[:28]
-                for x in (narrations[3:6] if len(narrations) >= 5 else pts)
-            ][:3],
-            "illust_prompt_en": "",
+            "kind": "compare_table",
+            "kicker": "단기 vs 장기 변화",
+            "title": "단순 운동 vs 진짜 성장 발달",
+            "left_title": "단순 땀 빼기 운동",
+            "left_items": ["기계적 동작 반복 위주", "사고·감정 조절 자극 부족"],
+            "right_title": "성장을 보는 맞춤 수련",
+            "right_items": deep_items,
         },
     ]
 
@@ -391,9 +529,15 @@ def plan_blog_to_shorts(
     shared_illustration_path: str = "",
     visual_budget_path: Optional[str] = None,
     auto_privacy_blur: bool = True,
+    target_duration_sec: float = 40.0,
 ) -> Dict[str, Any]:
-    """Convert an informative blog post + matching dojo photos into 1..max_parts ~1-minute Shorts storyboards."""
-    rec_parts, reason = estimate_blog_parts(title, body)
+    """Convert an informative blog post + matching dojo photos into 1..max_parts ~40s Shorts storyboards."""
+    eff_target = (
+        max(20.0, min(75.0, float(target_duration_sec)))
+        if (target_duration_sec is not None and float(target_duration_sec) > 0.0)
+        else 40.0
+    )
+    rec_parts, reason = estimate_blog_parts(title, body, target_duration_sec=eff_target)
     n_parts = max(1, min(int(max_parts or 2), rec_parts))
     scenes_per_part = 6
 
@@ -428,14 +572,32 @@ def plan_blog_to_shorts(
     dojo = (dojang_name or outro_cfg.dojang_name or "라이온 체육관").strip()
 
     ai_parts = (
-        _call_gemini_blog_parts(title, body, n_parts, scenes_per_part, dojo)
+        _call_gemini_blog_parts(title, body, n_parts, scenes_per_part, dojo, target_duration_sec=eff_target)
         if use_ai
         else None
     )
-    parts_payload = ai_parts or _split_body_for_fallback(title, body, n_parts, scenes_per_part)
+    parts_payload = ai_parts or _split_body_for_fallback(
+        title, body, n_parts, scenes_per_part, target_duration_sec=eff_target
+    )
     n_parts = len(parts_payload)
 
     series_title = (title or "도장 정보 브리핑").strip()[:36]
+    canonical_series_name = ""
+    if n_parts > 1:
+        source_blob = f"{title or ''} {body or ''}"
+        for p_item in parts_payload:
+            cand_short = str(p_item.get("series_short_title") or "").strip()
+            cand_short = re.sub(r"\s*[\(\[]?\d+\s*(?:/\s*\d+\s*)?부[\)\]]?\s*$", "", cand_short).strip(" ·:-")
+            if not cand_short:
+                continue
+            if "공통 짧은 시리즈" in cand_short or "시리즈명(" in cand_short:
+                continue
+            if cand_short == "대련이 뇌를 깨운다" and "대련" not in source_blob:
+                continue
+            canonical_series_name = cand_short[:18]
+            break
+        if not canonical_series_name:
+            canonical_series_name = series_title
     theme = "series" if n_parts > 1 else "kids"
 
     storyboards: List[ShortsStoryboard] = []
@@ -445,9 +607,17 @@ def plan_blog_to_shorts(
     for p_idx, p_data in enumerate(parts_payload):
         part_num = p_idx + 1
         raw_caps = p_data.get("scene_captions")
-        captions = [str(c) for c in raw_caps] if isinstance(raw_caps, list) else ([str(raw_caps)] if isinstance(raw_caps, str) and raw_caps.strip() else [])
+        captions = (
+            [str(c).strip() if c is not None else "" for c in raw_caps]
+            if isinstance(raw_caps, list)
+            else ([str(raw_caps).strip()] if isinstance(raw_caps, str) and raw_caps.strip() else [])
+        )
         raw_narrs = p_data.get("scene_narrations")
-        narrations = [str(n) for n in raw_narrs] if isinstance(raw_narrs, list) else ([str(raw_narrs)] if isinstance(raw_narrs, str) and raw_narrs.strip() else [])
+        narrations = (
+            [str(n).strip() if n is not None else "" for n in raw_narrs]
+            if isinstance(raw_narrs, list)
+            else ([str(raw_narrs).strip()] if isinstance(raw_narrs, str) and raw_narrs.strip() else [])
+        )
 
         card_map: Dict[int, str] = {}
         if include_visual_cards:
@@ -459,14 +629,10 @@ def plan_blog_to_shorts(
                         specs.append(c)
             if not specs:
                 specs = _build_default_visual_cards_for_part(p_idx, n_parts, series_title, captions, narrations)
-            elif p_idx == n_parts - 1 and not any(str(s.get("kind") or "").lower() == "step_guide" for s in specs):
-                fallback_last = _build_default_visual_cards_for_part(p_idx, n_parts, series_title, captions, narrations)
-                step_spec = next((s for s in fallback_last if s.get("kind") == "step_guide"), None)
-                if step_spec and len(specs) < 2:
-                    specs.append(step_spec)
 
+            image_backdrops = [p for p in resolved_media if detect_media_type(p) == "image" and os.path.isfile(p)]
             seen_slots: set[int] = set()
-            for spec in specs[:2]:
+            for spec_i, spec in enumerate(specs[:2]):
                 raw_val = spec.get("scene_index", 2)
                 try:
                     raw_idx = int(float(raw_val)) if raw_val not in (None, "") else 2
@@ -481,12 +647,18 @@ def plan_blog_to_shorts(
                 seen_slots.add(s_idx)
 
                 can_use_ai_here = bool(allow_ai_illustration and not used_ai_illust_path)
+                backdrop_photo = (
+                    image_backdrops[(p_idx + spec_i) % len(image_backdrops)]
+                    if image_backdrops
+                    else ""
+                )
                 card_path, generated_illust = materialize_visual_card(
                     spec=spec,
                     shared_illustration_path=used_ai_illust_path,
                     allow_ai_illustration=can_use_ai_here,
                     topic=series_title,
                     budget_path=visual_budget_path,
+                    backdrop_image_path=backdrop_photo,
                 )
                 if generated_illust and not used_ai_illust_path:
                     used_ai_illust_path = generated_illust
@@ -494,10 +666,16 @@ def plan_blog_to_shorts(
                     card_map[s_idx] = card_path
 
         scenes: List[SceneItem] = []
+        base_scene_dur = round(
+            max(2.5, min(9.5, (eff_target + max(0, scenes_per_part - 1) * 0.22) / float(max(1, scenes_per_part)))),
+            1,
+        )
         for s_idx in range(scenes_per_part):
-            cap = str(captions[s_idx] if s_idx < len(captions) else f"핵심 *포인트 {s_idx + 1}*")[:24]
-            raw_narr = str(narrations[s_idx] if s_idx < len(narrations) else cap.replace("*", ""))
-            narr = _normalize_narration_sentence(raw_narr)
+            raw_cap_i = captions[s_idx] if s_idx < len(captions) else ""
+            cap = _trim_balanced_text(raw_cap_i or f"핵심 *포인트 {s_idx + 1}*", 24) or f"핵심 *포인트 {s_idx + 1}*"
+            raw_narr_i = narrations[s_idx] if s_idx < len(narrations) else ""
+            raw_narr = raw_narr_i or cap.replace("*", "")
+            narr = _normalize_narration_sentence(clean_mismatched_duration_phrases(raw_narr, eff_target))
 
             if s_idx in card_map:
                 mpath = card_map[s_idx]
@@ -515,7 +693,7 @@ def plan_blog_to_shorts(
                 SceneItem(
                     media_path=mpath,
                     media_type=mtype,
-                    duration=9.5,
+                    duration=base_scene_dur,
                     start_sec=0.0,
                     caption=cap,
                     narration=narr,
@@ -540,17 +718,18 @@ def plan_blog_to_shorts(
         if not ep_tags:
             ep_tags = ["어린이성장", "합기도", "쇼츠"]
 
+        effective_series_name = canonical_series_name if n_parts > 1 else ""
         sb = ShortsStoryboard(
             mode="auto",
             theme=theme,
             voice_style=voice_style,
-            series_name=series_title if n_parts > 1 else "",
+            series_name=effective_series_name,
             episode_number=part_num if n_parts > 1 else 0,
             total_episodes=n_parts if n_parts > 1 else 0,
-            episode_summary=f"{series_title} {part_num}/{n_parts}부" if n_parts > 1 else series_title,
-            hook_text=str(p_data.get("hook_text") or series_title)[:22],
-            thumbnail_title=str(p_data.get("thumbnail_title") or series_title)[:30],
-            ending_cta=str(p_data.get("ending_cta") or "궁금한 점은 댓글로 물어보세요!")[:30],
+            episode_summary=f"{effective_series_name} {part_num}/{n_parts}부" if n_parts > 1 else series_title,
+            hook_text=_trim_balanced_text(str(p_data.get("hook_text") or series_title), 22),
+            thumbnail_title=_trim_balanced_text(str(p_data.get("thumbnail_title") or series_title), 30),
+            ending_cta=_trim_balanced_text(str(p_data.get("ending_cta") or "궁금한 점은 댓글로 물어보세요!"), 30),
             title=str(p_data.get("title") or f"{series_title} #Shorts"),
             description=str(p_data.get("description") or series_title),
             hashtags=ep_tags,
@@ -559,16 +738,37 @@ def plan_blog_to_shorts(
             bgm_volume=0.24,
             scenes=scenes,
             outro=OutroConfig.from_dict(outro_cfg.to_dict()),
-            render=RenderConfig(show_progress_bar=False, sync_narration_subtitles=True),
+            render=RenderConfig(
+                show_progress_bar=False,
+                sync_narration_subtitles=True,
+                target_duration_sec=round(eff_target, 1),
+            ),
         )
         if "#shorts" not in sb.title.lower():
             sb.title = f"{sb.title} #Shorts"
+        if use_ai and bool(ai_parts):
+            _, est_sec = estimate_storyboard_duration(sb)
+            if est_sec > eff_target + 7.5:
+                compress_storyboard_to_target_duration(
+                    sb,
+                    target_sec=eff_target,
+                    speech_speed="normal",
+                    use_ai=True,
+                )
+        if sb.scenes and n_parts > 1 and part_num < n_parts:
+            sb.scenes[-1].narration = ensure_ending_continuity(
+                sb.scenes[-1].narration,
+                sb,
+                target_sec=eff_target,
+            )
+        elif sb.scenes and n_parts == 1:
+            sb.scenes[-1].narration = re.sub(r"이어지는\s*2부에서[^.!?]*[.!?]?", "", sb.scenes[-1].narration).strip() or sb.scenes[-1].narration
         storyboards.append(sb)
 
     return {
         "recommended_parts": n_parts,
         "reason": reason,
-        "series_name": series_title,
+        "series_name": canonical_series_name if n_parts > 1 else series_title,
         "storyboards": storyboards,
         "matched_media": resolved_media,
     }
@@ -579,28 +779,39 @@ def _get_draft_queue_path() -> str:
 
 
 def load_draft_queue(queue_path: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Load persisted Shorts approval draft items thread-safely."""
+    """Load persisted Shorts approval draft items thread-safely and cross-process-safely."""
     path = os.path.abspath(queue_path) if queue_path else _get_draft_queue_path()
     with _DRAFT_LOCK:
         if not os.path.isfile(path):
             return []
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return [d for d in data if isinstance(d, dict)] if isinstance(data, list) else []
-        except Exception:
-            return []
+        with _cross_process_lock(path):
+            if not os.path.isfile(path):
+                return []
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return [d for d in data if isinstance(d, dict)] if isinstance(data, list) else []
+            except Exception:
+                return []
 
 
 def save_draft_queue(items: List[Dict[str, Any]], queue_path: Optional[str] = None) -> None:
     """Atomically persist Shorts approval draft queue (newest entries kept at head [:100])."""
     path = os.path.abspath(queue_path) if queue_path else _get_draft_queue_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with _DRAFT_LOCK:
+    with _DRAFT_LOCK, _cross_process_lock(path):
         tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(items[:100], f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(items[:100], f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def enqueue_shorts_draft(
@@ -609,6 +820,7 @@ def enqueue_shorts_draft(
     output_mp4: str = "",
     thumbnail_path: str = "",
     queue_path: Optional[str] = None,
+    extra_fields: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Save a generated Shorts draft into the approval queue waiting for user confirmation."""
     draft_id = f"draft_{int(time.time())}_{secrets.token_hex(3)}"
@@ -628,6 +840,10 @@ def enqueue_shorts_draft(
         "publish_results": {},
         "last_error": "",
     }
+    if isinstance(extra_fields, dict):
+        for ek, ev in extra_fields.items():
+            if ek not in entry:
+                entry[ek] = ev
     with _DRAFT_LOCK:
         items = load_draft_queue(queue_path=queue_path)
         items.insert(0, entry)
@@ -641,57 +857,137 @@ def approve_and_publish_draft(
     youtube_privacy: str = "unlisted",
     queue_path: Optional[str] = None,
     config_path: Optional[str] = None,
+    on_progress: Optional[Callable[[int, int, str], None]] = None,
+    already_claimed: bool = False,
+    history_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Render MP4 if missing, publish approved draft to selected SNS platforms, and update queue status."""
-    items = load_draft_queue(queue_path=queue_path)
-    target = next((it for it in items if it.get("draft_id") == draft_id), None)
-    if target is None:
-        raise ValueError(f"승인 대기 초안을 찾을 수 없습니다: {draft_id}")
-
-    sb = ShortsStoryboard.from_dict(target.get("storyboard") or {})
-    mp4_path = str(target.get("output_mp4") or "").strip()
-    thumb_path = str(target.get("thumbnail_path") or "").strip()
-    if not mp4_path or not os.path.isfile(mp4_path):
-        out_dir = os.path.join(get_app_data_dir(), "sns_outputs")
-        os.makedirs(out_dir, exist_ok=True)
-        mp4_path = os.path.join(out_dir, f"{draft_id}.mp4")
-        mp4_path = render_storyboard(sb, mp4_path)
-        thumb_cand = f"{os.path.splitext(mp4_path)[0]}_thumb.jpg"
-        if os.path.isfile(thumb_cand):
-            thumb_path = thumb_cand
+    eff_qpath = os.path.abspath(queue_path) if queue_path else _get_draft_queue_path()
 
     def _commit_draft_fields(fields: Dict[str, Any]) -> None:
-        with _DRAFT_LOCK:
+        with _DRAFT_LOCK, _cross_process_lock(eff_qpath):
             latest = load_draft_queue(queue_path=queue_path)
             latest_target = next((it for it in latest if it.get("draft_id") == draft_id), None)
             if latest_target is not None:
                 latest_target.update(fields)
                 save_draft_queue(latest, queue_path=queue_path)
 
+    with _DRAFT_LOCK, _cross_process_lock(eff_qpath):
+        items = load_draft_queue(queue_path=queue_path)
+        target_live = next((it for it in items if it.get("draft_id") == draft_id), None)
+        if target_live is None:
+            raise ValueError(f"승인 대기 초안을 찾을 수 없습니다: {draft_id}")
+        cur_status = str(target_live.get("status") or "")
+        if not already_claimed:
+            if cur_status == "publishing":
+                raise RuntimeError("이미 업로드가 진행 중인 초안입니다. 중복 방지를 위해 잠시 기다려 주세요.")
+            if cur_status == "published":
+                raise RuntimeError("이미 업로드가 완료된 초안입니다.")
+            target_live["status"] = "publishing"
+            target_live["publishing_started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            save_draft_queue(items, queue_path=queue_path)
+        target = dict(target_live)
+
+    sb = ShortsStoryboard.from_dict(target.get("storyboard") or {})
+    mp4_path = str(target.get("output_mp4") or "").strip()
+    thumb_path = str(target.get("thumbnail_path") or "").strip()
+    rendered_bgm = str(target.get("rendered_bgm_path") or "").strip()
+
     try:
-        pub_res = publish_video_to_platforms(
-            video_path=mp4_path,
-            platforms=platforms,
-            title=sb.title or target.get("title") or "라이온 숏츠 #Shorts",
-            description=sb.description,
-            hashtags=sb.hashtags,
-            thumbnail_path=thumb_path,
-            youtube_privacy=youtube_privacy,
-            config_path=config_path,
+        if not mp4_path or not os.path.isfile(mp4_path):
+            if callable(on_progress):
+                try:
+                    on_progress(0, max(1, len(platforms or [])), "🎬 완성 영상이 없어 먼저 렌더링 중...")
+                except Exception:
+                    pass
+            out_dir = os.path.join(get_app_data_dir(), "sns_outputs")
+            os.makedirs(out_dir, exist_ok=True)
+            from modules.sns.storage_cleanup import build_readable_output_filename
+
+            mp4_path = os.path.join(out_dir, build_readable_output_filename(sb, draft_id=draft_id))
+            mp4_path = render_storyboard(sb, mp4_path)
+            rendered_bgm = str(sb.bgm_path or "").strip()
+            thumb_cand = f"{os.path.splitext(mp4_path)[0]}_thumb.jpg"
+            if os.path.isfile(thumb_cand):
+                thumb_path = thumb_cand
+
+        eff_bgm_path = (
+            rendered_bgm
+            if (rendered_bgm and str(sb.bgm_path or "").strip().lower() in ("", "auto"))
+            else str(sb.bgm_path or "").strip()
         )
+        pub_kwargs: Dict[str, Any] = {
+            "video_path": mp4_path,
+            "platforms": platforms,
+            "title": sb.title or target.get("title") or "라이온 숏츠 #Shorts",
+            "description": sb.description,
+            "hashtags": sb.hashtags,
+            "thumbnail_path": thumb_path,
+            "youtube_privacy": youtube_privacy,
+            "config_path": config_path,
+            "draft_id": draft_id,
+            "bgm_path": eff_bgm_path,
+        }
+        if on_progress is not None:
+            pub_kwargs["on_progress"] = on_progress
+        if history_path:
+            pub_kwargs["history_path"] = history_path
+        elif queue_path and config_path is None:
+            pub_kwargs["history_path"] = os.path.join(
+                os.path.dirname(os.path.abspath(queue_path)),
+                "sns_upload_history.json",
+            )
+        pub_res = publish_video_to_platforms(**pub_kwargs)
+        req_plats = [str(p).strip().lower() for p in (platforms or ()) if str(p).strip()]
+        prev_succ = [str(p).strip().lower() for p in (target.get("succeeded_platforms") or []) if str(p).strip()]
+        now_succ = [str(p).strip().lower() for p in (pub_res.get("succeeded") or []) if str(p).strip()]
+        now_fail = [str(p).strip().lower() for p in (pub_res.get("failed") or []) if str(p).strip()]
+        merged_succ = sorted(set(prev_succ) | set(now_succ))
+        rem_plats = [p for p in (now_fail or req_plats) if p not in set(merged_succ)]
+
         updates: Dict[str, Any] = {
             "output_mp4": mp4_path,
             "thumbnail_path": thumb_path,
+            "rendered_bgm_path": eff_bgm_path,
             "publish_results": pub_res,
+            "succeeded_platforms": merged_succ,
+            "remaining_platforms": rem_plats,
         }
-        if pub_res.get("succeeded"):
+        if pub_res.get("succeeded") and not pub_res.get("failed"):
             updates["status"] = "published"
             updates["published_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            updates["last_error"] = "; ".join(pub_res.get("failure_msgs") or [])
+            updates["remaining_platforms"] = []
+            updates["last_error"] = ""
+        elif (pub_res.get("succeeded") or prev_succ) and rem_plats:
+            updates["status"] = "partial_failed"
+            updates["last_error"] = "; ".join(pub_res.get("failure_msgs") or ["일부 플랫폼 업로드 실패"])
         else:
             updates["status"] = "failed"
             updates["last_error"] = "; ".join(pub_res.get("failure_msgs") or ["업로드 실패"])
         _commit_draft_fields(updates)
+        if bool(pub_res.get("succeeded")) and not bool(pub_res.get("failed")):
+            try:
+                remove_managed_output_artifacts(
+                    mp4_path=mp4_path,
+                    thumb_path=thumb_path,
+                    draft_id=draft_id,
+                    queue_path=queue_path,
+                )
+                clear_fields: Dict[str, Any] = {}
+                if not mp4_path or not os.path.isfile(mp4_path):
+                    clear_fields["output_mp4"] = ""
+                if not thumb_path or not os.path.isfile(thumb_path):
+                    clear_fields["thumbnail_path"] = ""
+                if clear_fields:
+                    _commit_draft_fields(clear_fields)
+            except Exception:
+                pass
+            try:
+                from modules.sns.reel_drive_watcher import cleanup_completed_drive_reel_sources
+
+                cleanup_completed_drive_reel_sources(queue_path=queue_path)
+            except Exception:
+                pass
         if queue_path is None and pub_res.get("succeeded"):
             try:
                 from modules.sns.storage_cleanup import cleanup_sns_storage
@@ -701,12 +997,19 @@ def approve_and_publish_draft(
                 pass
         return pub_res
     except Exception as exc:
-        _commit_draft_fields({
+        prev_succ_err = [str(p).strip().lower() for p in (target.get("succeeded_platforms") or []) if str(p).strip()]
+        prev_rem_err = [str(p).strip().lower() for p in (target.get("remaining_platforms") or []) if str(p).strip()]
+        err_updates: Dict[str, Any] = {
             "output_mp4": mp4_path,
             "thumbnail_path": thumb_path,
-            "status": "failed",
+            "status": "partial_failed" if (prev_succ_err and prev_rem_err) else "failed",
             "last_error": str(exc),
-        })
+        }
+        if prev_succ_err:
+            err_updates["succeeded_platforms"] = prev_succ_err
+        if prev_rem_err:
+            err_updates["remaining_platforms"] = prev_rem_err
+        _commit_draft_fields(err_updates)
         raise
 
 
@@ -717,9 +1020,11 @@ def update_draft_storyboard(
     thumbnail_path: str = "",
     clear_stale_mp4: bool = True,
     queue_path: Optional[str] = None,
+    rendered_bgm_path: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Persist edits made in the custom editor back to a queued draft entry."""
-    with _DRAFT_LOCK:
+    eff_qpath = os.path.abspath(queue_path) if queue_path else _get_draft_queue_path()
+    with _DRAFT_LOCK, _cross_process_lock(eff_qpath):
         items = load_draft_queue(queue_path=queue_path)
         target = next((it for it in items if it.get("draft_id") == draft_id), None)
         if target is None:
@@ -731,19 +1036,40 @@ def update_draft_storyboard(
         target["episode_number"] = storyboard.episode_number
         target["total_episodes"] = storyboard.total_episodes
 
+        prev_mp4 = str(target.get("output_mp4") or "").strip()
+        prev_thumb = str(target.get("thumbnail_path") or "").strip()
         clean_mp4 = str(output_mp4 or "").strip()
+        removed_stale = False
         if clean_mp4:
             target["output_mp4"] = clean_mp4
         elif clear_stale_mp4:
             target["output_mp4"] = ""
             target["preview_storage_path"] = ""
+            target["rendered_bgm_path"] = ""
+            removed_stale = True
 
         clean_thumb = str(thumbnail_path or "").strip()
         if clean_thumb:
             target["thumbnail_path"] = clean_thumb
+        elif removed_stale:
+            target["thumbnail_path"] = ""
+
+        clean_bgm = str(rendered_bgm_path or "").strip()
+        if clean_bgm:
+            target["rendered_bgm_path"] = clean_bgm
 
         save_draft_queue(items, queue_path=queue_path)
-        return target
+    if removed_stale:
+        try:
+            remove_managed_output_artifacts(
+                mp4_path=prev_mp4,
+                thumb_path=prev_thumb,
+                draft_id=draft_id,
+                queue_path=queue_path,
+            )
+        except Exception:
+            pass
+    return target
 
 
 def update_draft_preview_info(
@@ -770,13 +1096,28 @@ def update_draft_preview_info(
 
 
 def dismiss_draft(draft_id: str, queue_path: Optional[str] = None) -> bool:
-    """Remove a draft item from the approval queue."""
+    """Remove a draft item from the approval queue and clean up its managed output files."""
+    removed_mp4 = ""
+    removed_thumb = ""
     with _DRAFT_LOCK:
         items = load_draft_queue(queue_path=queue_path)
+        victim = next((it for it in items if it.get("draft_id") == draft_id), None)
         filtered = [it for it in items if it.get("draft_id") != draft_id]
         if len(filtered) == len(items):
             return False
+        if victim is not None:
+            removed_mp4 = str(victim.get("output_mp4") or "").strip()
+            removed_thumb = str(victim.get("thumbnail_path") or "").strip()
         save_draft_queue(filtered, queue_path=queue_path)
+    try:
+        remove_managed_output_artifacts(
+            mp4_path=removed_mp4,
+            thumb_path=removed_thumb,
+            draft_id=draft_id,
+            queue_path=queue_path,
+        )
+    except Exception:
+        pass
     if queue_path is None:
         try:
             from modules.sns.storage_cleanup import cleanup_sns_storage

@@ -19,7 +19,7 @@ from modules.sns.card_renderer import render_blog_guide_card, render_edu_info_ca
 from modules.sns.sns_copywriter import _load_dotenv_values_safe, _resolve_api_keys
 from utils.path_utils import get_app_data_dir, get_config_dir
 
-_BUDGET_LOCK = threading.Lock()
+_BUDGET_LOCK = threading.RLock()
 _OWNED_CARD_PREFIXES = ("edu_card_", "ai_illust_", "home_illust_")
 
 
@@ -93,9 +93,17 @@ def save_visual_budget(data: Dict[str, Any], budget_path: Optional[str] = None) 
     }
     with _BUDGET_LOCK:
         tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(trimmed, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(trimmed, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def set_ai_illustration_enabled(
@@ -104,12 +112,13 @@ def set_ai_illustration_enabled(
     budget_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Toggle weekly AI illustration generation ON/OFF and optionally adjust weekly limit."""
-    data = load_visual_budget(budget_path=budget_path)
-    data["enabled"] = bool(enabled)
-    if weekly_limit is not None:
-        data["weekly_limit"] = max(0, int(weekly_limit))
-    save_visual_budget(data, budget_path=budget_path)
-    return get_ai_illustration_budget_status(budget_path=budget_path)
+    with _BUDGET_LOCK:
+        data = load_visual_budget(budget_path=budget_path)
+        data["enabled"] = bool(enabled)
+        if weekly_limit is not None:
+            data["weekly_limit"] = max(0, int(weekly_limit))
+        save_visual_budget(data, budget_path=budget_path)
+        return get_ai_illustration_budget_status(budget_path=budget_path)
 
 
 def get_ai_illustration_budget_status(
@@ -151,19 +160,20 @@ def record_ai_illustration_use(
 ) -> Dict[str, Any]:
     """Record one AI illustration generation event for the current ISO week."""
     cur_now = now or datetime.now()
-    data = load_visual_budget(budget_path=budget_path)
-    history = list(data.get("history") or [])
-    history.append(
-        {
-            "week_key": _iso_week_key(cur_now),
-            "created_at": cur_now.strftime("%Y-%m-%dT%H:%M:%S"),
-            "topic": str(topic or "")[:60],
-            "image_path": str(image_path or ""),
-        }
-    )
-    data["history"] = history[-60:]
-    save_visual_budget(data, budget_path=budget_path)
-    return get_ai_illustration_budget_status(budget_path=budget_path, now=cur_now)
+    with _BUDGET_LOCK:
+        data = load_visual_budget(budget_path=budget_path)
+        history = list(data.get("history") or [])
+        history.append(
+            {
+                "week_key": _iso_week_key(cur_now),
+                "created_at": cur_now.strftime("%Y-%m-%dT%H:%M:%S"),
+                "topic": str(topic or "")[:60],
+                "image_path": str(image_path or ""),
+            }
+        )
+        data["history"] = history[-60:]
+        save_visual_budget(data, budget_path=budget_path)
+        return get_ai_illustration_budget_status(budget_path=budget_path, now=cur_now)
 
 
 def generate_home_routine_illustration(
@@ -237,6 +247,14 @@ def generate_home_routine_illustration(
         return ""
 
 
+def _coerce_str_list(val: Any) -> List[str]:
+    if isinstance(val, list):
+        return [str(x) for x in val if x is not None]
+    if isinstance(val, str) and val.strip():
+        return [val.strip()]
+    return []
+
+
 def materialize_visual_card(
     spec: Dict[str, Any],
     shared_illustration_path: str = "",
@@ -244,6 +262,7 @@ def materialize_visual_card(
     topic: str = "",
     output_dir: Optional[str] = None,
     budget_path: Optional[str] = None,
+    backdrop_image_path: str = "",
 ) -> Tuple[str, str]:
     """Render a 9:16 educational infographic card image and return (card_path, used_illustration_path)."""
     kind = str(spec.get("kind") or "step_guide").strip().lower()
@@ -268,12 +287,13 @@ def materialize_visual_card(
         kind=kind,
         title=str(spec.get("title") or ""),
         kicker=str(spec.get("kicker") or ""),
-        items=list(spec.get("items") or []),
+        items=_coerce_str_list(spec.get("items")),
         left_title=str(spec.get("left_title") or ""),
-        left_items=list(spec.get("left_items") or []),
+        left_items=_coerce_str_list(spec.get("left_items")),
         right_title=str(spec.get("right_title") or ""),
-        right_items=list(spec.get("right_items") or []),
+        right_items=_coerce_str_list(spec.get("right_items")),
         illustration_path=used_illust,
+        backdrop_image_path=backdrop_image_path,
     )
     target_dir = os.path.abspath(output_dir) if output_dir else get_visual_cards_dir()
     os.makedirs(target_dir, exist_ok=True)

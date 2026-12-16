@@ -568,6 +568,18 @@ class MobilePortalClient:
                     threading.Thread(target=maybe_run_9pm_band_digest, daemon=True).start()
                 except Exception:
                     pass
+                try:
+                    from modules.sns.publish_scheduler import maybe_run_scheduled_sns_publish
+
+                    threading.Thread(target=maybe_run_scheduled_sns_publish, daemon=True).start()
+                except Exception:
+                    pass
+                try:
+                    from modules.sns.reel_drive_watcher import maybe_process_reel_drive_folder
+
+                    threading.Thread(target=maybe_process_reel_drive_folder, daemon=True).start()
+                except Exception:
+                    pass
 
             self._stop_event.wait(POLL_INTERVAL_SECONDS)
 
@@ -866,9 +878,11 @@ class MobilePortalClient:
             sb = ShortsStoryboard.from_dict(target.get("storyboard") or {})
             mp4_path = str(target.get("output_mp4") or "").strip()
             if not mp4_path or not os.path.isfile(mp4_path):
+                from modules.sns.storage_cleanup import build_readable_output_filename
+
                 out_dir = os.path.join(get_app_data_dir(), "sns_outputs")
                 os.makedirs(out_dir, exist_ok=True)
-                mp4_path = render_storyboard(sb, os.path.join(out_dir, f"{draft_id}.mp4"))
+                mp4_path = render_storyboard(sb, os.path.join(out_dir, build_readable_output_filename(sb, draft_id=draft_id)))
             thumb_cand = f"{os.path.splitext(mp4_path)[0]}_thumb.jpg"
             if not os.path.isfile(thumb_cand):
                 thumb_cand = str(target.get("thumbnail_path") or "")

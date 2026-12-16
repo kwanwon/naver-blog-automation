@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from PIL import Image
 
-from modules.sns.bgm_generator import get_bgm_for_mood
+from modules.sns.bgm_generator import pick_rotated_bgm
 from modules.sns.card_renderer import render_evidence_card
 from modules.sns.media_utils import IMAGE_EXTS, VIDEO_EXTS, find_ffmpeg, probe_media, run_subprocess_safe
 from modules.sns.models import OutroConfig, RenderConfig, SceneItem, ShortsStoryboard
@@ -225,17 +225,27 @@ def _gemini_generate_content(
                 last_err = RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:240]}")
                 continue
             if not resp.ok:
-                raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:240]}")
+                err_msg = f"Gemini HTTP {resp.status_code}: {resp.text[:240]}"
+                if resp.status_code in (400, 401, 403, 404):
+                    raise ValueError(err_msg)
+                raise RuntimeError(err_msg)
             data = resp.json()
             candidates = data.get("candidates") or []
             if not candidates:
                 raise RuntimeError(f"Gemini empty candidates: {str(data)[:240]}")
             c_parts = ((candidates[0].get("content") or {}).get("parts")) or []
-            texts = [str(p.get("text") or "") for p in c_parts if isinstance(p, dict) and p.get("text")]
-            joined = "\n".join(texts).strip()
+            non_thought = [
+                str(p.get("text") or "")
+                for p in c_parts
+                if isinstance(p, dict) and not p.get("thought") and p.get("text")
+            ]
+            all_texts = [str(p.get("text") or "") for p in c_parts if isinstance(p, dict) and p.get("text")]
+            joined = "\n".join(non_thought or all_texts).strip()
             if not joined:
                 raise RuntimeError("Gemini returned empty text part.")
             return joined
+        except ValueError as non_retry_err:
+            raise RuntimeError(f"Gemini REST call failed: {non_retry_err}") from non_retry_err
         except Exception as ex:
             last_err = ex
             if attempt < 2:
@@ -672,7 +682,6 @@ def _build_offline_storyline(
     first_doc = _nfc(docs[0]) if docs else "제출 자료"
 
     ep_count = target_episodes if target_episodes > 0 else max(2, min(4, max(2, len(points) // 4)))
-    news_bgm = get_bgm_for_mood("news")
     stamp = int(time.time())
     used_media: set[str] = set()
     storyboards: List[ShortsStoryboard] = []
@@ -682,6 +691,7 @@ def _build_offline_storyline(
     chunk_size = max(1, len(points) // ep_count)
 
     for ep_idx in range(1, ep_count + 1):
+        news_bgm = pick_rotated_bgm(mood="news")
         ep_pts = points[(ep_idx - 1) * chunk_size : (ep_idx - 1) * chunk_size + 3] or points[:3]
         hook = f"{resolved_series} 제{ep_idx}편 핵심 쟁점"[:22]
 
@@ -843,9 +853,15 @@ def audit_series_facts(
         else ""
     )
 
-    draft_json = json.dumps(episodes_payload, ensure_ascii=False)[:14000]
-    prompt = f"""당신은 대한민국 공영방송 탐사보도 데스크의 수석 팩트체커이자 명예훼손 예방 법률 감수자입니다.
-아래 [초안 스토리라인 JSON]이 [1차 원본 자료]의 사실과 100% 일치하는지 한 문장씩 대조하고, 틀린 부분만 정밀 수정하세요.
+    batch_size = 3
+    all_audited: List[Dict[str, Any]] = []
+    all_summaries: List[str] = []
+
+    for start_i in range(0, len(episodes), batch_size):
+        batch = episodes[start_i : start_i + batch_size]
+        draft_json = json.dumps({"episodes": batch}, ensure_ascii=False)
+        prompt = f"""당신은 대한민국 공영방송 탐사보도 데스크의 수석 팩트체커이자 명예훼손 예방 법률 감수자입니다.
+아래 [초안 스토리라인 JSON]의 총 {len(batch)}개 에피소드가 [1차 원본 자료]의 사실과 100% 일치하는지 한 문장씩 대조하고, 틀린 부분만 정밀 수정하세요.
 
 [1차 원본 자료 (녹취·공식결정서·규정·문답조서)]
 {source_text[:28000]}
@@ -859,48 +875,52 @@ def audit_series_facts(
 3. 없는 사실 창작 금지: 원본에 없는 공문·처분 결과·개정 조항 문구가 있으면 삭제하거나 "원본 확인 중 / 제기된 주장"으로 낮추세요.
 4. 객관 보도 화법: 단정적 유죄 표현 대신 "~라는 주장이 제기됐습니다", "결정서에 따르면", "조사에 착수했습니다"로 다듬으세요.
 {anon_note}
-[출력 형식] 반드시 아래 JSON 스키마로만 출력하세요.
+[출력 형식] 반드시 아래 JSON 스키마로 정확히 {len(batch)}개 에피소드를 모두 출력하세요.
 {{
-  "episodes": [ ...초안과 동일한 구조의 에피소드 배열. 각 에피소드 객체에 "fact_check_notes": ["✅ 검증 완료 항목 또는 🔧 수정 사항"] 필드 필수 추가... ],
+  "episodes": [ ...초안과 동일한 구조의 에피소드 배열({len(batch)}개). 각 에피소드 객체에 "fact_check_notes": ["✅ 검증 완료 항목 또는 🔧 수정 사항"] 필드 필수 추가... ],
   "fact_check_summary": ["EP.01: ...", "EP.02: ..."]
 }}"""
 
-    try:
-        raw = _gemini_generate_content(
-            parts=[{"text": prompt}],
-            gemini_key=gemini_key,
-            model=get_gemini_model(),
-            temperature=0.1,
-            max_output_tokens=16384,
-            response_mime_type="application/json",
-            timeout=120,
-        )
-        parsed = json.loads(_strip_json_fences(raw))
-        audited_eps = parsed.get("episodes") if isinstance(parsed, dict) else None
-        if not isinstance(audited_eps, list) or not audited_eps:
-            raise ValueError("Missing audited episodes list")
-        summary = [str(x) for x in (parsed.get("fact_check_summary") or []) if str(x).strip()]
-        print(f"[Step 2] [NewsResearcher] 2차 팩트체크 감사 완료 ({len(audited_eps)}편 검수) (상태: 성공)")
-        return {"episodes": audited_eps, "fact_check_summary": summary}
-    except Exception as ex:
-        print(f"[Step 2] [NewsResearcher] 2차 팩트 감사 경고(초안 유지): {ex} (상태: 실패)")
-        return {
-            "episodes": episodes,
-            "fact_check_summary": [f"⚠️ 2차 감사 자동 스킵됨({ex}) — 수동 확인 권장"],
-        }
+        try:
+            raw = _gemini_generate_content(
+                parts=[{"text": prompt}],
+                gemini_key=gemini_key,
+                model=get_gemini_model(),
+                temperature=0.1,
+                max_output_tokens=16384,
+                response_mime_type="application/json",
+                timeout=120,
+            )
+            parsed = json.loads(_strip_json_fences(raw))
+            audited_chunk = parsed.get("episodes") if isinstance(parsed, dict) else None
+            if not isinstance(audited_chunk, list) or len(audited_chunk) != len(batch):
+                raise ValueError(
+                    f"Audited episode count mismatch (expected {len(batch)}, got {len(audited_chunk) if isinstance(audited_chunk, list) else 'invalid'})"
+                )
+            all_audited.extend(audited_chunk)
+            all_summaries.extend(str(x) for x in (parsed.get("fact_check_summary") or []) if str(x).strip())
+        except Exception as ex:
+            print(f"[Step 2] [NewsResearcher] 2차 팩트 감사 배치 경고(초안 유지): {ex} (상태: 실패)")
+            all_audited.extend(batch)
+            all_summaries.append(f"⚠️ 2차 감사 일부 배치 자동 스킵됨({ex}) — 수동 확인 권장")
+
+    print(f"[Step 2] [NewsResearcher] 2차 팩트체크 감사 완료 ({len(all_audited)}편 검수) (상태: 성공)")
+    return {"episodes": all_audited, "fact_check_summary": all_summaries}
 
 
 def _clip_phrase(text: str, max_len: int) -> str:
     """Trim text cleanly at a word boundary without slicing Korean words mid-syllable."""
     clean = str(text or "").strip()
-    if len(clean) <= max_len:
-        return clean
-    trimmed = clean[:max_len]
-    if " " in trimmed:
-        last_space = trimmed.rfind(" ")
-        if last_space >= max_len // 2:
-            return trimmed[:last_space].rstrip(" ,·")
-    return trimmed
+    if len(clean) > max_len:
+        trimmed = clean[:max_len]
+        if " " in trimmed:
+            last_space = trimmed.rfind(" ")
+            if last_space >= max_len // 2:
+                trimmed = trimmed[:last_space].rstrip(" ,·")
+        clean = trimmed
+    if clean.count("*") % 2 == 1:
+        clean = clean.replace("*", "")
+    return clean
 
 
 def _parse_sec_value(raw: Any, default: float = 0.0) -> float:
@@ -1177,7 +1197,6 @@ def plan_case_storyline(
         ep_list = ep_list[:target_episodes]
     total_eps = len(ep_list)
 
-    news_bgm = get_bgm_for_mood("news")
     stamp = int(time.time())
     series_slug = hashlib.md5(plan_series_name.encode("utf-8")).hexdigest()[:6]
     used_media_slots: set[str] = set()
@@ -1187,6 +1206,7 @@ def plan_case_storyline(
     for idx, ep in enumerate(ep_list, start=1):
         if not isinstance(ep, dict):
             continue
+        news_bgm = pick_rotated_bgm(mood="news")
         raw_scenes = ep.get("scenes") if isinstance(ep.get("scenes"), list) else []
         scenes: List[SceneItem] = []
 

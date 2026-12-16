@@ -12,6 +12,8 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
+import webbrowser
 from typing import Any, Callable, Dict, List, Optional
 
 import flet as ft
@@ -25,12 +27,29 @@ from modules.sns.blog_to_shorts import (
     load_draft_queue,
     update_draft_storyboard,
 )
-from modules.sns.card_renderer import render_thumbnail_card
+from modules.sns.card_renderer import build_thumbnail_series_texts, render_thumbnail_card
 from modules.sns.media_utils import IMAGE_EXTS, VIDEO_EXTS, detect_media_type
 from modules.sns.models import SceneItem, ShortsStoryboard
-from modules.sns.privacy_blur import get_original_photo_path, is_visual_card_path, protect_image_privacy
-from modules.sns.shorts_pipeline import render_storyboard, resolve_bgm_selection
+from modules.sns.privacy_blur import (
+    get_original_photo_path,
+    is_visual_card_path,
+    prepare_safe_thumbnail_source,
+    protect_image_privacy,
+)
+from modules.sns.publish_scheduler import default_platforms_for_source_type, schedule_drafts_in_order
+from modules.sns.shorts_pipeline import (
+    compress_storyboard_to_target_duration,
+    estimate_storyboard_duration,
+    has_mismatched_duration_phrase,
+    render_storyboard,
+    resolve_bgm_selection,
+)
 from modules.sns.sns_dispatcher import publish_video_to_platforms
+from modules.sns.storage_cleanup import (
+    _is_path_inside_dir,
+    build_readable_output_filename,
+    remove_managed_output_artifacts,
+)
 from modules.sns.token_store import get_connection_status
 from modules.sns.tts_narrator import VOICE_PROFILES
 from utils.path_utils import get_app_data_dir
@@ -40,10 +59,13 @@ _THEME_OPTIONS = [
     ("news", "🔥 이슈·뉴스"),
     ("kids", "🎉 키즈·활기"),
     ("series", "📚 시리즈·티칭"),
+    ("reel", "📸 현장 릴스 (인스타·페북)"),
 ]
 
 _MOTION_OPTIONS = [
     ("zoom_punch", "줌펀치 (임팩트)"),
+    ("pan_diag_tl_br", "대각선 이동 ↘"),
+    ("pan_diag_tr_bl", "대각선 이동 ↙"),
     ("zoom_in", "줌인 (확대)"),
     ("zoom_out", "줌아웃 (축소)"),
     ("pan_left", "좌측 이동"),
@@ -125,6 +147,146 @@ def _close_dialog(page: Any, dlg: ft.AlertDialog) -> None:
         pass
 
 
+_SNS_DIALOG_LABELS = {
+    "youtube": "🎬 유튜브 숏츠",
+    "instagram": "📸 인스타 릴스",
+    "facebook": "📘 페이스북",
+}
+
+
+def show_upload_result_dialog(
+    page: Any,
+    title: str,
+    pub_res: Optional[Dict[str, Any]] = None,
+    error_msg: str = "",
+) -> Optional[ft.AlertDialog]:
+    """Show a clear modal popup summarizing SNS upload results with direct verification links."""
+    if page is None:
+        return None
+
+    res = pub_res if isinstance(pub_res, dict) else {}
+    succeeded = [str(p).strip().lower() for p in (res.get("succeeded") or []) if str(p).strip()]
+    failed = [str(p).strip().lower() for p in (res.get("failed") or []) if str(p).strip()]
+    results_map = res.get("results") if isinstance(res.get("results"), dict) else {}
+    clean_err = str(error_msg or "").strip()
+
+    if clean_err or not succeeded:
+        hdr_text = "❌ SNS 업로드 실패"
+        hdr_color = ft.Colors.RED_800
+    elif failed:
+        hdr_text = "⚠️ SNS 일부 업로드 완료 (실패 항목 확인)"
+        hdr_color = ft.Colors.ORANGE_800
+    else:
+        hdr_text = "✅ SNS 업로드 완료!"
+        hdr_color = ft.Colors.GREEN_800
+
+    ordered_plats: List[str] = []
+    for p in ("youtube", "instagram", "facebook"):
+        if p in succeeded or p in failed or p in results_map:
+            ordered_plats.append(p)
+    for k in results_map.keys():
+        kl = str(k).strip().lower()
+        if kl and kl not in ordered_plats:
+            ordered_plats.append(kl)
+
+    rows: List[ft.Control] = [
+        ft.Text(
+            f"영상 제목: {str(title or '라이온 숏츠').strip()}",
+            size=13,
+            weight=ft.FontWeight.BOLD,
+            color=ft.Colors.BLUE_GREY_900,
+        )
+    ]
+
+    for plat in ordered_plats:
+        lbl = _SNS_DIALOG_LABELS.get(plat, plat)
+        p_info = results_map.get(plat) if isinstance(results_map.get(plat), dict) else {}
+        url = str(p_info.get("url") or "").strip()
+        p_err = str(p_info.get("error") or "").strip()
+        is_ok = plat in succeeded and not p_err
+
+        card_controls: List[ft.Control] = [
+            ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                controls=[
+                    ft.Text(
+                        f"{'✅' if is_ok else '❌'} {lbl} — {'게시 완료' if is_ok else '업로드 실패'}",
+                        size=13,
+                        weight=ft.FontWeight.BOLD,
+                        color=ft.Colors.GREEN_800 if is_ok else ft.Colors.RED_700,
+                        expand=True,
+                    ),
+                    *(
+                        [
+                            ft.ElevatedButton(
+                                "🔗 바로 확인",
+                                icon=ft.Icons.OPEN_IN_NEW,
+                                bgcolor=ft.Colors.BLUE_700,
+                                color=ft.Colors.WHITE,
+                                height=32,
+                                on_click=lambda _, u=url: webbrowser.open(u),
+                            )
+                        ]
+                        if (is_ok and url)
+                        else []
+                    ),
+                ],
+            )
+        ]
+        if is_ok and url:
+            card_controls.append(
+                ft.Text(url, size=11, color=ft.Colors.BLUE_800, selectable=True)
+            )
+        elif p_err:
+            card_controls.append(
+                ft.Text(p_err, size=11, color=ft.Colors.RED_700, selectable=True)
+            )
+
+        rows.append(
+            ft.Container(
+                padding=10,
+                border_radius=8,
+                bgcolor=ft.Colors.GREEN_50 if is_ok else ft.Colors.RED_50,
+                border=ft.border.all(1, ft.Colors.GREEN_200 if is_ok else ft.Colors.RED_200),
+                content=ft.Column(spacing=4, controls=card_controls),
+            )
+        )
+
+    if clean_err:
+        rows.append(
+            ft.Container(
+                padding=10,
+                border_radius=8,
+                bgcolor=ft.Colors.RED_50,
+                border=ft.border.all(1, ft.Colors.RED_200),
+                content=ft.Text(clean_err, size=12, color=ft.Colors.RED_800, selectable=True),
+            )
+        )
+
+    rows.append(
+        ft.Text(
+            "모든 업로드 기록은 메인 앱 [📋 최근 SNS 업로드 내역]에도 자동 저장됩니다.",
+            size=11,
+            color=ft.Colors.BLUE_GREY_600,
+        )
+    )
+
+    dlg = ft.AlertDialog(
+        modal=True,
+        title=ft.Text(hdr_text, weight=ft.FontWeight.BOLD, size=16, color=hdr_color),
+        content=ft.Container(
+            width=540,
+            content=ft.Column(tight=True, spacing=8, controls=rows, scroll=ft.ScrollMode.AUTO),
+        ),
+        actions=[],
+    )
+    dlg.actions = [
+        ft.ElevatedButton("닫기", bgcolor=ft.Colors.BLUE_GREY_700, color=ft.Colors.WHITE, on_click=lambda _: _close_dialog(page, dlg)),
+    ]
+    _open_dialog(page, dlg)
+    return dlg
+
+
 def _get_temp_dir() -> str:
     d = os.path.join(get_app_data_dir(), "temp")
     os.makedirs(d, exist_ok=True)
@@ -189,9 +351,11 @@ def launch_shorts_editor_window(
         elif session_path:
             cmd.extend(["--session-file", session_path])
 
+        sub_env = os.environ.copy()
+        sub_env["LION_EDITOR_SUBPROCESS"] = "1"
         popen_kwargs: Dict[str, Any] = {
             "cwd": project_root,
-            "env": os.environ.copy(),
+            "env": sub_env,
         }
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -254,11 +418,11 @@ def build_shorts_editor_view(
                     d
                     for d in queue
                     if str(d.get("series_name") or "").strip() == series_key
-                    and d.get("status") in ("pending_approval", "failed")
+                    and d.get("status") in ("pending_approval", "scheduled", "failed", "partial_failed")
                 ]
-                siblings.sort(key=lambda d: int(d.get("episode_number") or 0))
                 if all(d.get("draft_id") != clean_did for d in siblings):
                     siblings.insert(0, primary)
+                siblings.sort(key=lambda d: (int(d.get("episode_number") or 0), str(d.get("draft_id") or "")))
                 picked_list = siblings
             else:
                 picked_list = [primary]
@@ -272,6 +436,8 @@ def build_shorts_editor_view(
                         "source_type": str(d.get("source_type") or "blog"),
                         "output_mp4": str(d.get("output_mp4") or ""),
                         "thumbnail_path": str(d.get("thumbnail_path") or ""),
+                        "rendered_bgm_path": str(d.get("rendered_bgm_path") or ""),
+                        "dirty_since_render": False,
                         "sb": ShortsStoryboard.from_dict(d.get("storyboard") or {}),
                     }
                 )
@@ -297,7 +463,11 @@ def build_shorts_editor_view(
             pass
 
     if not session_items and not clean_did and not clean_sfile:
-        pending = [d for d in load_draft_queue(queue_path=queue_path) if d.get("status") in ("pending_approval", "failed")]
+        pending = [
+            d
+            for d in load_draft_queue(queue_path=queue_path)
+            if d.get("status") in ("pending_approval", "scheduled", "failed", "partial_failed")
+        ]
         if pending:
             first_series = str(pending[0].get("series_name") or "").strip()
             if first_series:
@@ -343,6 +513,7 @@ def build_shorts_editor_view(
         "replace_scene_idx": -1,
         "busy": False,
         "preview_img_path": "",
+        "loading_ui": False,
     }
 
     def _current_item() -> Dict[str, Any]:
@@ -390,8 +561,41 @@ def build_shorts_editor_view(
         options=bgm_options,
     )
     outro_sw = ft.Switch(label="마지막 도장 아웃트로 붙이기", value=False)
+    dynamic_cut_sw = ft.Switch(label="🎞️ 긴 사진 자연스러운 왕복 무빙 (줌인→아웃·좌→우)", value=True)
     ticker_sw = ft.Switch(label="🎞️ 상단 흐르는 띠(전광판)", value=True)
     ticker_field = ft.TextField(label="상단 흐르는 띠 문구 (비우면 자동)", text_size=12, dense=True, expand=True)
+
+    target_dur_dd = ft.Dropdown(
+        label="목표 길이",
+        value="0",
+        width=185,
+        dense=True,
+        text_size=12,
+        options=[
+            ft.dropdown.Option("0", "⏱️ 자동 (원본 대본)"),
+            ft.dropdown.Option("30", "⚡ 30초 (초압축)"),
+            ft.dropdown.Option("40", "🎯 40초 (추천)"),
+            ft.dropdown.Option("55", "📺 55초 (설명형)"),
+        ],
+    )
+    speed_dd = ft.Dropdown(
+        label="말속도",
+        value="normal",
+        width=170,
+        dense=True,
+        text_size=12,
+        options=[
+            ft.dropdown.Option("normal", "🗣️ 보통 속도"),
+            ft.dropdown.Option("fast", "⚡ 빠르게 (+10%)"),
+            ft.dropdown.Option("slow", "🐢 차분하게 (-8%)"),
+        ],
+    )
+    btn_compress = ft.ElevatedButton(
+        text="✨ 목표 길이에 맞춰 AI 대본 다시 쓰기",
+        icon=ft.Icons.AUTO_FIX_HIGH,
+        bgcolor=ft.Colors.DEEP_ORANGE_600,
+        color=ft.Colors.WHITE,
+    )
     scenes_col = ft.Column([], spacing=8)
 
     # Right column preview + script preview + render + upload
@@ -431,11 +635,43 @@ def build_shorts_editor_view(
         icon=ft.Icons.FOLDER_OPEN,
         disabled=False,
     )
+    btn_save = ft.ElevatedButton(
+        "💾 초안 저장",
+        icon=ft.Icons.SAVE,
+        bgcolor=ft.Colors.TEAL_700,
+        color=ft.Colors.WHITE,
+    )
+    btn_render = ft.ElevatedButton(
+        "🎬 영상 렌더링",
+        icon=ft.Icons.MOVIE_FILTER,
+        bgcolor=ft.Colors.INDIGO_600,
+        color=ft.Colors.WHITE,
+    )
+    btn_upload = ft.ElevatedButton(
+        "🚀 SNS 업로드",
+        icon=ft.Icons.CLOUD_UPLOAD,
+        bgcolor=ft.Colors.BLUE_700,
+        color=ft.Colors.WHITE,
+    )
+    btn_schedule_top = ft.ElevatedButton(
+        "🗓️ 자동 순서 예약",
+        icon=ft.Icons.SCHEDULE_SEND,
+        bgcolor=ft.Colors.DEEP_PURPLE_700,
+        color=ft.Colors.WHITE,
+        tooltip="도배 방지 랜덤 간격으로 1부→2부 순서 자동 업로드 예약 (오른쪽 SNS 체크박스 기준)",
+    )
+    btn_schedule_draft = ft.ElevatedButton(
+        text="🗓️ 자동 순서 예약",
+        icon=ft.Icons.SCHEDULE_SEND,
+        bgcolor=ft.Colors.DEEP_PURPLE_700,
+        color=ft.Colors.WHITE,
+        height=38,
+    )
 
     conn = get_connection_status(config_path=config_path)
-    cb_yt = ft.Checkbox(label="🎬 유튜브", value=bool(conn.get("youtube", {}).get("connected")) or True)
-    cb_ig = ft.Checkbox(label="📸 인스타", value=bool(conn.get("instagram", {}).get("connected")))
-    cb_fb = ft.Checkbox(label="📘 페북", value=bool(conn.get("facebook", {}).get("connected")))
+    cb_yt = ft.Checkbox(label="🎬 유튜브", value=True)
+    cb_ig = ft.Checkbox(label="📸 인스타", value=False)
+    cb_fb = ft.Checkbox(label="📘 페북", value=False)
     yt_priv_dd = ft.Dropdown(
         label="유튜브 공개",
         value="public",
@@ -472,6 +708,12 @@ def build_shorts_editor_view(
         sb.outro.enabled = bool(outro_sw.value)
         sb.render.show_top_ticker = bool(ticker_sw.value)
         sb.render.top_ticker_text = (ticker_field.value or "").strip()
+        try:
+            sb.render.target_duration_sec = float(target_dur_dd.value or 0.0)
+        except Exception:
+            sb.render.target_duration_sec = 0.0
+        sb.render.speech_speed = str(speed_dd.value or "normal")
+        sb.render.dynamic_cut_split = bool(dynamic_cut_sw.value)
         return sb
 
     def _refresh_script_preview() -> None:
@@ -480,8 +722,9 @@ def build_shorts_editor_view(
         if not ordered:
             script_preview_text.value = "장면이 추가되면 전체 성우 대본이 여기에 표시됩니다."
             return
-        total_sec = sum(float(sc.duration or 0.0) for sc in ordered)
-        lines: List[str] = [f"[총 {len(ordered)}컷 · 약 {total_sec:.1f}초]"]
+        est_chars, est_sec = estimate_storyboard_duration(sb)
+        target_part = f" (목표 {int(sb.render.target_duration_sec)}초)" if sb.render.target_duration_sec > 0 else ""
+        lines: List[str] = [f"[총 {len(ordered)}컷 · {est_chars}자 · 예상 약 {est_sec:.1f}초{target_part}]"]
         for i, sc in enumerate(ordered, start=1):
             narr = str(sc.narration or "").strip() or "(대본 없음)"
             cap = str(sc.caption or "").strip()
@@ -491,8 +734,12 @@ def build_shorts_editor_view(
             lines.append(f"마무리: {sb.ending_cta}")
         script_preview_text.value = "\n".join(lines)
 
-    def _refresh_cover_preview(_e=None) -> None:
-        sb = _sync_fields_to_sb()
+    def _refresh_cover_preview(_e=None, sync: bool = True) -> None:
+        if sync and not state.get("loading_ui"):
+            sb = _sync_fields_to_sb()
+            _current_item()["dirty_since_render"] = True
+        else:
+            sb = _current_sb()
         _refresh_script_preview()
         first_img = ""
         for sc in sb.ordered_scenes():
@@ -510,21 +757,19 @@ def build_shorts_editor_view(
             return
 
         try:
-            badge = "합기도 뉴스" if sb.theme == "news" else ""
-            title_txt = sb.hook_text or sb.thumbnail_title or sb.title.replace("#Shorts", "").strip()
-            sub_txt = (
-                sb.thumbnail_title
-                if (sb.thumbnail_title and sb.thumbnail_title != title_txt)
-                else (sb.ending_cta or (sb.scenes[0].caption if sb.scenes else ""))
-            )
-            footer_txt = (sb.outro.dojang_name or "라이온 체육관") if sb.theme != "news" else ""
+            first_cap = sb.scenes[0].caption if sb.scenes else ""
+            t_texts = build_thumbnail_series_texts(sb, first_caption=first_cap)
+            preview_src = prepare_safe_thumbnail_source(first_img) if sb.theme != "reel" else first_img
             card_img = render_thumbnail_card(
-                image_path=first_img,
-                title_text=title_txt,
+                image_path=preview_src,
+                title_text=t_texts["title_text"],
                 theme=sb.theme,
-                badge_text=badge,
-                subtitle_text=sub_txt,
-                footer_text=footer_txt,
+                badge_text=t_texts["badge_text"],
+                subtitle_text=t_texts["subtitle_text"],
+                footer_text=t_texts["footer_text"],
+                series_name=sb.series_name,
+                episode_number=sb.episode_number,
+                total_episodes=sb.total_episodes,
             )
             b64 = _pil_to_base64_jpeg(card_img, max_size=(432, 768), quality=85)
             preview_frame.content = ft.Image(
@@ -553,17 +798,51 @@ def build_shorts_editor_view(
         else:
             btn_play_mp4.text = "영상 만들고 바로 재생"
             btn_play_mp4.bgcolor = ft.Colors.INDIGO_600
-        btn_play_mp4.disabled = bool(state.get("busy"))
+        is_busy = bool(state.get("busy"))
+        btn_play_mp4.disabled = is_busy
+        btn_save.disabled = is_busy
+        btn_render.disabled = is_busy
+        btn_upload.disabled = is_busy
+        btn_schedule_top.disabled = is_busy
+        btn_schedule_draft.disabled = is_busy
+        btn_compress.disabled = is_busy
+        target_dur_dd.disabled = is_busy
         btn_open_dir.disabled = False
+        for sw_btn in ep_switcher_row.controls:
+            try:
+                sw_btn.disabled = is_busy
+            except Exception:
+                pass
 
-    def _persist_editor_state(clear_stale_mp4: bool = False) -> bool:
-        sb = _sync_fields_to_sb()
-        if str(sb.bgm_path or "").strip().lower() == "auto":
-            sb.bgm_path = resolve_bgm_selection("auto", mood=sb.mood)
-        item = _current_item()
+    def _needs_duration_compression(
+        sb: ShortsStoryboard,
+        target_sec: float,
+        margin_sec: float = 4.0,
+    ) -> bool:
+        t_val = float(target_sec or 0.0)
+        if t_val <= 0.0 or not sb.scenes:
+            return False
+        _, est_sec = estimate_storyboard_duration(sb)
+        if est_sec > t_val + float(margin_sec):
+            return True
+        return any(has_mismatched_duration_phrase(sc.narration or "", t_val) for sc in sb.scenes)
+
+    def _persist_editor_state(
+        clear_stale_mp4: bool = False,
+        target_item: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        if target_item is None:
+            sb = _sync_fields_to_sb()
+            item = _current_item()
+        else:
+            item = target_item
+            sb = item["sb"]
         did = str(item.get("draft_id") or "").strip()
         if clear_stale_mp4:
             item["output_mp4"] = ""
+            item["thumbnail_path"] = ""
+            item["rendered_bgm_path"] = ""
+            item["dirty_since_render"] = False
         if did:
             updated = update_draft_storyboard(
                 did,
@@ -572,6 +851,7 @@ def build_shorts_editor_view(
                 thumbnail_path=str(item.get("thumbnail_path") or ""),
                 clear_stale_mp4=clear_stale_mp4,
                 queue_path=queue_path,
+                rendered_bgm_path=str(item.get("rendered_bgm_path") or ""),
             )
             if updated is not None:
                 _refresh_output_buttons()
@@ -606,6 +886,8 @@ def build_shorts_editor_view(
 
             def _mk_switch(target_i: int):
                 def _on_click(_e) -> None:
+                    if state.get("busy"):
+                        return
                     _persist_editor_state(clear_stale_mp4=False)
                     state["active_idx"] = target_i
                     _load_active_episode_into_ui()
@@ -651,17 +933,20 @@ def build_shorts_editor_view(
             def _mk_handlers(scene_idx: int, sc_obj: SceneItem):
                 def _cap_ch(e) -> None:
                     sc_obj.caption = (e.control.value or "").strip()
+                    _current_item()["dirty_since_render"] = True
                     _refresh_script_preview()
                     _safe_page_update(page)
 
                 def _nar_ch(e) -> None:
                     sc_obj.narration = (e.control.value or "").strip()
+                    _current_item()["dirty_since_render"] = True
                     _refresh_script_preview()
                     _safe_page_update(page)
 
                 def _dur_ch(e) -> None:
                     try:
                         sc_obj.duration = float(e.control.value)
+                        _current_item()["dirty_since_render"] = True
                         _refresh_script_preview()
                         _safe_page_update(page)
                     except Exception:
@@ -669,21 +954,28 @@ def build_shorts_editor_view(
 
                 def _mot_ch(e) -> None:
                     sc_obj.motion = str(e.control.value or "zoom_punch")
+                    _current_item()["dirty_since_render"] = True
 
                 def _aud_ch(e) -> None:
                     sc_obj.keep_original_audio = bool(e.control.value)
+                    _current_item()["dirty_since_render"] = True
 
                 def _move(delta: int) -> None:
+                    if state.get("busy"):
+                        return
                     _sync_fields_to_sb()
                     nxt = scene_idx + delta
                     if 0 <= nxt < len(sb.scenes):
                         sb.scenes[scene_idx], sb.scenes[nxt] = sb.scenes[nxt], sb.scenes[scene_idx]
                         for k, it in enumerate(sb.scenes):
                             it.order = k
+                        _current_item()["dirty_since_render"] = True
                         _rebuild_scene_rows()
                         _refresh_cover_preview()
 
                 def _pick_replace(_e) -> None:
+                    if state.get("busy"):
+                        return
                     state["replace_scene_idx"] = scene_idx
                     replace_media_picker.pick_files(
                         allow_multiple=False,
@@ -691,6 +983,8 @@ def build_shorts_editor_view(
                     )
 
                 def _delete(_e) -> None:
+                    if state.get("busy"):
+                        return
                     if len(sb.scenes) <= 1:
                         _notify(page, "최소 1개 이상의 장면이 필요합니다.", ft.Colors.ORANGE_700)
                         return
@@ -698,6 +992,7 @@ def build_shorts_editor_view(
                     sb.scenes.pop(scene_idx)
                     for k, it in enumerate(sb.scenes):
                         it.order = k
+                    _current_item()["dirty_since_render"] = True
                     _rebuild_scene_rows()
                     _refresh_cover_preview()
 
@@ -710,7 +1005,10 @@ def build_shorts_editor_view(
                         return
                     if state.get("busy"):
                         return
+                    target_item = _current_item()
+                    target_idx = state["active_idx"]
                     state["busy"] = True
+                    _refresh_output_buttons()
                     status_text.value = f"🛡️ 장면 #{scene_idx + 1} 얼굴/이름 초상권 보호 분석 중..."
                     _safe_page_update(page)
 
@@ -721,9 +1019,10 @@ def build_shorts_editor_view(
                                 res = protect_image_privacy(sc_obj.media_path, mode="all_faces", force=True)
                             if res.get("blurred") and res.get("path") and os.path.isfile(res["path"]):
                                 sc_obj.media_path = res["path"]
-                                _persist_editor_state(clear_stale_mp4=True)
-                                _rebuild_scene_rows()
-                                _refresh_cover_preview()
+                                _persist_editor_state(clear_stale_mp4=True, target_item=target_item)
+                                if state["active_idx"] == target_idx:
+                                    _rebuild_scene_rows()
+                                    _refresh_cover_preview(sync=False)
                                 cnt = int(res.get("regions_count") or 0)
                                 status_text.value = f"🛡️ 장면 #{scene_idx + 1} 블러 적용 완료 ({cnt}개 영역)"
                                 _notify(page, f"장면 #{scene_idx + 1} 얼굴/이름 {cnt}곳 모자이크 적용 완료!", ft.Colors.TEAL_700)
@@ -739,6 +1038,7 @@ def build_shorts_editor_view(
                             _notify(page, f"블러 처리 오류: {ex}", ft.Colors.ORANGE_700)
                         finally:
                             state["busy"] = False
+                            _refresh_output_buttons()
                             _safe_page_update(page)
 
                     threading.Thread(target=_bg_blur, daemon=True).start()
@@ -875,42 +1175,80 @@ def build_shorts_editor_view(
         _safe_page_update(page)
 
     def _load_active_episode_into_ui() -> None:
-        item = _current_item()
-        sb: ShortsStoryboard = item["sb"]
-        did = str(item.get("draft_id") or "")
-        ep_part = f" · {sb.episode_number}/{sb.total_episodes}부" if sb.total_episodes > 1 else ""
-        header_sub_text.value = f"{'초안 ID: ' + did if did else '세션 편집 중'}{ep_part}"
+        state["loading_ui"] = True
+        try:
+            item = _current_item()
+            sb: ShortsStoryboard = item["sb"]
+            did = str(item.get("draft_id") or "")
+            ep_part = f" · {sb.episode_number}/{sb.total_episodes}부" if sb.total_episodes > 1 else ""
+            header_sub_text.value = f"{'초안 ID: ' + did if did else '세션 편집 중'}{ep_part}"
 
-        hook_field.value = sb.hook_text
-        title_field.value = sb.title
-        thumb_field.value = sb.thumbnail_title
-        cta_field.value = sb.ending_cta
-        tags_field.value = " ".join(f"#{t}" for t in sb.hashtags)
-        theme_dd.value = sb.theme if any(k == sb.theme for k, _ in _THEME_OPTIONS) else "action"
-        voice_dd.value = sb.voice_style if sb.voice_style in VOICE_PROFILES else "female_bright"
-        if not str(sb.bgm_path or "").strip():
-            bgm_dd.value = "none"
-        elif str(sb.bgm_path).strip().lower() == "auto":
-            bgm_dd.value = "auto"
-        elif any(o.key == sb.bgm_path for o in bgm_options):
-            bgm_dd.value = sb.bgm_path
-        else:
-            bgm_dd.value = "auto"
-        outro_sw.value = bool(sb.outro.enabled)
-        ticker_sw.value = bool(getattr(sb.render, "show_top_ticker", True))
-        ticker_field.value = str(getattr(sb.render, "top_ticker_text", "") or "")
+            hook_field.value = sb.hook_text
+            title_field.value = sb.title
+            thumb_field.value = sb.thumbnail_title
+            cta_field.value = sb.ending_cta
+            tags_field.value = " ".join(f"#{t}" for t in sb.hashtags)
+            theme_dd.value = sb.theme if any(k == sb.theme for k, _ in _THEME_OPTIONS) else "action"
+            voice_dd.value = sb.voice_style if sb.voice_style in VOICE_PROFILES else "female_bright"
+            if not str(sb.bgm_path or "").strip():
+                bgm_dd.value = "none"
+            elif str(sb.bgm_path).strip().lower() == "auto":
+                bgm_dd.value = "auto"
+            else:
+                norm_sb_bgm = os.path.normcase(unicodedata.normalize("NFC", os.path.abspath(str(sb.bgm_path))))
+                matched_opt_key = ""
+                for o in bgm_options:
+                    ok = str(o.key or "")
+                    if ok in ("auto", "none"):
+                        continue
+                    if ok == sb.bgm_path or os.path.normcase(unicodedata.normalize("NFC", os.path.abspath(ok))) == norm_sb_bgm:
+                        matched_opt_key = ok
+                        break
+                if not matched_opt_key and os.path.isfile(str(sb.bgm_path)):
+                    custom_bgm_key = str(sb.bgm_path)
+                    bgm_options.append(ft.dropdown.Option(custom_bgm_key, f"🎵 {os.path.basename(custom_bgm_key)}"))
+                    bgm_dd.options = bgm_options
+                    matched_opt_key = custom_bgm_key
+                bgm_dd.value = matched_opt_key or "auto"
+            outro_sw.value = bool(sb.outro.enabled)
+            ticker_sw.value = bool(getattr(sb.render, "show_top_ticker", True))
+            ticker_field.value = str(getattr(sb.render, "top_ticker_text", "") or "")
+            t_dur_val = float(getattr(sb.render, "target_duration_sec", 0.0) or 0.0)
+            t_key = str(int(round(t_dur_val))) if t_dur_val > 0 else "0"
+            if t_key not in {str(o.key) for o in (target_dur_dd.options or [])}:
+                target_dur_dd.options.append(ft.dropdown.Option(t_key, f"🎯 {t_key}초 (사용자 지정)"))
+            target_dur_dd.value = t_key
+            sp_val = str(getattr(sb.render, "speech_speed", "normal") or "normal")
+            speed_dd.value = sp_val if sp_val in ("slow", "normal", "fast") else "normal"
+            dynamic_cut_sw.value = bool(getattr(sb.render, "dynamic_cut_split", True))
+            item_src_type = str(item.get("source_type") or ("field_reel" if sb.theme == "reel" else "blog"))
+            routed_plats = default_platforms_for_source_type(item_src_type)
+            cb_yt.value = "youtube" in routed_plats
+            cb_ig.value = "instagram" in routed_plats
+            cb_fb.value = "facebook" in routed_plats
 
-        _rebuild_ep_switcher()
-        _rebuild_scene_rows()
-        _refresh_cover_preview()
-        _refresh_output_buttons()
+            _rebuild_ep_switcher()
+            _rebuild_scene_rows()
+            _refresh_cover_preview(sync=False)
+            _refresh_output_buttons()
+            if _needs_duration_compression(sb, t_dur_val, margin_sec=5.0):
+                _, est_sec = estimate_storyboard_duration(sb)
+                status_text.value = (
+                    f"⚠️ 현재 대본은 약 {est_sec:.1f}초(목표 {int(round(t_dur_val))}초 초과)입니다. "
+                    "길이에 맞게 줄이려면 [✨ 목표 길이에 맞춰 AI 대본 다시 쓰기] 버튼을 눌러주세요."
+                )
+                status_text.color = ft.Colors.ORANGE_800
+            else:
+                status_text.color = ft.Colors.BLUE_GREY_700
+        finally:
+            state["loading_ui"] = False
         _safe_page_update(page)
 
     # --- File Pickers for Adding/Replacing Scene Media ---
     allowed_exts = sorted(ext.lstrip(".") for ext in (IMAGE_EXTS | VIDEO_EXTS))
 
     def _on_add_media_result(e: ft.FilePickerResultEvent) -> None:
-        if not e.files:
+        if state.get("busy") or not e.files:
             return
         sb = _sync_fields_to_sb()
         for fobj in e.files:
@@ -930,13 +1268,14 @@ def build_shorts_editor_view(
                     order=len(sb.scenes),
                 )
             )
+        _current_item()["dirty_since_render"] = True
         _rebuild_scene_rows()
         _refresh_cover_preview()
 
     def _on_replace_media_result(e: ft.FilePickerResultEvent) -> None:
         idx = int(state.get("replace_scene_idx", -1))
         state["replace_scene_idx"] = -1
-        if not e.files or idx < 0:
+        if state.get("busy") or not e.files or idx < 0:
             return
         fpath = getattr(e.files[0], "path", "") or ""
         if not fpath or not os.path.isfile(fpath):
@@ -950,6 +1289,7 @@ def build_shorts_editor_view(
                 sb.scenes[idx].motion = "none"
             elif sb.scenes[idx].motion == "none":
                 sb.scenes[idx].motion = "zoom_punch"
+            _current_item()["dirty_since_render"] = True
             _rebuild_scene_rows()
             _refresh_cover_preview()
 
@@ -962,10 +1302,78 @@ def build_shorts_editor_view(
         pass
 
     # --- Actions: Save / Enqueue / Render / Upload ---
-    def _on_save_click(_e) -> None:
+    def _run_compress(
+        target_sec: float,
+        save_as_new_if_missing: bool = False,
+        reason_prefix: str = "",
+    ) -> None:
+        if state.get("busy"):
+            return
         sb = _sync_fields_to_sb()
-        if str(sb.bgm_path or "").strip().lower() == "auto":
-            sb.bgm_path = resolve_bgm_selection("auto", mood=sb.mood)
+        if not sb.scenes:
+            _notify(page, "장면을 먼저 1개 이상 추가해주세요.", ft.Colors.ORANGE_700)
+            return
+        raw_t = float(target_sec or 0.0)
+        if raw_t <= 0:
+            raw_t = 40.0
+            target_dur_dd.value = "40"
+            sb.render.target_duration_sec = 40.0
+        sp_val = str(speed_dd.value or "normal")
+
+        target_item = _current_item()
+        target_idx = state["active_idx"]
+        state["busy"] = True
+        btn_compress.text = "⏳ AI 대본 다시 쓰는 중..."
+        _refresh_output_buttons()
+        progress_bar.visible = True
+        progress_bar.value = None
+        status_text.value = f"✨ {reason_prefix}목표 {int(round(raw_t))}초에 맞춰 AI가 대본·장면 리듬 다시 쓰는 중..."
+        status_text.color = ft.Colors.BLUE_700
+        _safe_page_update(page)
+
+        def _bg_cmp() -> None:
+            try:
+                res = compress_storyboard_to_target_duration(
+                    sb,
+                    target_sec=raw_t,
+                    speech_speed=sp_val,
+                    use_ai=True,
+                )
+                if save_as_new_if_missing and not target_item.get("draft_id"):
+                    saved_entry = enqueue_shorts_draft(
+                        sb,
+                        source_type=str(target_item.get("source_type") or "studio"),
+                        queue_path=queue_path,
+                    )
+                    target_item["draft_id"] = str(saved_entry.get("draft_id") or "")
+                _persist_editor_state(clear_stale_mp4=True, target_item=target_item)
+                if state["active_idx"] == target_idx:
+                    _rebuild_scene_rows()
+                    _refresh_cover_preview(sync=False)
+                msg = (
+                    f"✂️ {reason_prefix}{res['before_est_sec']:.1f}초 → {res['after_est_sec']:.1f}초 "
+                    f"({res['before_chars']}자 → {res['after_chars']}자) 정리 및 저장 완료!"
+                )
+                status_text.value = msg
+                status_text.color = ft.Colors.TEAL_800
+                _notify(page, msg, ft.Colors.TEAL_700)
+            except Exception as ex:
+                status_text.value = f"⚠️ 대본 압축 실패: {ex}"
+                status_text.color = ft.Colors.ORANGE_800
+                _notify(page, f"대본 압축 실패: {ex}", ft.Colors.ORANGE_700)
+            finally:
+                state["busy"] = False
+                btn_compress.text = "✨ 목표 길이에 맞춰 AI 대본 다시 쓰기"
+                progress_bar.visible = False
+                _refresh_output_buttons()
+                _safe_page_update(page)
+
+        threading.Thread(target=_bg_cmp, daemon=True).start()
+
+    def _on_save_click(_e) -> None:
+        if state.get("busy"):
+            return
+        sb = _sync_fields_to_sb()
         item = _current_item()
         if not item.get("draft_id"):
             saved_entry = enqueue_shorts_draft(sb, source_type=str(item.get("source_type") or "studio"), queue_path=queue_path)
@@ -981,12 +1389,13 @@ def build_shorts_editor_view(
         if state["busy"]:
             return
         sb = _sync_fields_to_sb()
-        if str(sb.bgm_path or "").strip().lower() == "auto":
-            sb.bgm_path = resolve_bgm_selection("auto", mood=sb.mood)
         if not sb.scenes:
             _notify(page, "최소 1개 이상의 장면을 추가해주세요.", ft.Colors.ORANGE_700)
             return
 
+        state["busy"] = True
+        target_item = _current_item()
+        target_idx = state["active_idx"]
         state["busy"] = True
         _refresh_output_buttons()
         progress_bar.visible = True
@@ -996,30 +1405,53 @@ def build_shorts_editor_view(
 
         def _bg() -> None:
             try:
-                item = _current_item()
+                item = target_item
                 did = str(item.get("draft_id") or "").strip()
-                out_name = f"{did}_{int(time.time())}.mp4" if did else f"custom_{int(time.time())}.mp4"
-                out_path = os.path.join(_get_outputs_dir(), out_name)
+                prev_mp4 = str(item.get("output_mp4") or "").strip()
+                prev_thumb = str(item.get("thumbnail_path") or "").strip()
+
+                outputs_dir = _get_outputs_dir()
+                if did:
+                    out_path = os.path.join(outputs_dir, build_readable_output_filename(sb, draft_id=did))
+                else:
+                    out_path = os.path.join(outputs_dir, build_readable_output_filename(sb))
+
+                # On Windows, if the existing MP4 is locked by a media player, pick a clean non-locked variant
+                if os.path.isfile(out_path):
+                    try:
+                        with open(out_path, "ab"):
+                            pass
+                    except OSError:
+                        base_o, ext_o = os.path.splitext(out_path)
+                        for v_i in range(2, 6):
+                            cand_o = f"{base_o}_v{v_i}{ext_o}"
+                            if not os.path.isfile(cand_o):
+                                out_path = cand_o
+                                break
 
                 def _cb(step: int, total: int, msg: str) -> None:
                     progress_bar.value = step / float(max(1, total))
                     status_text.value = f"[{step}/{total}] {msg}"
                     _safe_page_update(page)
 
-                rendered = render_storyboard(sb, out_path, on_progress=_cb)
+                render_sb = ShortsStoryboard.from_dict(sb.to_dict())
+                rendered = render_storyboard(render_sb, out_path, on_progress=_cb)
                 item["output_mp4"] = rendered
+                item["rendered_bgm_path"] = str(render_sb.bgm_path or "").strip()
+                item["dirty_since_render"] = False
                 thumb_cand = f"{os.path.splitext(rendered)[0]}_thumb.jpg"
                 if os.path.isfile(thumb_cand):
                     item["thumbnail_path"] = thumb_cand
-                    t_b64 = _file_to_base64_jpeg(thumb_cand, max_size=(432, 768), quality=85)
-                    if t_b64:
-                        preview_frame.content = ft.Image(
-                            src_base64=t_b64,
-                            width=218,
-                            height=396,
-                            fit=ft.ImageFit.CONTAIN,
-                            border_radius=10,
-                        )
+                    if state["active_idx"] == target_idx:
+                        t_b64 = _file_to_base64_jpeg(thumb_cand, max_size=(432, 768), quality=85)
+                        if t_b64:
+                            preview_frame.content = ft.Image(
+                                src_base64=t_b64,
+                                width=218,
+                                height=396,
+                                fit=ft.ImageFit.CONTAIN,
+                                border_radius=10,
+                            )
                 if did:
                     update_draft_storyboard(
                         did,
@@ -1028,7 +1460,18 @@ def build_shorts_editor_view(
                         thumbnail_path=str(item.get("thumbnail_path") or ""),
                         clear_stale_mp4=False,
                         queue_path=queue_path,
+                        rendered_bgm_path=str(item.get("rendered_bgm_path") or ""),
                     )
+                try:
+                    remove_managed_output_artifacts(
+                        mp4_path=prev_mp4,
+                        thumb_path=prev_thumb,
+                        draft_id=did,
+                        keep_mp4=rendered,
+                        queue_path=queue_path,
+                    )
+                except Exception:
+                    pass
                 status_text.value = f"✅ 렌더링 완료: {os.path.basename(rendered)}"
                 _notify(page, f"영상 제작 완료! ({os.path.basename(rendered)})", ft.Colors.GREEN_700)
                 if auto_play and rendered and os.path.isfile(rendered):
@@ -1062,8 +1505,6 @@ def build_shorts_editor_view(
             return
 
         sb = _sync_fields_to_sb()
-        if str(sb.bgm_path or "").strip().lower() == "auto":
-            sb.bgm_path = resolve_bgm_selection("auto", mood=sb.mood)
         item = _current_item()
         did = str(item.get("draft_id") or "").strip()
         if not did and not sb.scenes:
@@ -1071,22 +1512,42 @@ def build_shorts_editor_view(
             return
 
         state["busy"] = True
+        btn_upload.text = "⏳ 업로드 중..."
+        _refresh_output_buttons()
         progress_bar.visible = True
         progress_bar.value = None
-        upload_result_txt.value = "🚀 렌더링 확인 및 SNS 업로드 진행 중..."
-        upload_result_txt.color = ft.Colors.BLUE_GREY_700
+        start_msg = "🚀 SNS 업로드 시작 중... (완료 팝업이 뜰 때까지 창을 닫지 마세요)"
+        status_text.value = start_msg
+        status_text.color = ft.Colors.BLUE_700
+        upload_result_txt.value = start_msg
+        upload_result_txt.color = ft.Colors.BLUE_700
         _safe_page_update(page)
 
+        def _on_up_progress(step: int, total: int, msg: str) -> None:
+            progress_bar.value = (step / float(max(1, total))) if step > 0 else None
+            status_text.value = msg
+            status_text.color = ft.Colors.BLUE_700
+            upload_result_txt.value = msg
+            upload_result_txt.color = ft.Colors.BLUE_700
+            _safe_page_update(page)
+
         def _bg() -> None:
+            title_for_dlg = sb.title or sb.hook_text or "라이온 숏츠 #Shorts"
+            is_dirty = bool(item.get("dirty_since_render"))
             try:
                 if did:
+                    if is_dirty:
+                        item["output_mp4"] = ""
+                        item["thumbnail_path"] = ""
+                        item["rendered_bgm_path"] = ""
                     update_draft_storyboard(
                         did,
                         sb,
                         output_mp4=str(item.get("output_mp4") or ""),
                         thumbnail_path=str(item.get("thumbnail_path") or ""),
-                        clear_stale_mp4=False,
+                        clear_stale_mp4=is_dirty,
                         queue_path=queue_path,
+                        rendered_bgm_path=str(item.get("rendered_bgm_path") or ""),
                     )
                     pub = approve_and_publish_draft(
                         did,
@@ -1094,37 +1555,86 @@ def build_shorts_editor_view(
                         youtube_privacy=str(yt_priv_dd.value or "public"),
                         queue_path=queue_path,
                         config_path=config_path,
+                        on_progress=_on_up_progress,
                     )
+                    item["dirty_since_render"] = False
                 else:
-                    mp4 = str(item.get("output_mp4") or "").strip()
+                    mp4 = "" if is_dirty else str(item.get("output_mp4") or "").strip()
+                    used_bgm_path = str(item.get("rendered_bgm_path") or "").strip() or sb.bgm_path
                     if not mp4 or not os.path.isfile(mp4):
-                        mp4 = render_storyboard(sb, os.path.join(_get_outputs_dir(), f"custom_{int(time.time())}.mp4"))
+                        _on_up_progress(0, len(targets), "🎬 완성 영상이 없어 먼저 렌더링 중...")
+                        render_sb = ShortsStoryboard.from_dict(sb.to_dict())
+                        mp4 = render_storyboard(
+                            render_sb,
+                            os.path.join(_get_outputs_dir(), build_readable_output_filename(render_sb)),
+                        )
+                        used_bgm_path = render_sb.bgm_path
                         item["output_mp4"] = mp4
+                        item["rendered_bgm_path"] = used_bgm_path
+                        item["dirty_since_render"] = False
                         thumb_cand = f"{os.path.splitext(mp4)[0]}_thumb.jpg"
                         if os.path.isfile(thumb_cand):
                             item["thumbnail_path"] = thumb_cand
                     pub = publish_video_to_platforms(
                         video_path=mp4,
                         platforms=targets,
-                        title=sb.title or sb.hook_text or "라이온 숏츠 #Shorts",
+                        title=title_for_dlg,
                         description=sb.description,
                         hashtags=sb.hashtags,
                         thumbnail_path=str(item.get("thumbnail_path") or ""),
                         youtube_privacy=str(yt_priv_dd.value or "public"),
                         config_path=config_path,
+                        on_progress=_on_up_progress,
+                        bgm_path=used_bgm_path,
                     )
                 msgs = list(pub.get("success_msgs") or []) + list(pub.get("failure_msgs") or [])
-                upload_result_txt.value = " | ".join(msgs) or "업로드 완료"
-                upload_result_txt.color = ft.Colors.GREEN_800 if pub.get("succeeded") else ft.Colors.RED_700
+                summary_line = " | ".join(msgs) or "업로드 완료"
+                is_all_ok = bool(pub.get("succeeded")) and not bool(pub.get("failed"))
+                if is_all_ok:
+                    if did:
+                        item["output_mp4"] = ""
+                        item["thumbnail_path"] = ""
+                    else:
+                        try:
+                            removed = remove_managed_output_artifacts(
+                                mp4_path=str(item.get("output_mp4") or ""),
+                                thumb_path=str(item.get("thumbnail_path") or ""),
+                                queue_path=queue_path,
+                            )
+                            if removed > 0:
+                                item["output_mp4"] = ""
+                                item["thumbnail_path"] = ""
+                        except Exception:
+                            pass
+                res_color = (
+                    ft.Colors.GREEN_800
+                    if is_all_ok
+                    else (ft.Colors.ORANGE_800 if pub.get("succeeded") else ft.Colors.RED_700)
+                )
+                status_text.value = f"{'✅' if pub.get('succeeded') else '❌'} {summary_line}"
+                status_text.color = res_color
+                upload_result_txt.value = summary_line
+                upload_result_txt.color = res_color
                 _refresh_output_buttons()
-                _notify(page, "업로드 결과: " + " / ".join(msgs), ft.Colors.GREEN_700 if not pub.get("failed") else ft.Colors.ORANGE_800)
+                _notify(
+                    page,
+                    "업로드 결과: " + " / ".join(msgs),
+                    ft.Colors.GREEN_700 if not pub.get("failed") else ft.Colors.ORANGE_800,
+                )
+                show_upload_result_dialog(page, title_for_dlg, pub_res=pub)
             except Exception as ex:
-                upload_result_txt.value = f"❌ 업로드 오류: {ex}"
+                err_line = f"❌ 업로드 오류: {ex}"
+                status_text.value = err_line
+                status_text.color = ft.Colors.RED_700
+                upload_result_txt.value = err_line
                 upload_result_txt.color = ft.Colors.RED_700
                 _notify(page, f"업로드 실패: {ex}", ft.Colors.RED_700)
+                show_upload_result_dialog(page, title_for_dlg, error_msg=str(ex))
             finally:
                 state["busy"] = False
+                btn_upload.text = "🚀 SNS 업로드"
                 progress_bar.visible = False
+                _refresh_output_buttons()
                 _safe_page_update(page)
 
         threading.Thread(target=_bg, daemon=True).start()
@@ -1145,6 +1655,64 @@ def build_shorts_editor_view(
 
     btn_play_mp4.on_click = _on_play_or_render_click
     btn_open_dir.on_click = _on_open_dir_click
+    _THEME_TO_MOOD = {
+        "action": "energetic",
+        "news": "news",
+        "kids": "fun",
+        "series": "warm",
+    }
+
+    def _on_theme_change(_e=None) -> None:
+        if state.get("loading_ui"):
+            return
+        sb = _sync_fields_to_sb()
+        sb.mood = _THEME_TO_MOOD.get(sb.theme, sb.mood)
+        _refresh_cover_preview()
+
+    def _on_pacing_option_change(_e=None) -> None:
+        if state.get("loading_ui"):
+            return
+        _sync_fields_to_sb()
+        _current_item()["dirty_since_render"] = True
+        _refresh_script_preview()
+        _safe_page_update(page)
+
+    def _on_target_dur_change(_e=None) -> None:
+        if state.get("loading_ui"):
+            return
+        sb = _sync_fields_to_sb()
+        _current_item()["dirty_since_render"] = True
+        _refresh_script_preview()
+        raw_t = float(sb.render.target_duration_sec or 0.0)
+        if raw_t > 0.0 and sb.scenes:
+            _, est_sec = estimate_storyboard_duration(sb)
+            if _needs_duration_compression(sb, raw_t, margin_sec=3.5):
+                status_text.value = (
+                    f"⚠️ 현재 대본은 약 {est_sec:.1f}초(목표 {int(round(raw_t))}초 초과)입니다. "
+                    "대본을 줄이려면 [✨ 목표 길이에 맞춰 AI 대본 다시 쓰기] 버튼을 눌러주세요."
+                )
+                status_text.color = ft.Colors.ORANGE_800
+            else:
+                status_text.value = f"✅ 목표 길이 {int(round(raw_t))}초 설정됨 (현재 예상 약 {est_sec:.1f}초)"
+                status_text.color = ft.Colors.TEAL_800
+        else:
+            status_text.value = "ℹ️ 목표 길이: 자동(원본 대본 길이 그대로)"
+            status_text.color = ft.Colors.BLUE_GREY_700
+        _safe_page_update(page)
+
+    def _on_compress_click(_e=None) -> None:
+        raw_t = float(target_dur_dd.value or 0.0)
+        _run_compress(raw_t, save_as_new_if_missing=False, reason_prefix="")
+
+    theme_dd.on_change = _on_theme_change
+    target_dur_dd.on_change = _on_target_dur_change
+    speed_dd.on_change = _on_pacing_option_change
+    dynamic_cut_sw.on_change = _on_pacing_option_change
+    btn_compress.on_click = _on_compress_click
+
+    btn_save.on_click = _on_save_click
+    btn_render.on_click = _on_render_click
+    btn_upload.on_click = _on_upload_click
 
     top_bar = ft.Container(
         padding=ft.padding.symmetric(horizontal=14, vertical=10),
@@ -1168,9 +1736,10 @@ def build_shorts_editor_view(
                     wrap=True,
                     controls=[
                         ft.OutlinedButton("📂 완성 영상 폴더", icon=ft.Icons.FOLDER_OPEN, on_click=_on_open_dir_click),
-                        ft.ElevatedButton("💾 초안 저장", icon=ft.Icons.SAVE, bgcolor=ft.Colors.TEAL_700, color=ft.Colors.WHITE, on_click=_on_save_click),
-                        ft.ElevatedButton("🎬 영상 렌더링", icon=ft.Icons.MOVIE_FILTER, bgcolor=ft.Colors.INDIGO_600, color=ft.Colors.WHITE, on_click=_on_render_click),
-                        ft.ElevatedButton("🚀 SNS 업로드", icon=ft.Icons.CLOUD_UPLOAD, bgcolor=ft.Colors.BLUE_700, color=ft.Colors.WHITE, on_click=_on_upload_click),
+                        btn_save,
+                        btn_render,
+                        btn_upload,
+                        btn_schedule_top,
                     ],
                 ),
             ],
@@ -1181,11 +1750,12 @@ def build_shorts_editor_view(
         if state.get("busy"):
             return
         sb = _sync_fields_to_sb()
-        if str(sb.bgm_path or "").strip().lower() == "auto":
-            sb.bgm_path = resolve_bgm_selection("auto", mood=sb.mood)
         if not sb.scenes:
             return
+        target_item = _current_item()
+        target_idx = state["active_idx"]
         state["busy"] = True
+        _refresh_output_buttons()
         status_text.value = "🛡️ 모든 장면 심판·관중·타선수 얼굴 및 이름 자동 분석 중..."
         _safe_page_update(page)
 
@@ -1206,9 +1776,10 @@ def build_shorts_editor_view(
                         blurred_cnt += 1
                         region_cnt += int(res.get("regions_count") or 0)
                 if blurred_cnt > 0:
-                    _persist_editor_state(clear_stale_mp4=True)
-                    _rebuild_scene_rows()
-                    _refresh_cover_preview()
+                    _persist_editor_state(clear_stale_mp4=True, target_item=target_item)
+                    if state["active_idx"] == target_idx:
+                        _rebuild_scene_rows()
+                        _refresh_cover_preview(sync=False)
                     warn_tail = f" (미점검 {unverified_cnt}장 확인 필요)" if unverified_cnt > 0 else ""
                     status_text.value = f"🛡️ 초상권 보호 완료: 사진 {blurred_cnt}장 / {region_cnt}개 영역 모자이크 적용{warn_tail}"
                     _notify(page, f"초상권 보호 블러 완료! (사진 {blurred_cnt}장 · {region_cnt}곳){warn_tail}", ft.Colors.TEAL_700)
@@ -1223,6 +1794,7 @@ def build_shorts_editor_view(
                 _notify(page, f"자동 블러 오류: {ex}", ft.Colors.ORANGE_700)
             finally:
                 state["busy"] = False
+                _refresh_output_buttons()
                 _safe_page_update(page)
 
         threading.Thread(target=_bg_all, daemon=True).start()
@@ -1245,8 +1817,9 @@ def build_shorts_editor_view(
                         ft.Row([thumb_field, cta_field], spacing=8),
                         tags_field,
                         ft.Row([theme_dd, voice_dd, bgm_dd], spacing=8, wrap=True),
+                        ft.Row([target_dur_dd, speed_dd, btn_compress], spacing=8, wrap=True),
                         ft.Row([ticker_sw, ticker_field], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                        outro_sw,
+                        ft.Row([outro_sw, dynamic_cut_sw], spacing=14, wrap=True),
                     ],
                 ),
             ),
@@ -1291,6 +1864,74 @@ def build_shorts_editor_view(
         ],
     )
 
+    def _on_schedule_draft_click(_e) -> None:
+        if state["busy"]:
+            return
+        targets: List[str] = []
+        if cb_yt.value:
+            targets.append("youtube")
+        if cb_ig.value:
+            targets.append("instagram")
+        if cb_fb.value:
+            targets.append("facebook")
+        if not targets:
+            _notify(page, "예약할 SNS를 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
+            return
+        sb = _sync_fields_to_sb()
+        if not sb.scenes:
+            _notify(page, "장면을 먼저 1개 이상 추가해주세요.", ft.Colors.ORANGE_700)
+            return
+        item = _current_item()
+        did = str(item.get("draft_id") or "").strip()
+        is_dirty = bool(item.get("dirty_since_render"))
+        if did:
+            live_q = load_draft_queue(queue_path=queue_path)
+            live_entry = next((d for d in live_q if d.get("draft_id") == did), None)
+            live_st = str((live_entry or {}).get("status") or "")
+            if live_st in ("published", "publishing"):
+                _notify(page, f"이미 {'업로드 완료' if live_st == 'published' else '업로드 진행 중'}인 초안이라 예약할 수 없습니다.", ft.Colors.ORANGE_700)
+                return
+            if is_dirty:
+                item["output_mp4"] = ""
+                item["thumbnail_path"] = ""
+                item["rendered_bgm_path"] = ""
+            update_draft_storyboard(
+                did,
+                sb,
+                output_mp4=str(item.get("output_mp4") or ""),
+                thumbnail_path=str(item.get("thumbnail_path") or ""),
+                clear_stale_mp4=is_dirty,
+                queue_path=queue_path,
+                rendered_bgm_path=str(item.get("rendered_bgm_path") or ""),
+            )
+            item["dirty_since_render"] = False
+        else:
+            saved_entry = enqueue_shorts_draft(sb, source_type=str(item.get("source_type") or "studio"), queue_path=queue_path)
+            did = str(saved_entry.get("draft_id") or "")
+            item["draft_id"] = did
+            item["dirty_since_render"] = False
+        res = schedule_drafts_in_order(
+            draft_ids=[did],
+            platforms=targets,
+            youtube_privacy=str(yt_priv_dd.value or "public"),
+            queue_path=queue_path,
+            start_daemon=(os.environ.get("LION_EDITOR_SUBPROCESS") != "1"),
+        )
+        if res:
+            slot_s = str(res[0].get("scheduled_publish_at") or "")[5:16].replace("T", " ")
+            msg = f"🗓️ 자동 순서 예약 완료! ({slot_s} 자동 발행 예정)"
+            upload_result_txt.value = msg
+            upload_result_txt.color = ft.Colors.INDIGO_800
+            status_text.value = msg
+            status_text.color = ft.Colors.INDIGO_800
+            _notify(page, msg, ft.Colors.INDIGO_700)
+            _safe_page_update(page)
+        else:
+            _notify(page, "예약 가능한 상태가 아닙니다. 초안 상태를 확인해주세요.", ft.Colors.ORANGE_700)
+
+    btn_schedule_top.on_click = _on_schedule_draft_click
+    btn_schedule_draft.on_click = _on_schedule_draft_click
+
     right_col = ft.Container(
         expand=2,
         padding=14,
@@ -1327,7 +1968,7 @@ def build_shorts_editor_view(
                 ft.Divider(height=8, color=ft.Colors.BLUE_GREY_100),
                 ft.Text("바로 SNS 업로드", size=13, weight=ft.FontWeight.BOLD),
                 ft.Row([cb_yt, cb_ig, cb_fb], wrap=True, spacing=6, alignment=ft.MainAxisAlignment.CENTER),
-                ft.Row([yt_priv_dd], alignment=ft.MainAxisAlignment.CENTER),
+                ft.Row([yt_priv_dd, btn_schedule_draft], wrap=True, spacing=8, alignment=ft.MainAxisAlignment.CENTER),
                 upload_result_txt,
             ],
         ),
@@ -1368,9 +2009,9 @@ def open_blog_shorts_series_popup(
 
     sorted_drafts = sorted(drafts, key=lambda d: int(d.get("episode_number") or 0))
     conn = get_connection_status(config_path=config_path)
-    cb_yt = ft.Checkbox(label="🎬 유튜브", value=bool(conn.get("youtube", {}).get("connected")) or True)
-    cb_ig = ft.Checkbox(label="📸 인스타", value=bool(conn.get("instagram", {}).get("connected")))
-    cb_fb = ft.Checkbox(label="📘 페북", value=bool(conn.get("facebook", {}).get("connected")))
+    cb_yt = ft.Checkbox(label="🎬 유튜브", value=True)
+    cb_ig = ft.Checkbox(label="📸 인스타", value=False)
+    cb_fb = ft.Checkbox(label="📘 페북", value=False)
     yt_priv_dd = ft.Dropdown(
         label="유튜브 공개",
         value="public",
@@ -1404,6 +2045,7 @@ def open_blog_shorts_series_popup(
 
     item_states: Dict[str, Dict[str, Any]] = {}
     ep_cards: List[ft.Control] = []
+    popup_busy = {"active": False}
 
     for d in sorted_drafts:
         did = str(d.get("draft_id") or "")
@@ -1433,11 +2075,14 @@ def open_blog_shorts_series_popup(
         )
         item_states[did] = {"status": "pending", "label": st_label, "card": card_box, "btn_up": btn_upload, "btn_dis": btn_dismiss}
 
-        def _mk_item_actions(target_did: str):
+        def _mk_item_actions(target_did: str, target_title: str = ""):
             def _on_edit(_e) -> None:
                 launch_shorts_editor_window(draft_id=target_did, page=page)
 
             def _on_up(_e) -> None:
+                if popup_busy["active"]:
+                    _notify(page, "다른 편 업로드가 진행 중입니다. 완료 후 눌러주세요.", ft.Colors.ORANGE_700)
+                    return
                 plats = _selected_platforms()
                 if not plats:
                     _notify(page, "업로드할 SNS를 1개 이상 체크해주세요.", ft.Colors.ORANGE_700)
@@ -1445,6 +2090,7 @@ def open_blog_shorts_series_popup(
                 info = item_states[target_did]
                 if info.get("status") in ("uploading", "published", "dismissed"):
                     return
+                popup_busy["active"] = True
                 info["status"] = "uploading"
                 info["btn_up"].disabled = True
                 info["label"].value = "⏳ 렌더링 및 SNS 업로드 중..."
@@ -1461,10 +2107,15 @@ def open_blog_shorts_series_popup(
                             config_path=config_path,
                         )
                         msgs = list(res.get("success_msgs") or []) + list(res.get("failure_msgs") or [])
-                        if res.get("succeeded"):
+                        if res.get("succeeded") and not res.get("failed"):
                             info["status"] = "published"
                             info["label"].value = "✅ 업로드 완료: " + " / ".join(msgs)
                             info["label"].color = ft.Colors.GREEN_800
+                        elif res.get("succeeded") and res.get("failed"):
+                            info["status"] = "partial_failed"
+                            info["btn_up"].disabled = False
+                            info["label"].value = "⚠️ 일부 실패(재시도 가능): " + " / ".join(msgs)
+                            info["label"].color = ft.Colors.ORANGE_800
                         else:
                             info["status"] = "failed"
                             info["btn_up"].disabled = False
@@ -1472,12 +2123,16 @@ def open_blog_shorts_series_popup(
                             info["label"].color = ft.Colors.RED_700
                         if callable(on_drafts_changed):
                             on_drafts_changed()
+                        show_upload_result_dialog(page, target_title or "라이온 숏츠", pub_res=res)
                     except Exception as ex:
                         info["status"] = "failed"
                         info["btn_up"].disabled = False
                         info["label"].value = f"❌ 오류: {ex}"
                         info["label"].color = ft.Colors.RED_700
-                    _safe_page_update(page)
+                        show_upload_result_dialog(page, target_title or "라이온 숏츠", error_msg=str(ex))
+                    finally:
+                        popup_busy["active"] = False
+                        _safe_page_update(page)
 
                 threading.Thread(target=_bg, daemon=True).start()
 
@@ -1495,7 +2150,7 @@ def open_blog_shorts_series_popup(
 
             return _on_edit, _on_up, _on_dis
 
-        edit_fn, up_fn, dis_fn = _mk_item_actions(did)
+        edit_fn, up_fn, dis_fn = _mk_item_actions(did, str(d.get("title") or ""))
         btn_edit.on_click = edit_fn
         btn_upload.on_click = up_fn
         btn_dismiss.on_click = dis_fn
@@ -1531,6 +2186,48 @@ def open_blog_shorts_series_popup(
             ],
         )
         ep_cards.append(card_box)
+
+    btn_schedule_series = ft.ElevatedButton(
+        text="🗓️ 전체 자동 순서 예약 (1부→2부)",
+        icon=ft.Icons.SCHEDULE_SEND,
+        bgcolor=ft.Colors.INDIGO_700,
+        color=ft.Colors.WHITE,
+    )
+
+    def _on_schedule_series(_e) -> None:
+        plats = _selected_platforms()
+        if not plats:
+            _notify(page, "예약할 SNS를 1개 이상 체크해주세요.", ft.Colors.ORANGE_700)
+            return
+        pending_ids = [
+            str(d.get("draft_id") or "")
+            for d in sorted_drafts
+            if item_states.get(str(d.get("draft_id") or ""), {}).get("status") not in ("published", "dismissed", "uploading")
+        ]
+        if not pending_ids:
+            _notify(page, "예약할 남은 편이 없습니다.", ft.Colors.BLUE_GREY_700)
+            return
+        res = schedule_drafts_in_order(
+            draft_ids=pending_ids,
+            platforms=plats,
+            youtube_privacy=str(yt_priv_dd.value or "public"),
+            queue_path=queue_path,
+        )
+        slot_by_id = {str(r.get("draft_id") or ""): str(r.get("scheduled_publish_at") or "")[5:16].replace("T", " ") for r in res}
+        for tid in pending_ids:
+            info = item_states.get(tid)
+            if info and tid in slot_by_id:
+                info["status"] = "scheduled"
+                info["label"].value = f"🗓️ 예약됨: {slot_by_id[tid]}"
+                info["label"].color = ft.Colors.INDIGO_800
+        if callable(on_drafts_changed):
+            on_drafts_changed()
+        overall_status.value = f"🗓️ {len(res)}편 자동 순서 예약 완료! (1부→2부 도배 방지 랜덤 간격 적용)"
+        overall_status.color = ft.Colors.INDIGO_800
+        _notify(page, overall_status.value, ft.Colors.INDIGO_700)
+        _safe_page_update(page)
+
+    btn_schedule_series.on_click = _on_schedule_series
 
     btn_upload_all = ft.ElevatedButton(
         text="🚀 전체 시리즈 한 번에 업로드",
@@ -1627,6 +2324,7 @@ def open_blog_shorts_series_popup(
         ),
         actions=[
             ft.TextButton("닫기 (대기함 보관)", on_click=lambda _: _close_dialog(page, dlg)),
+            btn_schedule_series,
             btn_upload_all,
         ],
         actions_alignment=ft.MainAxisAlignment.SPACE_BETWEEN,

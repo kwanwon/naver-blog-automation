@@ -19,6 +19,7 @@ from modules.sns.shorts_pipeline import build_storyboard
 from utils.path_utils import get_app_data_dir, get_config_dir
 
 _POOL_LOCK = threading.RLock()
+_SETTINGS_FILE_LOCK = threading.RLock()
 _DIGEST_INFLIGHT: set[str] = set()
 _DIGEST_FAIL_STATE: Dict[str, Dict[str, Any]] = {}
 _MORNING_TASK_TYPES = frozenset({"morning", "reservation_batch"})
@@ -32,37 +33,28 @@ def _get_sns_automation_settings_path() -> str:
     return os.path.join(get_config_dir(), "sns_automation_settings.json")
 
 
-def get_band_digest_settings(settings_path: Optional[str] = None) -> Dict[str, Any]:
-    """Return configured daily Band auto-Shorts schedule settings (defaults to 22:00 / enabled)."""
+def load_sns_automation_settings(settings_path: Optional[str] = None) -> Dict[str, Any]:
+    """Thread-safely load raw sns_automation_settings.json dict."""
     path = os.path.abspath(settings_path) if settings_path else _get_sns_automation_settings_path()
-    default_cfg = {"hour": 22, "enabled": True}
-    with _POOL_LOCK:
+    with _SETTINGS_FILE_LOCK:
         if not os.path.isfile(path):
-            return default_cfg
+            return {}
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if not isinstance(data, dict):
-                return default_cfg
-            raw_h = data.get("band_digest_hour", 22)
-            hour = max(0, min(23, int(raw_h if raw_h is not None else 22)))
-            enabled = bool(data.get("band_digest_enabled", True))
-            return {"hour": hour, "enabled": enabled}
+            return data if isinstance(data, dict) else {}
         except Exception:
-            return default_cfg
+            return {}
 
 
-def save_band_digest_settings(
-    hour: int,
-    enabled: bool = True,
+def update_sns_automation_settings(
+    updates: Dict[str, Any],
     settings_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Persist daily Band auto-Shorts schedule hour and enabled flag safely."""
+    """Atomically merge keys into sns_automation_settings.json under a single shared lock."""
     path = os.path.abspath(settings_path) if settings_path else _get_sns_automation_settings_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    clean_h = max(0, min(23, int(hour)))
-    clean_en = bool(enabled)
-    with _POOL_LOCK:
+    with _SETTINGS_FILE_LOCK:
         cur: Dict[str, Any] = {}
         if os.path.isfile(path):
             try:
@@ -71,15 +63,115 @@ def save_band_digest_settings(
                 if isinstance(loaded, dict):
                     cur = loaded
             except Exception:
-                pass
-        cur["band_digest_hour"] = clean_h
-        cur["band_digest_enabled"] = clean_en
+                try:
+                    shutil.copy2(path, f"{path}.corrupt.{int(time.time())}")
+                except OSError:
+                    pass
+        cur.update(updates)
         cur["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        tmp = f"{path}.tmp.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cur, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+        tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cur, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        return dict(cur)
+
+
+def get_band_digest_settings(settings_path: Optional[str] = None) -> Dict[str, Any]:
+    """Return configured daily Band auto-Shorts schedule settings (defaults to 22:00 / enabled)."""
+    default_cfg = {"hour": 22, "enabled": True}
+    data = load_sns_automation_settings(settings_path=settings_path)
+    if not data:
+        return default_cfg
+    try:
+        raw_h = data.get("band_digest_hour", 22)
+        hour = max(0, min(23, int(raw_h if raw_h is not None else 22)))
+        enabled = bool(data.get("band_digest_enabled", True))
+        return {"hour": hour, "enabled": enabled}
+    except Exception:
+        return default_cfg
+
+
+def save_band_digest_settings(
+    hour: int,
+    enabled: bool = True,
+    settings_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Persist daily Band auto-Shorts schedule hour and enabled flag safely."""
+    clean_h = max(0, min(23, int(hour)))
+    clean_en = bool(enabled)
+    update_sns_automation_settings(
+        {"band_digest_hour": clean_h, "band_digest_enabled": clean_en},
+        settings_path=settings_path,
+    )
     return {"hour": clean_h, "enabled": clean_en}
+
+
+def get_auto_shorts_target_duration(settings_path: Optional[str] = None) -> int:
+    """Return configured default target duration in seconds for automated Shorts (default 40s)."""
+    data = load_sns_automation_settings(settings_path=settings_path)
+    if not data or "auto_shorts_target_sec" not in data:
+        return 40
+    try:
+        raw = int(float(data.get("auto_shorts_target_sec")))
+        return 0 if raw <= 0 else max(20, min(75, raw))
+    except Exception:
+        return 40
+
+
+def save_auto_shorts_target_duration(
+    target_sec: int,
+    settings_path: Optional[str] = None,
+) -> int:
+    """Persist default target duration in seconds for automated Shorts safely without clobbering other settings."""
+    raw = int(target_sec)
+    clean_sec = 0 if raw <= 0 else max(20, min(75, raw))
+    update_sns_automation_settings(
+        {"auto_shorts_target_sec": clean_sec},
+        settings_path=settings_path,
+    )
+    return clean_sec
+
+
+def get_studio_ui_defaults(settings_path: Optional[str] = None) -> Dict[str, str]:
+    """Return persisted Step 1 Studio dropdown defaults (theme, pace, voice, bgm)."""
+    data = load_sns_automation_settings(settings_path=settings_path)
+    return {
+        "theme": str(data.get("studio_default_theme") or "action").strip() or "action",
+        "pace": str(data.get("studio_default_pace") or "standard").strip() or "standard",
+        "voice": str(data.get("studio_default_voice") or "female_bright").strip() or "female_bright",
+        "bgm": str(data.get("studio_default_bgm") or "auto").strip() or "auto",
+    }
+
+
+def save_studio_ui_defaults(
+    *,
+    theme: Optional[str] = None,
+    pace: Optional[str] = None,
+    voice: Optional[str] = None,
+    bgm: Optional[str] = None,
+    settings_path: Optional[str] = None,
+) -> Dict[str, str]:
+    """Atomically persist Step 1 Studio dropdown preferences into sns_automation_settings.json."""
+    updates: Dict[str, Any] = {}
+    if theme is not None and str(theme).strip():
+        updates["studio_default_theme"] = str(theme).strip()
+    if pace is not None and str(pace).strip():
+        updates["studio_default_pace"] = str(pace).strip()
+    if voice is not None and str(voice).strip():
+        updates["studio_default_voice"] = str(voice).strip()
+    if bgm is not None and str(bgm).strip():
+        updates["studio_default_bgm"] = str(bgm).strip()
+    if updates:
+        update_sns_automation_settings(updates, settings_path=settings_path)
+    return get_studio_ui_defaults(settings_path=settings_path)
 
 
 def _get_daily_stage_root() -> str:
@@ -268,6 +360,8 @@ def build_daily_band_digest_draft(
     voice_style: str = "female_bright",
     pool_path: Optional[str] = None,
     queue_path: Optional[str] = None,
+    target_duration_sec: Optional[float] = None,
+    settings_path: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build one daily Band highlight Shorts draft from today's staged afternoon media."""
     day_key = (date_str or _today_str()).strip()
@@ -316,6 +410,12 @@ def build_daily_band_digest_draft(
                 memos.append(m)
         combined_memo = " / ".join(memos[:4])[:140] or "오늘의 라이온 도장 수련 하이라이트"
 
+        raw_target_dur = (
+            float(target_duration_sec)
+            if target_duration_sec is not None
+            else float(get_auto_shorts_target_duration(settings_path=settings_path))
+        )
+        eff_target_dur = raw_target_dur if raw_target_dur > 0.0 else 40.0
         sb = build_storyboard(
             media_paths=selected,
             memo=combined_memo,
@@ -329,6 +429,7 @@ def build_daily_band_digest_draft(
             theme="kids",
             voice_style=voice_style,
             protect_privacy=False,
+            target_duration_sec=eff_target_dur,
         )
         sb.title = f"{day_key[5:].replace('-', '/')} 오늘의 도장 하이라이트 #Shorts"
         sb.hook_text = sb.hook_text or "오늘 도장에서 무슨 일이?"
@@ -401,6 +502,7 @@ def maybe_run_9pm_band_digest(
             use_ai=use_ai,
             pool_path=pool_path,
             queue_path=queue_path,
+            settings_path=settings_path,
         )
         if res is not None:
             with _POOL_LOCK:
@@ -453,8 +555,9 @@ def on_informative_blog_published(
     on_completed: Optional[Callable[[List[Dict[str, Any]], Dict[str, Any]], None]] = None,
     shared_illustration_path: str = "",
     stage_root: Optional[str] = None,
+    target_duration_sec: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
-    """Auto-generate 1..2 rich ~1-min Shorts approval drafts right after an informative Naver blog post succeeds."""
+    """Auto-generate 1..2 ~40s Shorts approval drafts right after an informative Naver blog post succeeds."""
     if is_field_post or is_detection_mode:
         return []
 
@@ -467,6 +570,11 @@ def on_informative_blog_published(
 
     def _run_job() -> List[Dict[str, Any]]:
         try:
+            eff_target_dur = (
+                float(target_duration_sec)
+                if target_duration_sec is not None
+                else float(get_auto_shorts_target_duration())
+            )
             plan = plan_blog_to_shorts(
                 title=clean_title or "우리 아이 바른 성장 정보",
                 body=clean_body or clean_title,
@@ -475,11 +583,14 @@ def on_informative_blog_published(
                 voice_style=voice_style,
                 use_ai=use_ai,
                 shared_illustration_path=shared_illustration_path,
+                target_duration_sec=eff_target_dur,
             )
-            created: List[Dict[str, Any]] = []
-            for sb in plan.get("storyboards") or []:
+            sbs_list = list(plan.get("storyboards") or [])
+            created_rev: List[Dict[str, Any]] = []
+            for sb in reversed(sbs_list):
                 entry = enqueue_shorts_draft(sb, source_type="blog", queue_path=queue_path)
-                created.append(entry)
+                created_rev.append(entry)
+            created = list(reversed(created_rev))
             print(
                 f"[Step 2] [TwoTrack] 정보성 블로그 숏츠 초안 {len(created)}건 승인대기함 등록 완료 (상태: 성공)"
             )
@@ -509,7 +620,26 @@ def get_pending_shorts_summary(
     drafts = [
         d
         for d in load_draft_queue(queue_path=queue_path)
-        if d.get("status") in ("pending_approval", "failed")
+        if d.get("status") in ("pending_approval", "scheduled", "publishing", "failed", "partial_failed")
+    ]
+    # Keep same-series episodes ordered ascending (1부 -> 2부) while preserving newest-first group order
+    series_first_idx: Dict[str, int] = {}
+    for i, d in enumerate(drafts):
+        sn = str(d.get("series_name") or "").strip()
+        if sn and sn not in series_first_idx:
+            series_first_idx[sn] = i
+    drafts = [
+        d
+        for _, d in sorted(
+            enumerate(drafts),
+            key=lambda pair: (
+                series_first_idx.get(str(pair[1].get("series_name") or "").strip(), pair[0])
+                if str(pair[1].get("series_name") or "").strip()
+                else pair[0],
+                int(pair[1].get("episode_number") or 0),
+                pair[0],
+            ),
+        )
     ]
     lightweight: List[Dict[str, Any]] = []
     for d in drafts[:10]:
@@ -535,6 +665,7 @@ def get_pending_shorts_summary(
             "preview_storage_path": str(d.get("preview_storage_path") or ""),
             "script_lines": script_lines,
             "created_at": str(d.get("created_at") or ""),
+            "scheduled_publish_at": str(d.get("scheduled_publish_at") or ""),
             "last_error": str(d.get("last_error") or ""),
         })
 

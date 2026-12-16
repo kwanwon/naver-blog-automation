@@ -43,6 +43,8 @@ def _default_payload() -> Dict[str, Any]:
             "ig_user_id": "",
             "ig_username": "",
             "token_expires_at": "",
+            "token_invalidated": "",
+            "token_invalid_reason": "",
             "connected_at": "",
         },
     }
@@ -125,6 +127,24 @@ def save_meta_config(meta_cfg: Dict[str, Any], config_path: Optional[str] = None
         data = load_sns_credentials(config_path=config_path)
         cur = dict(data.get("meta") or {})
         cur.update({k: str(v or "") for k, v in meta_cfg.items() if k in cur})
+        has_new_token = bool(
+            str(meta_cfg.get("user_access_token") or "").strip()
+            or str(meta_cfg.get("page_access_token") or "").strip()
+        )
+        if has_new_token and "token_invalidated" not in meta_cfg:
+            cur["token_invalidated"] = ""
+            cur["token_invalid_reason"] = ""
+        data["meta"] = cur
+        save_sns_credentials(data, config_path=config_path)
+
+
+def mark_meta_token_invalidated(reason: str = "", config_path: Optional[str] = None) -> None:
+    """Persistently flag stored Meta tokens as invalidated (e.g., Graph API error code 190)."""
+    with _STORE_LOCK:
+        data = load_sns_credentials(config_path=config_path)
+        cur = dict(data.get("meta") or {})
+        cur["token_invalidated"] = "1"
+        cur["token_invalid_reason"] = str(reason or "").strip()[:240]
         data["meta"] = cur
         save_sns_credentials(data, config_path=config_path)
 
@@ -157,7 +177,9 @@ def clear_platform_credentials(platform: str, config_path: Optional[str] = None)
 
 
 def is_meta_token_expired(meta: Dict[str, Any], today_str: Optional[str] = None) -> bool:
-    """Return True only when meta['token_expires_at'] (YYYY-MM-DD) is strictly before today."""
+    """Return True when Meta token is invalidated or meta['token_expires_at'] (YYYY-MM-DD) is strictly before today."""
+    if str((meta or {}).get("token_invalidated") or "").strip().lower() in ("1", "true", "yes"):
+        return True
     exp = str((meta or {}).get("token_expires_at") or "").strip()
     if not exp or len(exp) < 10:
         return False
@@ -179,7 +201,10 @@ def get_connection_status(config_path: Optional[str] = None) -> Dict[str, Dict[s
     yt_ok = bool(yt.get("token_json"))
     yt_title = str(yt.get("channel_title") or yt.get("channel_id") or "").strip()
 
+    meta_invalidated = str(meta.get("token_invalidated") or "").strip().lower() in ("1", "true", "yes")
     meta_expired = is_meta_token_expired(meta)
+    expired_label = "세션 만료 (재연결 필요)" if meta_invalidated else "만료됨 (재연결 필요)"
+
     fb_has_creds = bool(meta.get("page_id") and meta.get("page_access_token"))
     fb_ok = fb_has_creds and not meta_expired
     fb_name = str(meta.get("page_name") or meta.get("page_id") or "").strip()
@@ -198,7 +223,7 @@ def get_connection_status(config_path: Optional[str] = None) -> Dict[str, Dict[s
             "connected": ig_ok,
             "expired": ig_has_creds and meta_expired,
             "label": (
-                "만료됨 (재연결 필요)"
+                expired_label
                 if (ig_has_creds and meta_expired)
                 else (f"연결됨 (@{ig_name.lstrip('@')})" if ig_ok and ig_name else ("연결됨" if ig_ok else "미연결"))
             ),
@@ -207,7 +232,7 @@ def get_connection_status(config_path: Optional[str] = None) -> Dict[str, Dict[s
             "connected": fb_ok,
             "expired": fb_has_creds and meta_expired,
             "label": (
-                "만료됨 (재연결 필요)"
+                expired_label
                 if (fb_has_creds and meta_expired)
                 else (f"연결됨 ({fb_name})" if fb_ok and fb_name else ("연결됨" if fb_ok else "미연결"))
             ),

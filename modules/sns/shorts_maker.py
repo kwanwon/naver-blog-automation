@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -12,18 +13,29 @@ import sys
 import tempfile
 from typing import Callable, List, Optional, Tuple
 
+from modules.sns.bgm_generator import build_scene_score_sfx_track
 from modules.sns.card_renderer import (
     TOP_TICKER_HEIGHT,
     TOP_TICKER_Y,
+    build_thumbnail_series_texts,
     prepare_photo_canvas,
     render_caption_overlay,
     render_outro_card,
+    render_score_popup_badge,
     render_thumbnail_card,
     render_top_ticker_strip,
 )
-from modules.sns.media_utils import find_ffmpeg, probe_media, run_subprocess_safe
+from modules.sns.media_utils import find_ffmpeg, find_ffprobe, probe_media, run_subprocess_safe
 from modules.sns.models import RenderConfig, SceneItem, ShortsStoryboard
-from modules.sns.tts_narrator import compute_scene_voice_padding, synthesize_storyboard_voices
+from modules.sns.privacy_blur import (
+    blur_image_referee_faces_tight,
+    blur_video_clip_referee_faces,
+    is_visual_card_path,
+    prepare_safe_thumbnail_source,
+)
+from modules.sns.tts_narrator import compute_scene_voice_padding, probe_audio_duration, synthesize_storyboard_voices
+
+_VARIETY_MOTION_CYCLE = ("zoom_punch", "pan_diag_tl_br", "zoom_out", "pan_diag_tr_bl", "zoom_in")
 
 ProgressCallback = Optional[Callable[[int, int, str], None]]
 
@@ -31,7 +43,14 @@ _THEME_TRANSITIONS = {
     "action": ("wipeleft", "slideright", "smoothleft", "fade"),
     "news": ("wipeleft", "fade", "smoothleft"),
     "kids": ("circleopen", "slideup", "smoothleft", "fade"),
-    "series": ("smoothleft", "fade", "wipeleft"),
+    "series": ("smoothleft", "fade", "smoothright"),
+    "reel": ("fade", "dissolve"),
+}
+
+_COLOR_GRADE_FILTERS = {
+    "cinema_punch": "eq=contrast=1.08:saturation=1.14:brightness=0.01,unsharp=5:5:0.45:3:3:0.0",
+    "warm_bright": "eq=contrast=1.05:saturation=1.16:brightness=0.03,unsharp=5:5:0.35:3:3:0.0",
+    "clean_film": "eq=contrast=1.05:saturation=1.10:brightness=0.02,unsharp=5:5:0.35:3:3:0.0",
 }
 
 
@@ -92,45 +111,133 @@ class ShortsMaker:
 
         raise RuntimeError(f"FFmpeg failed: {err_tail}")
 
+    @staticmethod
+    def _ensure_varied_motions(scenes: List[SceneItem]) -> List[SceneItem]:
+        """Avoid consecutive identical Ken Burns motions across image scenes."""
+        prev_motion = ""
+        cycle_idx = 0
+        for sc in scenes:
+            if sc.media_type != "image" or sc.motion == "none" or is_visual_card_path(sc.media_path):
+                continue
+            cur = str(sc.motion or "zoom_in")
+            if cur == prev_motion:
+                for offset in range(len(_VARIETY_MOTION_CYCLE)):
+                    cand = _VARIETY_MOTION_CYCLE[(cycle_idx + offset) % len(_VARIETY_MOTION_CYCLE)]
+                    if cand != prev_motion:
+                        cur = cand
+                        cycle_idx = (cycle_idx + offset + 1) % len(_VARIETY_MOTION_CYCLE)
+                        break
+                sc.motion = cur
+            prev_motion = cur
+        return scenes
+
     def _normalize_durations(
         self,
         scenes: List[SceneItem],
         storyboard: ShortsStoryboard,
     ) -> Tuple[List[SceneItem], float]:
-        """Scale scene durations if total length would exceed platform 60s Shorts/Reels limit."""
+        """Scale scene durations if total length would exceed target/platform duration cap."""
         cfg = storyboard.render
         outro_dur = storyboard.outro.duration if storyboard.outro.enabled else 0.0
         n_clips = len(scenes) + (1 if storyboard.outro.enabled else 0)
         overlap_total = max(0, n_clips - 1) * cfg.transition_sec
-        raw_scene_sum = sum(s.duration for s in scenes)
+        copied = self._ensure_varied_motions([SceneItem.from_dict(s.to_dict()) for s in scenes])
+        raw_scene_sum = sum(s.duration for s in copied)
         est_total = raw_scene_sum + outro_dur - overlap_total
 
-        if est_total <= cfg.max_total_duration or raw_scene_sum <= 0:
-            return [SceneItem.from_dict(s.to_dict()) for s in scenes], outro_dur
+        t_cap = float(getattr(cfg, "target_duration_sec", 0.0) or 0.0)
+        eff_cap = min(t_cap, cfg.max_total_duration) if t_cap > 0.0 else cfg.max_total_duration
 
-        available_for_scenes = max(len(scenes) * 1.5, cfg.max_total_duration - outro_dur + overlap_total)
+        if est_total <= eff_cap or raw_scene_sum <= 0:
+            return copied, outro_dur
+
+        available_for_scenes = max(len(copied) * 1.5, eff_cap - outro_dur + overlap_total)
         ratio = available_for_scenes / raw_scene_sum
+        tight_pad = (
+            str(getattr(cfg, "speech_speed", "normal") or "normal").strip().lower() == "fast"
+            or (0.0 < t_cap <= 45.0)
+        )
         adjusted: List[SceneItem] = []
-        for scene in scenes:
-            copy_item = SceneItem.from_dict(scene.to_dict())
-            copy_item.duration = round(max(1.5, scene.duration * ratio), 2)
-            adjusted.append(copy_item)
+        for idx, scene in enumerate(copied):
+            is_rev = bool(getattr(scene, "reverse", False))
+            min_floor = 0.55 if is_rev else 1.5
+            if scene.voice_path and os.path.isfile(scene.voice_path):
+                vdur = probe_audio_duration(scene.voice_path)
+                if vdur > 0.2:
+                    lead_pad, tail_pad = (
+                        compute_scene_voice_padding(idx, len(copied), cfg.transition_sec, tight=True)
+                        if tight_pad
+                        else compute_scene_voice_padding(idx, len(copied), cfg.transition_sec)
+                    )
+                    min_floor = max(min_floor, round(vdur + lead_pad + tail_pad, 2))
+            if is_rev:
+                scene.duration = round(max(min_floor, min(scene.duration, scene.duration * ratio)), 2)
+            else:
+                scene.duration = round(max(min_floor, scene.duration * ratio), 2)
+            adjusted.append(scene)
         return adjusted, outro_dur
+
+    @staticmethod
+    def _smoothstep_expr(denom: int) -> str:
+        """Cubic smoothstep easing expression t*t*(3-2*t) for silky FFmpeg zoompan motion."""
+        d = max(1, int(denom))
+        return f"(on/{d})*(on/{d})*(3-2*(on/{d}))"
 
     def _zoompan_expr(self, motion: str, frames: int) -> str:
         denom = max(1, frames - 1)
+        s = self._smoothstep_expr(denom)
         if motion == "zoom_out":
-            return f"z='max(1.0,1.13-0.13*on/{denom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            return f"z='max(1.0,1.13-0.13*{s})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
         if motion == "zoom_punch":
-            return f"z='min(1.17,1.0+0.17*on/{denom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            # Fast quadratic ease-out punch-in during the first ~38% of the cut, followed by gentle drift
+            p_frames = max(1, int(round(denom * 0.38)))
+            return (
+                f"z='min(1.14,1.0+0.11*(1-(1-min(1,on/{p_frames}))*(1-min(1,on/{p_frames})))+0.03*on/{denom})'"
+                f":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            )
+        if motion == "pan_diag_tl_br":
+            return f"z='1.12':x='(iw-iw/zoom)*{s}':y='(ih-ih/zoom)*{s}'"
+        if motion == "pan_diag_tr_bl":
+            return f"z='1.12':x='(iw-iw/zoom)*(1-{s})':y='(ih-ih/zoom)*{s}'"
         if motion == "pan_left":
-            return f"z='1.10':x='(iw-iw/zoom)*(1-on/{denom})':y='ih/2-(ih/zoom/2)'"
+            return f"z='1.11':x='(iw-iw/zoom)*(1-{s})':y='ih/2-(ih/zoom/2)'"
         if motion == "pan_right":
-            return f"z='1.10':x='(iw-iw/zoom)*(on/{denom})':y='ih/2-(ih/zoom/2)'"
+            return f"z='1.11':x='(iw-iw/zoom)*{s}':y='ih/2-(ih/zoom/2)'"
         if motion == "none":
             return "z='1.0':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-        # Default: smooth zoom_in
-        return f"z='min(1.13,1.0+0.13*on/{denom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+        # Default: zoom_in
+        return f"z='min(1.13,1.0+0.13*{s})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+
+    @staticmethod
+    def _continuous_reversal_zoompan_expr(motion: str, frames: int) -> str:
+        """Build a single C1-continuous smoothstep ping-pong reversal zoompan expression (zoom in->out, left->right)."""
+        h1 = max(1, frames // 2)
+        h2 = max(1, frames - 1 - h1)
+        u1 = f"min(1,on/{h1})"
+        u2 = f"max(0,(on-{h1})/{h2})"
+        s1 = f"({u1}*{u1}*(3-2*{u1}))"
+        s2 = f"({u2}*{u2}*(3-2*{u2}))"
+        pp_z = f"({s1}-0.85*{s2})"
+        pp_p = f"({s1}-0.88*{s2})"
+
+        if motion == "zoom_out":
+            return f"z='max(1.0,1.13-0.13*{pp_z})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+        if motion == "pan_right":
+            return f"z='1.11':x='(iw-iw/zoom)*(0.05+0.90*{pp_p})':y='ih/2-(ih/zoom/2)'"
+        if motion == "pan_left":
+            return f"z='1.11':x='(iw-iw/zoom)*(0.95-0.90*{pp_p})':y='ih/2-(ih/zoom/2)'"
+        if motion == "pan_diag_tl_br":
+            return (
+                f"z='1.12':x='(iw-iw/zoom)*(0.06+0.88*{pp_p})'"
+                f":y='(ih-ih/zoom)*(0.14+0.68*{pp_p})'"
+            )
+        if motion == "pan_diag_tr_bl":
+            return (
+                f"z='1.12':x='(iw-iw/zoom)*(0.94-0.88*{pp_p})'"
+                f":y='(ih-ih/zoom)*(0.14+0.68*{pp_p})'"
+            )
+        # Default (zoom_punch, zoom_in, etc.): smooth zoom-in -> seamlessly zoom-out from exact peak
+        return f"z='min(1.13,1.0+0.13*{pp_z})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
 
     def _hook_for_scene(self, storyboard: ShortsStoryboard, idx: int) -> str:
         return storyboard.hook_text
@@ -294,10 +401,11 @@ class ShortsMaker:
         sync_narration_subtitles: bool,
         voice_lead_sec: float = 0.0,
         voice_tail_sec: float = 0.0,
+        max_chars: int = 26,
     ) -> List[Tuple[float, float, str, bool]]:
         """Build time-synced subtitle segments across a scene duration."""
         if sync_narration_subtitles and not is_text_card and scene.narration.strip():
-            chunks = ShortsMaker._split_narration_chunks(scene.narration, max_chars=26)
+            chunks = ShortsMaker._split_narration_chunks(scene.narration, max_chars=max(10, int(max_chars or 16)))
             if chunks:
                 lead = max(0.0, float(voice_lead_sec or 0.0))
                 tail = max(0.0, float(voice_tail_sec or 0.0))
@@ -334,7 +442,15 @@ class ShortsMaker:
     ) -> Tuple[List[str], List[Tuple[float, float]]]:
         """Render one transparent PNG overlay per timed subtitle segment in the scene."""
         cfg = storyboard.render
+        if str(getattr(scene, "caption_mode", "") or "") == "snapshot":
+            from PIL import Image as _PilImage
+
+            blank_ov = _PilImage.new("RGBA", (cfg.width, cfg.height), (0, 0, 0, 0))
+            ov_path = os.path.join(work_dir, f"scene_{idx:02d}_ov_00.png")
+            blank_ov.save(ov_path, format="PNG")
+            return [ov_path], [(0.0, dur)]
         is_text_card = self._is_text_evidence_scene(scene)
+        sub_max = max(10, min(32, int(getattr(cfg, "subtitle_max_chars", 16) or 16)))
         timeline = self._build_scene_caption_timeline(
             scene,
             storyboard.theme,
@@ -343,6 +459,7 @@ class ShortsMaker:
             cfg.sync_narration_subtitles,
             voice_lead_sec=voice_lead_sec,
             voice_tail_sec=voice_tail_sec,
+            max_chars=sub_max,
         )
         overlay_paths: List[str] = []
         time_windows: List[Tuple[float, float]] = []
@@ -368,6 +485,8 @@ class ShortsMaker:
                 is_narration_sub=is_narr,
                 bottom_tag=scene.caption or storyboard.series_name,
                 show_top_ticker=cfg.show_top_ticker,
+                replay_badge=str(getattr(scene, "replay_badge", "") or ""),
+                coach_note=str(getattr(scene, "coach_note", "") or ""),
             )
             ov_path = os.path.join(work_dir, f"scene_{idx:02d}_ov_{seg_i:02d}.png")
             overlay_img.save(ov_path, format="PNG")
@@ -419,41 +538,72 @@ class ShortsMaker:
         out_path: str,
     ) -> bool:
         cfg = storyboard.render
-        canvas_img = prepare_photo_canvas(
-            scene.media_path,
-            width=cfg.width,
-            height=cfg.height,
-            scale_factor=1.12,
-        )
+        if str(getattr(scene, "caption_mode", "") or "") == "snapshot":
+            from PIL import Image as _PilImage, ImageOps as _PilImageOps
+
+            with _PilImage.open(scene.media_path) as _snap_raw:
+                snap_rgb = _PilImageOps.exif_transpose(_snap_raw).convert("RGB")
+            sw = int(round(cfg.width * 1.06))
+            sh = int(round(cfg.height * 1.06))
+            sw += sw % 2
+            sh += sh % 2
+            canvas_img = snap_rgb.resize((sw, sh), _PilImage.Resampling.LANCZOS)
+        else:
+            canvas_img = prepare_photo_canvas(
+                scene.media_path,
+                width=cfg.width,
+                height=cfg.height,
+                scale_factor=1.12,
+            )
         canvas_path = os.path.join(work_dir, f"scene_{idx:02d}_canvas.png")
         canvas_img.save(canvas_path, format="PNG")
 
         dur = scene.duration
         has_voice = bool(scene.voice_path and os.path.isfile(scene.voice_path))
+        tight_pad = (
+            str(getattr(cfg, "speech_speed", "normal") or "normal") == "fast"
+            or (0.0 < float(getattr(cfg, "target_duration_sec", 0.0) or 0.0) <= 45.0)
+        )
         if has_voice:
-            lead_pad, tail_pad = compute_scene_voice_padding(idx, total_scenes, cfg.transition_sec)
-            if lead_pad + tail_pad >= dur * 0.5:
-                lead_pad = round(min(lead_pad, dur * 0.18), 3)
-                tail_pad = round(min(tail_pad, dur * 0.18), 3)
+            lead_pad, tail_pad = (
+                compute_scene_voice_padding(idx, total_scenes, cfg.transition_sec, tight=True)
+                if tight_pad
+                else compute_scene_voice_padding(idx, total_scenes, cfg.transition_sec)
+            )
+            min_tail = round(max(tail_pad, cfg.transition_sec + 0.16), 3)
+            tail_pad = min_tail
+            actual_voice_dur = probe_audio_duration(scene.voice_path)
+            if actual_voice_dur > 0.2:
+                dur = max(dur, round(actual_voice_dur + lead_pad + tail_pad, 3))
         else:
             lead_pad, tail_pad = 0.0, 0.0
+
+        frames = max(1, int(math.ceil(dur * cfg.fps)))
+        clip_dur = frames / float(cfg.fps)
 
         overlay_paths, time_windows = self._render_scene_overlays(
             scene,
             idx,
             total_scenes,
-            dur,
+            clip_dur,
             storyboard,
             work_dir,
             voice_lead_sec=lead_pad,
             voice_tail_sec=tail_pad,
         )
         overlay_inputs, overlay_chain = self._build_overlay_input_and_filter(
-            overlay_paths, time_windows, dur, cfg.fps, work_dir, idx
+            overlay_paths, time_windows, clip_dur, cfg.fps, work_dir, idx
         )
 
-        frames = max(1, int(round(dur * cfg.fps)))
-        zp_args = self._zoompan_expr(scene.motion, frames)
+        is_text_card = self._is_text_evidence_scene(scene)
+        use_split_cut = (
+            bool(getattr(cfg, "dynamic_cut_split", True))
+            and not is_text_card
+            and not is_visual_card_path(scene.media_path)
+            and scene.motion != "none"
+            and clip_dur >= 4.2
+            and frames >= 48
+        )
 
         if has_voice:
             delay_ms = max(0, int(round(lead_pad * 1000)))
@@ -462,17 +612,29 @@ class ShortsMaker:
             audio_filter = (
                 f";[2:a]aresample=48000,aformat=channel_layouts=stereo,"
                 f"afade=t=in:st=0:d=0.04,{delay_expr}"
-                f"apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}[aout]"
+                f"apad=whole_dur={clip_dur:.3f},atrim=duration={clip_dur:.3f}[aout]"
             )
             audio_map = "[aout]"
         else:
-            audio_input = ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
+            audio_input = ["-f", "lavfi", "-t", f"{clip_dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
             audio_filter = ""
             audio_map = "2:a"
 
+        if use_split_cut:
+            zp_args = self._continuous_reversal_zoompan_expr(scene.motion, frames)
+            bg_chain = (
+                f"[0:v]zoompan={zp_args}:d={frames}:s={cfg.width}x{cfg.height}:fps={cfg.fps},"
+                f"setsar=1,format=rgba[bg];"
+            )
+        else:
+            zp_args = self._zoompan_expr(scene.motion, frames)
+            bg_chain = (
+                f"[0:v]zoompan={zp_args}:d={frames}:s={cfg.width}x{cfg.height}:fps={cfg.fps},"
+                f"setsar=1,format=rgba[bg];"
+            )
+
         filter_complex = (
-            f"[0:v]zoompan={zp_args}:d={frames}:s={cfg.width}x{cfg.height}:fps={cfg.fps},"
-            f"setsar=1,format=rgba[bg];"
+            f"{bg_chain}"
             f"{overlay_chain}"
             f"{audio_filter}"
         )
@@ -490,7 +652,7 @@ class ShortsMaker:
             "-map",
             audio_map,
             "-t",
-            f"{dur:.3f}",
+            f"{clip_dur:.3f}",
             "-r",
             str(cfg.fps),
             "-c:a",
@@ -519,27 +681,56 @@ class ShortsMaker:
         vid_dur = float(info.get("duration") or 0.0)
         has_audio = bool(info.get("has_audio"))
         is_portrait = bool(info.get("is_portrait"))
+        src_w = int(info.get("width") or 0)
+        src_h = int(info.get("height") or 0)
 
         dur = scene.duration
         start_sec = scene.start_sec
+        is_reverse = bool(getattr(scene, "reverse", False))
+        speed = max(0.20, min(2.20, float(getattr(scene, "speed_factor", 1.0) or 1.0)))
+        has_speed_change = abs(speed - 1.0) > 0.03
         has_voice = bool(scene.voice_path and os.path.isfile(scene.voice_path))
         pad_tail_sec = 0.0
+        src_span = dur * speed
+        min_dur_floor = 0.55 if is_reverse else 1.0
         if vid_dur > 0:
             if not has_voice:
-                dur = max(1.0, min(dur, vid_dur))
-                max_start = max(0.0, vid_dur - dur)
-                start_sec = max(0.0, min(start_sec, max_start))
+                if has_speed_change or is_reverse:
+                    max_start = max(0.0, vid_dur - src_span)
+                    start_sec = max(0.0, min(start_sec, max_start))
+                    avail_src = max(0.35, vid_dur - start_sec)
+                    if src_span > avail_src and not is_reverse:
+                        pad_tail_sec = (src_span - avail_src) / speed + 0.25
+                else:
+                    dur = max(min_dur_floor, min(dur, vid_dur))
+                    src_span = dur
+                    max_start = max(0.0, vid_dur - dur)
+                    start_sec = max(0.0, min(start_sec, max_start))
             else:
                 start_sec = max(0.0, min(start_sec, max(0.0, vid_dur - 1.5)))
                 avail_vid = max(0.5, vid_dur - start_sec)
-                if dur > avail_vid:
-                    pad_tail_sec = (dur - avail_vid) + 0.25
+                if src_span > avail_vid:
+                    pad_tail_sec = (src_span - avail_vid) / speed + 0.25
 
+        tight_pad_v = (
+            str(getattr(cfg, "speech_speed", "normal") or "normal") == "fast"
+            or (0.0 < float(getattr(cfg, "target_duration_sec", 0.0) or 0.0) <= 45.0)
+        )
         if has_voice:
-            lead_pad, tail_pad = compute_scene_voice_padding(idx, total_scenes, cfg.transition_sec)
-            if lead_pad + tail_pad >= dur * 0.5:
-                lead_pad = round(min(lead_pad, dur * 0.18), 3)
-                tail_pad = round(min(tail_pad, dur * 0.18), 3)
+            lead_pad, tail_pad = (
+                compute_scene_voice_padding(idx, total_scenes, cfg.transition_sec, tight=True)
+                if tight_pad_v
+                else compute_scene_voice_padding(idx, total_scenes, cfg.transition_sec)
+            )
+            tail_pad = round(max(tail_pad, cfg.transition_sec + 0.16), 3)
+            actual_voice_dur = probe_audio_duration(scene.voice_path)
+            if actual_voice_dur > 0.2:
+                dur = max(dur, round(actual_voice_dur + lead_pad + tail_pad, 3))
+            src_span = dur * speed
+            if vid_dur > 0:
+                avail_vid = max(0.5, vid_dur - start_sec)
+                if src_span > avail_vid:
+                    pad_tail_sec = (src_span - avail_vid) / speed + 0.25
         else:
             lead_pad, tail_pad = 0.0, 0.0
 
@@ -557,73 +748,287 @@ class ShortsMaker:
             overlay_paths, time_windows, dur, cfg.fps, work_dir, idx
         )
 
-        tpad_expr = f",tpad=stop_mode=clone:stop_duration={pad_tail_sec:.3f}" if pad_tail_sec > 0.02 else ""
+        # Optional animated rising score popups (+1점 / +2점, up to 3 per scene) + synced chime SFX
+        raw_popups = list(getattr(scene, "score_popups", None) or [])
+        popups_list: List[dict] = []
+        for item in raw_popups[:3]:
+            if isinstance(item, dict) and str(item.get("text") or "").strip():
+                popups_list.append(
+                    {
+                        "text": str(item.get("text") or "").strip(),
+                        "x": max(0.10, min(0.90, float(item.get("x", 0.5) or 0.5))),
+                        "y": max(0.18, min(0.72, float(item.get("y", 0.42) or 0.42))),
+                        "delay": float(item.get("delay", 0.35) or 0.35),
+                        "side": str(item.get("side") or "blue").strip().lower(),
+                    }
+                )
+        if not popups_list:
+            legacy_pop_txt = str(getattr(scene, "score_popup_text", "") or "").strip()
+            if legacy_pop_txt:
+                popups_list.append(
+                    {
+                        "text": legacy_pop_txt,
+                        "x": max(0.10, min(0.90, float(getattr(scene, "score_popup_x", 0.5) or 0.5))),
+                        "y": max(0.18, min(0.72, float(getattr(scene, "score_popup_y", 0.42) or 0.42))),
+                        "delay": float(getattr(scene, "score_popup_delay", 0.35) or 0.35),
+                        "side": str(getattr(scene, "score_popup_side", "blue") or "blue").strip().lower(),
+                    }
+                )
+
+        popup_inputs: List[str] = []
+        popup_filter = ""
+        sfx_events: List[dict] = []
+        if popups_list:
+            overlay_chain = overlay_chain.replace(",format=yuv420p[vout]", ",format=rgba[v_pre]")
+            popup_filter_parts: List[str] = []
+            for p_i, pop in enumerate(popups_list):
+                pop_img = render_score_popup_badge(
+                    pop["text"],
+                    side=pop["side"],
+                    font_path=cfg.font_path,
+                )
+                pop_png = os.path.join(work_dir, f"scene_{idx:02d}_score_pop_{p_i}.png")
+                pop_img.save(pop_png, format="PNG")
+                bw, bh = pop_img.size
+                pop_delay = max(0.05, min(max(0.10, dur - 0.55), float(pop["delay"])))
+                pop_dur = min(1.50, max(0.75, dur - pop_delay))
+                pop_end = min(dur, pop_delay + pop_dur)
+                fade_out_d = min(0.42, pop_dur * 0.35)
+                fade_out_st = max(pop_delay + 0.18, pop_end - fade_out_d)
+                px = max(24, min(cfg.width - bw - 24, int(round(pop["x"] * cfg.width - bw * 0.5))))
+                py0 = max(220, min(cfg.height - bh - 360, int(round(pop["y"] * cfg.height - bh * 0.5))))
+                rise_px = 140
+                pop_in_idx = 2 + p_i
+                popup_inputs.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", pop_png])
+                prev_tag = "v_pre" if p_i == 0 else f"v_p{p_i - 1}"
+                is_last_pop = p_i == len(popups_list) - 1
+                out_fmt = ",format=yuv420p[vout]" if is_last_pop else f",format=rgba[v_p{p_i}]"
+                popup_filter_parts.append(
+                    f";[{pop_in_idx}:v]fps={cfg.fps},format=rgba,"
+                    f"fade=t=in:st={pop_delay:.3f}:d=0.06:alpha=1,"
+                    f"fade=t=out:st={fade_out_st:.3f}:d={fade_out_d:.3f}:alpha=1[spop{p_i}];"
+                    f"[{prev_tag}][spop{p_i}]overlay=x={px}:"
+                    f"y='{py0}-{rise_px}*min(1,max(0,(t-{pop_delay:.3f})/{pop_dur:.3f}))':"
+                    f"enable='between(t,{pop_delay:.3f},{pop_end:.3f})':"
+                    f"eof_action=repeat:shortest=1{out_fmt}"
+                )
+                sfx_events.append({"text": pop["text"], "delay": pop_delay, "side": pop["side"]})
+            popup_filter = "".join(popup_filter_parts)
+
+        if is_reverse:
+            time_expr = f",reverse,setpts=(PTS-STARTPTS)/{speed:.4f}"
+        elif has_speed_change:
+            time_expr = f",setpts=PTS/{speed:.4f}"
+        else:
+            time_expr = ""
+
+        grade_key = str(getattr(cfg, "color_grade", "") or "").strip().lower()
+        grade_expr = f",{_COLOR_GRADE_FILTERS[grade_key]}" if grade_key in _COLOR_GRADE_FILTERS else ""
+        tpad_expr = f",tpad=stop_mode=clone:stop_duration={pad_tail_sec:.3f}" if (pad_tail_sec > 0.02 and not is_reverse) else ""
+
+        v_zoom = max(1.0, min(4.50, float(getattr(scene, "video_zoom", 1.0) or 1.0)))
+        v_fx = max(0.05, min(0.95, float(getattr(scene, "video_focus_x", 0.5) or 0.5)))
+        v_fy = max(0.05, min(0.95, float(getattr(scene, "video_focus_y", 0.5) or 0.5)))
+
         if is_portrait:
+            if v_zoom > 1.02 and src_w >= 120 and src_h >= 120:
+                cw = max(64, int(round(src_w / v_zoom)))
+                ch = max(64, int(round(src_h / v_zoom)))
+                cw -= cw % 2
+                ch -= ch % 2
+                cx = max(0, min(src_w - cw, int(round(v_fx * src_w - cw * 0.5))))
+                cy = max(0, min(src_h - ch, int(round(v_fy * src_h - ch * 0.5))))
+                zoom_crop_p = f"crop={cw}:{ch}:{cx}:{cy},"
+            else:
+                zoom_crop_p = ""
             base_v = (
-                f"[0:v]scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase,"
-                f"crop={cfg.width}:{cfg.height}{tpad_expr},fps={cfg.fps},setsar=1,format=rgba[bg]"
+                f"[0:v]{zoom_crop_p}scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase,"
+                f"crop={cfg.width}:{cfg.height}{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
             )
+        elif storyboard.theme == "reel":
+            if v_zoom > 1.02 and src_w >= 120 and src_h >= 120:
+                crop_h = max(64, int(round(src_h / v_zoom)))
+                crop_h -= crop_h % 2
+                if v_zoom >= 2.20:
+                    target_ar = 0.92
+                    fg_max_h = int(cfg.height * 0.65)
+                elif v_zoom >= 1.60:
+                    target_ar = 1.02
+                    fg_max_h = int(cfg.height * 0.62)
+                else:
+                    target_ar = 1.16
+                    fg_max_h = int(cfg.height * 0.62)
+                crop_w = max(64, min(src_w, int(round(crop_h * target_ar))))
+                crop_w -= crop_w % 2
+                crop_x = max(0, min(src_w - crop_w, int(round(v_fx * src_w - crop_w * 0.5))))
+                crop_y = max(0, min(src_h - crop_h, int(round(v_fy * src_h - crop_h * 0.5))))
+                base_v = (
+                    f"[0:v]split[bg_raw][fg_raw];"
+                    f"[bg_raw]scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase,"
+                    f"crop={cfg.width}:{cfg.height},boxblur=24:4,eq=brightness=-0.18[bg2];"
+                    f"[fg_raw]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
+                    f"scale={cfg.width}:{fg_max_h}:force_original_aspect_ratio=decrease[fg2];"
+                    f"[bg2][fg2]overlay=(W-w)/2:(H-h)/2-40{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
+                )
+            else:
+                base_v = (
+                    f"[0:v]split[bg_raw][fg_raw];"
+                    f"[bg_raw]scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase,"
+                    f"crop={cfg.width}:{cfg.height},boxblur=24:4,eq=brightness=-0.16[bg2];"
+                    f"[fg_raw]scale={int(cfg.width * 0.98)}:{int(cfg.height * 0.56)}:force_original_aspect_ratio=decrease[fg2];"
+                    f"[bg2][fg2]overlay=(W-w)/2:(H-h)/2{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
+                )
         else:
             base_v = (
                 f"[0:v]split[bg_raw][fg_raw];"
                 f"[bg_raw]scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase,"
                 f"crop={cfg.width}:{cfg.height},boxblur=24:4,eq=brightness=-0.18[bg2];"
                 f"[fg_raw]scale={int(cfg.width * 0.94)}:{int(cfg.height * 0.48)}:force_original_aspect_ratio=decrease[fg2];"
-                f"[bg2][fg2]overlay=(W-w)/2:'max(H*0.21,H*0.42-h/2)'{tpad_expr},fps={cfg.fps},setsar=1,format=rgba[bg]"
+                f"[bg2][fg2]overlay=(W-w)/2:'max(H*0.21,H*0.42-h/2)'{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
             )
 
-        use_orig_audio = has_audio and scene.keep_original_audio
+        use_orig_audio = has_audio and scene.keep_original_audio and (not is_reverse)
         delay_ms = max(0, int(round(lead_pad * 1000)))
         delay_expr = f"adelay={delay_ms}|{delay_ms}," if delay_ms > 0 else ""
+        next_in_idx = 2 + len(popups_list)
+
+        sfx_wav = ""
+        has_score_sfx = False
+        if sfx_events:
+            try:
+                cand_sfx = os.path.join(work_dir, f"scene_{idx:02d}_score_sfx.wav")
+                build_scene_score_sfx_track(cand_sfx, dur, sfx_events)
+                if os.path.isfile(cand_sfx) and os.path.getsize(cand_sfx) > 100:
+                    sfx_wav = cand_sfx
+                    has_score_sfx = True
+            except Exception as sfx_err:
+                print(f"[Step 2] [ShortsMaker] 장면 {idx + 1} 득점 신호음 생성 건너뜀: {sfx_err}")
+
+        base_a_tag = "[base_a]" if has_score_sfx else "[aout]"
+        audio_inputs: List[str] = []
+        audio_filter = ""
+        audio_map = "[aout]"
 
         if has_voice and use_orig_audio:
             fade_out_st = max(0.0, dur - 0.15)
-            audio_inputs = ["-i", scene.voice_path]
+            v_idx = next_in_idx
+            next_in_idx += 1
+            audio_inputs.extend(["-i", scene.voice_path])
             audio_filter = (
                 f";[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.22,"
                 f"afade=t=in:st=0:d=0.15,afade=t=out:st={fade_out_st:.3f}:d=0.15,"
                 f"apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}[orig_a];"
-                f"[2:a]aresample=48000,aformat=channel_layouts=stereo,"
+                f"[{v_idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
                 f"afade=t=in:st=0:d=0.04,{delay_expr}"
                 f"apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}[tts_a];"
-                f"[orig_a][tts_a]amix=inputs=2:duration=first:normalize=0[aout]"
+                f"[orig_a][tts_a]amix=inputs=2:duration=first:normalize=0{base_a_tag}"
             )
-            audio_map = "[aout]"
         elif has_voice:
-            audio_inputs = ["-i", scene.voice_path]
+            v_idx = next_in_idx
+            next_in_idx += 1
+            audio_inputs.extend(["-i", scene.voice_path])
             audio_filter = (
-                f";[2:a]aresample=48000,aformat=channel_layouts=stereo,"
+                f";[{v_idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
                 f"afade=t=in:st=0:d=0.04,{delay_expr}"
-                f"apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}[aout]"
+                f"apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}{base_a_tag}"
             )
-            audio_map = "[aout]"
         elif use_orig_audio:
-            fade_out_st = max(0.0, dur - 0.15)
-            audio_filter = (
-                f";[0:a]aresample=48000,aformat=channel_layouts=stereo,"
-                f"afade=t=in:st=0:d=0.15,afade=t=out:st={fade_out_st:.3f}:d=0.15[aout]"
-            )
-            audio_inputs = []
-            audio_map = "[aout]"
+            if storyboard.theme == "reel":
+                if has_speed_change and speed < 0.95:
+                    # Smoothly fade out original clip audio over 0.25s to silence on slow-mo so BGM swells cleanly
+                    audio_filter = (
+                        f";[0:a]aresample=48000,aformat=channel_layouts=stereo,"
+                        f"highpass=f=80,volume=0.40,atrim=0:0.25,afade=t=out:st=0:d=0.25,"
+                        f"apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}{base_a_tag}"
+                    )
+                else:
+                    fade_in_d = 0.18
+                    fade_out_d = 0.14
+                    fade_out_st = max(0.0, dur - fade_out_d)
+                    audio_filter = (
+                        f";[0:a]aresample=48000,aformat=channel_layouts=stereo,"
+                        f"highpass=f=80,dynaudnorm=f=150:g=11:m=6.0:s=8.0,"
+                        f"afade=t=in:st=0:d={fade_in_d:.2f},afade=t=out:st={fade_out_st:.3f}:d={fade_out_d:.2f},"
+                        f"apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}{base_a_tag}"
+                    )
+            else:
+                fade_out_st = max(0.0, dur - 0.15)
+                tempo_expr = f",atempo={max(0.5, min(2.0, speed)):.4f}" if has_speed_change else ""
+                audio_filter = (
+                    f";[0:a]aresample=48000,aformat=channel_layouts=stereo{tempo_expr},"
+                    f"afade=t=in:st=0:d=0.15,afade=t=out:st={fade_out_st:.3f}:d=0.15,"
+                    f"apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}{base_a_tag}"
+                )
         else:
-            audio_filter = ""
-            audio_inputs = ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
-            audio_map = "2:a"
+            if has_score_sfx:
+                sfx_idx = next_in_idx
+                next_in_idx += 1
+                audio_inputs.extend(["-i", sfx_wav])
+                audio_filter = (
+                    f";[{sfx_idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
+                    f"apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}[aout]"
+                )
+                audio_map = "[aout]"
+            else:
+                null_idx = next_in_idx
+                next_in_idx += 1
+                audio_inputs.extend(["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"])
+                audio_map = f"{null_idx}:a"
+
+        if has_score_sfx and (has_voice or use_orig_audio):
+            sfx_idx = next_in_idx
+            next_in_idx += 1
+            audio_inputs.extend(["-i", sfx_wav])
+            audio_filter += (
+                f";[{sfx_idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
+                f"apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}[sfx_a];"
+                f"[base_a][sfx_a]amix=inputs=2:duration=first:normalize=0,"
+                f"alimiter=limit=0.95:level=false[aout]"
+            )
+            audio_map = "[aout]"
 
         filter_complex = (
             f"{base_v};"
             f"{overlay_chain}"
+            f"{popup_filter}"
             f"{audio_filter}"
         )
 
+        if is_reverse:
+            input_read_dur = min(src_span, max(0.35, vid_dur - start_sec)) if vid_dur > 0 else src_span
+        else:
+            input_read_dur = (src_span + 0.35) if has_speed_change else dur
+        eff_media_path = scene.media_path
+        eff_start_sec = start_sec
+        if storyboard.theme == "reel" and bool(getattr(cfg, "blur_referee_faces", False)):
+            blurred_clip_path = os.path.join(work_dir, f"refblur_scene_{idx:02d}.mp4")
+            try:
+                blur_video_clip_referee_faces(
+                    video_path=scene.media_path,
+                    output_path=blurred_clip_path,
+                    start_sec=start_sec,
+                    duration=input_read_dur,
+                )
+                if os.path.isfile(blurred_clip_path) and os.path.getsize(blurred_clip_path) > 1024:
+                    eff_media_path = blurred_clip_path
+                    eff_start_sec = 0.0
+                    print(
+                        f"[Step 2] [ShortsMaker] 장면 {idx + 1} 심판 얼굴 소형 블러 적용 완료 (상태: 성공)"
+                    )
+            except Exception as blur_err:
+                print(
+                    f"[Step 2] [ShortsMaker] 장면 {idx + 1} 심판 얼굴 블러 폴백(원본 유지): {blur_err} (상태: 실패)"
+                )
+
         base_cmd = [
             "-ss",
-            f"{start_sec:.3f}",
+            f"{eff_start_sec:.3f}",
             "-t",
-            f"{dur:.3f}",
+            f"{input_read_dur:.3f}",
             "-i",
-            scene.media_path,
+            eff_media_path,
             *overlay_inputs,
+            *popup_inputs,
             *audio_inputs,
             "-filter_complex",
             filter_complex,
@@ -645,7 +1050,7 @@ class ShortsMaker:
             cfg.audio_bitrate,
         ]
         self._run_ffmpeg_with_fallback(base_cmd, cfg, out_path)
-        return bool(use_orig_audio or has_voice)
+        return bool(use_orig_audio or has_voice or has_score_sfx)
 
     def _render_outro_scene(
         self,
@@ -707,6 +1112,37 @@ class ShortsMaker:
         info = probe_media(clip_path)
         return float(info.get("duration") or 0.0)
 
+    def _probe_video_duration(self, clip_path: str) -> float:
+        """Measure exact video stream duration so xfade and acrossfade stay locked without AAC priming drift."""
+        try:
+            ffprobe = find_ffprobe()
+            proc = run_subprocess_safe(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=duration",
+                    "-print_format",
+                    "json",
+                    clip_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                streams = (json.loads(proc.stdout or "{}") or {}).get("streams") or []
+                if streams and streams[0].get("duration") is not None:
+                    val = float(streams[0]["duration"])
+                    if val > 0:
+                        return val
+        except Exception:
+            pass
+        return self._probe_clip_duration(clip_path)
+
     def _concat_clips_demuxer(
         self,
         clips: List[str],
@@ -735,7 +1171,38 @@ class ShortsMaker:
             assembled_path,
         ]
         proc = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=180)
-        if proc.returncode != 0 or not os.path.isfile(assembled_path):
+        if proc.returncode == 0 and os.path.isfile(assembled_path) and os.path.getsize(assembled_path) > 1024:
+            return
+        # Fallback to re-encode concat when mixed phone clips have incompatible codec timebases
+        re_inputs: List[str] = []
+        concat_streams: List[str] = []
+        for idx, clip in enumerate(clips):
+            re_inputs.extend(["-i", clip])
+            concat_streams.append(f"[{idx}:v][{idx}:a]")
+        re_filter = f"{''.join(concat_streams)}concat=n={len(clips)}:v=1:a=1[vfinal][afinal]"
+        re_base = [
+            *re_inputs,
+            "-filter_complex",
+            re_filter,
+            "-map",
+            "[vfinal]",
+            "-map",
+            "[afinal]",
+            "-r",
+            str(cfg.fps),
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-b:a",
+            cfg.audio_bitrate,
+            "-movflags",
+            "+faststart",
+        ]
+        self._run_ffmpeg_with_fallback(re_base, cfg, assembled_path)
+        if not os.path.isfile(assembled_path):
             raise RuntimeError(f"FFmpeg concat demuxer failed: {proc.stderr[-500:]}")
 
     def _get_transition_for_index(self, theme: str, idx: int) -> str:
@@ -757,9 +1224,13 @@ class ShortsMaker:
 
         v_filters: List[str] = []
         a_filters: List[str] = []
+        for i, c_dur in enumerate(clip_durs):
+            a_filters.append(
+                f"[{i}:a]apad=whole_dur={max(0.1, c_dur):.4f},atrim=duration={max(0.1, c_dur):.4f},asetpts=PTS-STARTPTS[at{i}]"
+            )
         running_dur = clip_durs[0]
         prev_v = "0:v"
-        prev_a = "0:a"
+        prev_a = "at0"
 
         for i in range(1, len(clips)):
             offset = max(0.1, running_dur - t_sec)
@@ -770,7 +1241,7 @@ class ShortsMaker:
                 f"[{prev_v}][{i}:v]xfade=transition={trans_name}:duration={t_sec:.3f}:offset={offset:.3f}[{out_v}]"
             )
             a_filters.append(
-                f"[{prev_a}][{i}:a]acrossfade=d={t_sec:.3f}:c1=tri:c2=tri[{out_a}]"
+                f"[{prev_a}][at{i}]acrossfade=d={t_sec:.3f}:c1=tri:c2=tri[{out_a}]"
             )
             prev_v = out_v
             prev_a = out_a
@@ -800,6 +1271,55 @@ class ShortsMaker:
         ]
         self._run_ffmpeg_with_fallback(base_cmd, cfg, assembled_path)
 
+    def _probe_bgm_loudness(self, bgm_path: str) -> Tuple[float, float]:
+        """Measure BGM loudness (dB) and skip dead-silent/ultra-quiet intros on longer tracks."""
+        song_dur = 0.0
+        try:
+            song_dur = float(probe_audio_duration(bgm_path) or 0.0)
+        except Exception:
+            song_dur = 0.0
+
+        def _detect_mean_db(seek_sec: float) -> Optional[float]:
+            cmd = [
+                self.ffmpeg,
+                "-hide_banner",
+                "-ss",
+                f"{max(0.0, float(seek_sec)):.1f}",
+                "-t",
+                "15",
+                "-i",
+                bgm_path,
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                "-",
+            ]
+            try:
+                proc = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=10)
+                m = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", str(proc.stderr or ""))
+                if m:
+                    return float(m.group(1))
+            except Exception:
+                pass
+            return None
+
+        best_seek = 0.0
+        best_db = _detect_mean_db(0.0)
+        if best_db is None:
+            return 0.0, -17.0
+
+        if best_db < -34.0 and song_dur >= 30.0:
+            offsets = [15.0] if song_dur < 45.0 else [15.0, 30.0]
+            base_db = best_db
+            for off in offsets:
+                cand_db = _detect_mean_db(off)
+                if cand_db is not None and cand_db > best_db and cand_db >= base_db + 3.0:
+                    best_db = cand_db
+                    best_seek = off
+
+        return best_seek, max(-42.0, min(-2.0, best_db))
+
     def _mix_bgm(
         self,
         assembled_path: str,
@@ -809,53 +1329,91 @@ class ShortsMaker:
         cfg: RenderConfig,
         final_path: str,
         theme: str = "action",
+        use_ducking: bool = False,
     ) -> None:
+        if bgm_volume is not None and float(bgm_volume) <= 0.0:
+            self._finalize_no_bgm(assembled_path, final_path)
+            return
         total_dur = max(1.0, self._probe_clip_duration(assembled_path))
-        if has_voice_audio:
-            eff_vol = min(bgm_volume, 0.09 if theme == "news" else 0.13)
+        seek_sec, raw_mean_db = self._probe_bgm_loudness(bgm_path)
+        eff_bgm_vol = float(0.24 if bgm_volume is None else bgm_volume)
+        vol_ratio = max(0.25, min(2.0, eff_bgm_vol / 0.24))
+        vol_offset_db = 20.0 * math.log10(vol_ratio)
+        if use_ducking and has_voice_audio:
+            target_db = -17.5 + vol_offset_db
+            eff_vol = max(0.12, min(1.35, 10.0 ** ((target_db - raw_mean_db) / 20.0)))
+        elif has_voice_audio:
+            base_target_db = -30.5 if theme == "news" else -25.5
+            target_db = base_target_db + vol_offset_db
+            eff_vol = max(0.06, min(1.25, 10.0 ** ((target_db - raw_mean_db) / 20.0)))
         else:
-            eff_vol = bgm_volume
-        fade_out_st = max(0.0, total_dur - 2.0)
+            target_db = -16.5 + vol_offset_db
+            eff_vol = max(0.15, min(1.35, 10.0 ** ((target_db - raw_mean_db) / 20.0)))
 
-        filter_complex = (
+        fade_out_st = max(0.0, total_dur - 2.0)
+        end_trim = seek_sec + total_dur
+        print(
+            f"[Step 2] [ShortsMaker] BGM 자동 음량 보정 적용 "
+            f"(원본 {raw_mean_db:.1f}dB, 시작 +{seek_sec:.0f}s, 배율 {eff_vol:.2f}x"
+            f"{', 오토덕킹 ON' if (use_ducking and has_voice_audio) else ''})"
+        )
+
+        plain_filter = (
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,"
-            f"atrim=duration={total_dur:.3f},asetpts=PTS-STARTPTS,"
-            f"volume={eff_vol:.3f},"
+            f"atrim=start={seek_sec:.3f}:end={end_trim:.3f},asetpts=PTS-STARTPTS,"
+            f"volume={eff_vol:.3f},alimiter=limit=0.88:level=false,"
             f"afade=t=in:st=0:d=0.5,afade=t=out:st={fade_out_st:.3f}:d=2.0[bgm];"
             f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
         )
-        cmd = [
-            self.ffmpeg,
-            "-y",
-            "-i",
-            assembled_path,
-            "-stream_loop",
-            "-1",
-            "-i",
-            bgm_path,
-            "-filter_complex",
-            filter_complex,
-            "-map",
-            "0:v",
-            "-map",
-            "[aout]",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-b:a",
-            cfg.audio_bitrate,
-            "-movflags",
-            "+faststart",
-            final_path,
-        ]
-        proc = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=180)
-        if proc.returncode != 0 or not os.path.isfile(final_path):
-            raise RuntimeError(f"FFmpeg BGM mix failed: {proc.stderr[-500:]}")
+        duck_filter = (
+            f"[0:a]asplit=2[orig_mix][orig_sc];"
+            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,"
+            f"atrim=start={seek_sec:.3f}:end={end_trim:.3f},asetpts=PTS-STARTPTS,"
+            f"volume={eff_vol:.3f},afade=t=in:st=0:d=0.4,afade=t=out:st={fade_out_st:.3f}:d=1.6[bgm_raw];"
+            f"[bgm_raw][orig_sc]sidechaincompress=threshold=0.04:ratio=4.5:attack=25:release=320:makeup=1[bgm_duck];"
+            f"[orig_mix][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+            f"alimiter=limit=0.92:level=false[aout]"
+        )
+
+        filters_to_try = [duck_filter, plain_filter] if (use_ducking and has_voice_audio) else [plain_filter]
+        last_err = ""
+        for f_idx, filter_complex in enumerate(filters_to_try):
+            cmd = [
+                self.ffmpeg,
+                "-y",
+                "-i",
+                assembled_path,
+                "-stream_loop",
+                "-1",
+                "-i",
+                bgm_path,
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "0:v",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-b:a",
+                cfg.audio_bitrate,
+                "-movflags",
+                "+faststart",
+                final_path,
+            ]
+            proc = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=180)
+            if proc.returncode == 0 and os.path.isfile(final_path):
+                return
+            last_err = proc.stderr[-500:]
+            if f_idx == 0 and len(filters_to_try) > 1:
+                print(f"[Step 2] [ShortsMaker] sidechaincompress 폴백 -> 일반 믹싱 전환: {last_err[:120]}")
+        raise RuntimeError(f"FFmpeg BGM mix failed: {last_err}")
 
     def _finalize_no_bgm(self, assembled_path: str, final_path: str) -> None:
         cmd = [
@@ -903,26 +1461,54 @@ class ShortsMaker:
 
             if not thumb_src or not os.path.isfile(thumb_src):
                 return
+            if storyboard.theme != "reel" and first_scene.media_type == "image":
+                thumb_src = prepare_safe_thumbnail_source(thumb_src)
+            elif storyboard.theme == "reel" and bool(getattr(storyboard.render, "blur_referee_faces", False)):
+                try:
+                    ref_thumb_out = os.path.join(work_dir, "thumb_ref_blurred.jpg")
+                    blur_image_referee_faces_tight(thumb_src, ref_thumb_out)
+                    if os.path.isfile(ref_thumb_out) and os.path.getsize(ref_thumb_out) > 1024:
+                        thumb_src = ref_thumb_out
+                except Exception as ref_thumb_err:
+                    print(f"[Step 2] [ShortsMaker] 릴스 썸네일 심판 블러 건너뜀: {ref_thumb_err}")
 
-            title_txt = storyboard.hook_text or storyboard.thumbnail_title or storyboard.title.replace("#Shorts", "").strip()
-            badge = "합기도 뉴스" if storyboard.theme == "news" else ""
-            sub_txt = (
-                storyboard.thumbnail_title
-                if (storyboard.thumbnail_title and storyboard.thumbnail_title != title_txt)
-                else (storyboard.ending_cta or first_scene.caption or "")
-            )
-            footer_txt = (storyboard.outro.dojang_name or "라이온 체육관") if storyboard.theme != "news" else ""
+            # Apply zoom focus crop to video-frame Reel thumbnails when first_scene zooms onto athletes
+            t_zoom = float(getattr(first_scene, "video_zoom", 1.0) or 1.0)
+            if storyboard.theme == "reel" and first_scene.media_type == "video" and t_zoom > 1.02:
+                try:
+                    from PIL import Image as _PilImage, ImageOps as _PilImageOps
+
+                    with _PilImage.open(thumb_src) as _th_raw:
+                        _th_im = _PilImageOps.exif_transpose(_th_raw).convert("RGB")
+                    tw_src, th_src = _th_im.size
+                    if tw_src >= 120 and th_src >= 120:
+                        t_fx = max(0.05, min(0.95, float(getattr(first_scene, "video_focus_x", 0.5) or 0.5)))
+                        t_fy = max(0.05, min(0.95, float(getattr(first_scene, "video_focus_y", 0.5) or 0.5)))
+                        ch = max(64, int(round(th_src / t_zoom)))
+                        cw = max(64, min(tw_src, int(round(ch * 1.12))))
+                        cx0 = max(0, min(tw_src - cw, int(round(t_fx * tw_src - cw * 0.5))))
+                        cy0 = max(0, min(th_src - ch, int(round(t_fy * th_src - ch * 0.5))))
+                        zoomed_th = os.path.join(work_dir, "thumb_zoomed.jpg")
+                        _th_im.crop((cx0, cy0, cx0 + cw, cy0 + ch)).save(zoomed_th, format="JPEG", quality=93)
+                        thumb_src = zoomed_th
+                except Exception as zoom_th_err:
+                    print(f"[Step 2] [ShortsMaker] 릴스 썸네일 줌 크롭 건너뜀: {zoom_th_err}")
+
+            t_texts = build_thumbnail_series_texts(storyboard, first_caption=first_scene.caption or "")
 
             thumb_img = render_thumbnail_card(
                 image_path=thumb_src,
-                title_text=title_txt,
+                title_text=t_texts["title_text"],
                 theme=storyboard.theme,
-                badge_text=badge,
+                badge_text=t_texts["badge_text"],
                 width=storyboard.render.width,
                 height=storyboard.render.height,
                 font_path=storyboard.render.font_path,
-                subtitle_text=sub_txt,
-                footer_text=footer_txt,
+                subtitle_text=t_texts["subtitle_text"],
+                footer_text=t_texts["footer_text"],
+                series_name=storyboard.series_name,
+                episode_number=storyboard.episode_number,
+                total_episodes=storyboard.total_episodes,
             )
             thumb_path = f"{os.path.splitext(abs_out)[0]}_thumb.jpg"
             thumb_img.save(thumb_path, format="JPEG", quality=92)
@@ -993,7 +1579,7 @@ class ShortsMaker:
             if len(clip_paths) == 1:
                 shutil.copy2(clip_paths[0], assembled_path)
             else:
-                clip_durs = [self._probe_clip_duration(p) for p in clip_paths]
+                clip_durs = [self._probe_video_duration(p) for p in clip_paths]
                 use_xfade = cfg.transition_sec > 0 and all(d > cfg.transition_sec * 2.2 for d in clip_durs)
                 if use_xfade:
                     try:
@@ -1043,15 +1629,28 @@ class ShortsMaker:
                 except Exception as ticker_err:
                     print(f"[Step 2] [ShortsMaker] 상단 흐르는 띠 합성 건너뜀: {ticker_err}")
 
-            if storyboard.bgm_path and os.path.isfile(storyboard.bgm_path):
+            raw_bgm = str(storyboard.bgm_path or "").strip()
+            if raw_bgm.lower() == "auto":
+                try:
+                    from modules.sns.bgm_generator import pick_rotated_bgm
+
+                    raw_bgm = pick_rotated_bgm(mood=storyboard.mood)
+                    storyboard.bgm_path = raw_bgm
+                except Exception as bgm_res_err:
+                    print(f"[Step 2] [ShortsMaker] 자동 BGM 선택 건너뜀: {bgm_res_err}")
+                    raw_bgm = ""
+
+            eff_bgm_vol = float(0.24 if storyboard.bgm_volume is None else storyboard.bgm_volume)
+            if raw_bgm and os.path.isfile(raw_bgm) and eff_bgm_vol > 0.0:
                 self._mix_bgm(
                     assembled_path=assembled_path,
-                    bgm_path=storyboard.bgm_path,
-                    bgm_volume=storyboard.bgm_volume,
+                    bgm_path=raw_bgm,
+                    bgm_volume=eff_bgm_vol,
                     has_voice_audio=has_any_voice_audio,
                     cfg=cfg,
                     final_path=abs_out,
                     theme=storyboard.theme,
+                    use_ducking=bool(getattr(cfg, "bgm_ducking", False)),
                 )
             else:
                 self._finalize_no_bgm(assembled_path, abs_out)
@@ -1061,7 +1660,11 @@ class ShortsMaker:
                 try:
                     from modules.sns.storage_cleanup import cleanup_sns_storage
 
-                    cleanup_sns_storage(aggressive=False)
+                    out_stem = os.path.splitext(abs_out)[0]
+                    cleanup_sns_storage(
+                        aggressive=False,
+                        keep_paths=[abs_out, f"{out_stem}_thumb.jpg", f"{out_stem}_plan.json"],
+                    )
                 except Exception:
                     pass
             print(f"[Step 3] [ShortsMaker] 9:16 숏츠 렌더링 완료 -> {abs_out} (상태: 성공)")

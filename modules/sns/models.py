@@ -4,15 +4,28 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Tuple
 
-VALID_MOTIONS = ("zoom_in", "zoom_out", "pan_left", "pan_right", "zoom_punch", "none")
+VALID_MOTIONS = (
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "zoom_punch",
+    "pan_diag_tl_br",
+    "pan_diag_tr_bl",
+    "none",
+)
+VALID_SPEECH_SPEEDS = ("slow", "normal", "fast")
 VALID_MEDIA_TYPES = ("image", "video")
 VALID_MOODS = ("energetic", "warm", "epic", "news", "jump", "fun")
 VALID_MODES = ("auto", "semi")
-VALID_THEMES = ("action", "news", "kids", "series")
+VALID_THEMES = ("action", "news", "kids", "series", "reel")
+VALID_REEL_PRESETS = ("auto", "action_match", "kids_play", "growth_warm")
+VALID_COLOR_GRADES = ("", "cinema_punch", "warm_bright", "clean_film")
 VALID_VOICES = (
     "gemini_news",
     "gemini_story",
@@ -26,7 +39,8 @@ VALID_VOICES = (
     "openai_story",
     "none",
 )
-VALID_CAPTION_MODES = ("auto", "summary", "full")
+VALID_CAPTION_MODES = ("auto", "summary", "full", "snapshot")
+VALID_SCORE_SIDES = ("blue", "red", "gold")
 
 
 def _coerce_rgb(value: Any, default: Tuple[int, int, int]) -> Tuple[int, int, int]:
@@ -42,8 +56,9 @@ def _safe_float(val: Any, default: float) -> float:
     if val is None or val == "":
         return default
     try:
-        return float(val)
-    except (TypeError, ValueError):
+        out = float(val)
+        return out if math.isfinite(out) else default
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -51,8 +66,11 @@ def _safe_int(val: Any, default: int) -> int:
     if val is None or val == "":
         return default
     try:
-        return int(float(val))
-    except (TypeError, ValueError):
+        f_val = float(val)
+        if not math.isfinite(f_val):
+            return default
+        return int(f_val)
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -78,10 +96,23 @@ class SceneItem:
     order: int = 0
     fact_source: str = ""
     caption_mode: str = "auto"
+    speed_factor: float = 1.0
+    reverse: bool = False
+    video_zoom: float = 1.0
+    video_focus_x: float = 0.5
+    video_focus_y: float = 0.5
+    replay_badge: str = ""
+    score_popup_text: str = ""
+    score_popup_x: float = 0.5
+    score_popup_y: float = 0.42
+    score_popup_delay: float = 0.35
+    score_popup_side: str = "blue"
+    coach_note: str = ""
+    score_popups: List[Dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.media_type = self.media_type if self.media_type in VALID_MEDIA_TYPES else "image"
-        self.duration = max(1.0, _safe_float(self.duration, 3.0))
+        self.duration = max(0.55, _safe_float(self.duration, 3.0))
         self.start_sec = max(0.0, _safe_float(self.start_sec, 0.0))
         self.caption = _safe_str(self.caption).strip()
         self.narration = _safe_str(self.narration).strip()
@@ -91,6 +122,38 @@ class SceneItem:
         self.order = _safe_int(self.order, 0)
         self.fact_source = _safe_str(self.fact_source).strip()
         self.caption_mode = self.caption_mode if self.caption_mode in VALID_CAPTION_MODES else "auto"
+        self.speed_factor = max(0.20, min(2.20, _safe_float(self.speed_factor, 1.0)))
+        self.reverse = bool(self.reverse)
+        self.video_zoom = max(1.0, min(4.50, _safe_float(self.video_zoom, 1.0)))
+        self.video_focus_x = max(0.05, min(0.95, _safe_float(self.video_focus_x, 0.5)))
+        self.video_focus_y = max(0.05, min(0.95, _safe_float(self.video_focus_y, 0.5)))
+        self.replay_badge = _safe_str(self.replay_badge).strip()
+        self.score_popup_text = _safe_str(self.score_popup_text).strip()
+        self.score_popup_x = max(0.10, min(0.90, _safe_float(self.score_popup_x, 0.5)))
+        self.score_popup_y = max(0.18, min(0.72, _safe_float(self.score_popup_y, 0.42)))
+        self.score_popup_delay = max(0.0, min(10.0, _safe_float(self.score_popup_delay, 0.35)))
+        s_side = _safe_str(self.score_popup_side, "blue").strip().lower()
+        self.score_popup_side = s_side if s_side in VALID_SCORE_SIDES else "blue"
+        self.coach_note = _safe_str(self.coach_note).strip()
+        raw_popups = self.score_popups if isinstance(self.score_popups, list) else []
+        cleaned_popups: List[Dict[str, Any]] = []
+        for item in raw_popups[:3]:
+            if not isinstance(item, dict):
+                continue
+            p_txt = _safe_str(item.get("text"), "").strip()
+            if not p_txt:
+                continue
+            p_side = _safe_str(item.get("side"), "blue").strip().lower()
+            cleaned_popups.append(
+                {
+                    "text": p_txt,
+                    "x": max(0.10, min(0.90, _safe_float(item.get("x"), 0.5))),
+                    "y": max(0.18, min(0.72, _safe_float(item.get("y"), 0.42))),
+                    "delay": max(0.0, min(10.0, _safe_float(item.get("delay"), 0.35))),
+                    "side": p_side if p_side in VALID_SCORE_SIDES else "blue",
+                }
+            )
+        self.score_popups = cleaned_popups
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -110,6 +173,19 @@ class SceneItem:
             order=_safe_int(data.get("order"), 0),
             fact_source=_safe_str(data.get("fact_source"), ""),
             caption_mode=_safe_str(data.get("caption_mode"), "auto"),
+            speed_factor=_safe_float(data.get("speed_factor"), 1.0),
+            reverse=bool(data.get("reverse", False)),
+            video_zoom=_safe_float(data.get("video_zoom"), 1.0),
+            video_focus_x=_safe_float(data.get("video_focus_x"), 0.5),
+            video_focus_y=_safe_float(data.get("video_focus_y"), 0.5),
+            replay_badge=_safe_str(data.get("replay_badge"), ""),
+            score_popup_text=_safe_str(data.get("score_popup_text"), ""),
+            score_popup_x=_safe_float(data.get("score_popup_x"), 0.5),
+            score_popup_y=_safe_float(data.get("score_popup_y"), 0.42),
+            score_popup_delay=_safe_float(data.get("score_popup_delay"), 0.35),
+            score_popup_side=_safe_str(data.get("score_popup_side"), "blue"),
+            coach_note=_safe_str(data.get("coach_note"), ""),
+            score_popups=list(data.get("score_popups")) if isinstance(data.get("score_popups"), list) else [],
         )
 
 
@@ -175,6 +251,14 @@ class RenderConfig:
     sync_narration_subtitles: bool = True
     show_top_ticker: bool = True
     top_ticker_text: str = ""
+    target_duration_sec: float = 0.0
+    speech_speed: str = "normal"
+    dynamic_cut_split: bool = True
+    subtitle_max_chars: int = 16
+    reel_preset: str = ""
+    color_grade: str = ""
+    bgm_ducking: bool = False
+    blur_referee_faces: bool = False
 
     def __post_init__(self) -> None:
         self.width = max(360, _safe_int(self.width, 1080))
@@ -193,6 +277,18 @@ class RenderConfig:
         self.sync_narration_subtitles = bool(self.sync_narration_subtitles)
         self.show_top_ticker = bool(self.show_top_ticker)
         self.top_ticker_text = _safe_str(self.top_ticker_text).strip()
+        t_dur = _safe_float(self.target_duration_sec, 0.0)
+        self.target_duration_sec = 0.0 if t_dur <= 0.0 else max(15.0, min(90.0, t_dur))
+        sp = _safe_str(self.speech_speed, "normal").strip().lower()
+        self.speech_speed = sp if sp in VALID_SPEECH_SPEEDS else "normal"
+        self.dynamic_cut_split = bool(self.dynamic_cut_split)
+        self.subtitle_max_chars = max(10, min(32, _safe_int(self.subtitle_max_chars, 16)))
+        rp = _safe_str(self.reel_preset, "").strip().lower()
+        self.reel_preset = rp if rp in ("", "action_match", "kids_play", "growth_warm") else ""
+        cg = _safe_str(self.color_grade, "").strip().lower()
+        self.color_grade = cg if cg in VALID_COLOR_GRADES else ""
+        self.bgm_ducking = bool(self.bgm_ducking)
+        self.blur_referee_faces = bool(self.blur_referee_faces)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -212,6 +308,14 @@ class RenderConfig:
             sync_narration_subtitles=bool(True if data.get("sync_narration_subtitles") is None else data.get("sync_narration_subtitles")),
             show_top_ticker=bool(True if data.get("show_top_ticker") is None else data.get("show_top_ticker")),
             top_ticker_text=_safe_str(data.get("top_ticker_text"), ""),
+            target_duration_sec=_safe_float(data.get("target_duration_sec"), 0.0),
+            speech_speed=_safe_str(data.get("speech_speed"), "normal"),
+            dynamic_cut_split=bool(True if data.get("dynamic_cut_split") is None else data.get("dynamic_cut_split")),
+            subtitle_max_chars=_safe_int(data.get("subtitle_max_chars"), 16),
+            reel_preset=_safe_str(data.get("reel_preset"), ""),
+            color_grade=_safe_str(data.get("color_grade"), ""),
+            bgm_ducking=bool(data.get("bgm_ducking", False)),
+            blur_referee_faces=bool(data.get("blur_referee_faces", False)),
         )
 
 
@@ -248,6 +352,8 @@ class ShortsStoryboard:
         self.series_name = _safe_str(self.series_name).strip()
         self.episode_number = max(0, _safe_int(self.episode_number, 0))
         self.total_episodes = max(0, _safe_int(self.total_episodes, 0))
+        if self.total_episodes > 0 and self.episode_number > self.total_episodes:
+            self.total_episodes = self.episode_number
         self.episode_summary = _safe_str(self.episode_summary).strip()
         self.fact_check_notes = [str(n).strip() for n in (self.fact_check_notes or []) if str(n).strip()]
         self.hook_text = _safe_str(self.hook_text).strip()
@@ -295,7 +401,8 @@ class ShortsStoryboard:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ShortsStoryboard":
-        scenes_raw = data.get("scenes") or []
+        raw_scenes = data.get("scenes")
+        scenes_raw = raw_scenes if isinstance(raw_scenes, list) else []
         outro_raw = data.get("outro") or {}
         render_raw = data.get("render") or {}
         raw_tags = data.get("hashtags")
