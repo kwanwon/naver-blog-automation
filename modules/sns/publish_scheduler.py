@@ -361,6 +361,23 @@ def default_platforms_for_source_type(
     return list(desired)
 
 
+def _effective_routed_platforms(draft_item: Dict[str, Any]) -> List[str]:
+    """Resolve effective target platforms for a draft, strictly isolating 'news' and honoring preferred_platforms."""
+    src = str(draft_item.get("source_type") or "blog").strip().lower()
+    if src == "news":
+        return []
+    pref = draft_item.get("preferred_platforms")
+    if isinstance(pref, (list, tuple)):
+        cleaned: List[str] = []
+        for p in pref:
+            v = str(p or "").strip().lower()
+            if v in ("youtube", "instagram", "facebook") and v not in cleaned:
+                cleaned.append(v)
+        if cleaned:
+            return cleaned
+    return default_platforms_for_source_type(src)
+
+
 def schedule_drafts_in_order(
     draft_ids: Optional[Sequence[str]] = None,
     platforms: Optional[Sequence[str]] = ("youtube",),
@@ -409,10 +426,7 @@ def schedule_drafts_in_order(
 
         # Exclude isolated source types (e.g. 'news') BEFORE pulling later episodes of any series
         if use_source_routing:
-            targets = [
-                t for t in targets
-                if default_platforms_for_source_type(str(t.get("source_type") or "blog"))
-            ]
+            targets = [t for t in targets if _effective_routed_platforms(t)]
             if not targets:
                 return []
 
@@ -444,7 +458,7 @@ def schedule_drafts_in_order(
             tdid = str(t.get("draft_id") or "")
             if tdid not in pulled_later_ids:
                 if use_source_routing:
-                    routed_p = default_platforms_for_source_type(str(t.get("source_type") or "blog"))
+                    routed_p = _effective_routed_platforms(t)
                     if not routed_p:
                         continue
                     t["scheduled_platforms"] = routed_p
@@ -475,9 +489,7 @@ def schedule_drafts_in_order(
             it["scheduled_publish_at"] = _fmt_iso_dt(slots[did])
             if did not in pulled_later_ids:
                 if use_source_routing:
-                    it["scheduled_platforms"] = default_platforms_for_source_type(
-                        str(it.get("source_type") or "blog")
-                    )
+                    it["scheduled_platforms"] = _effective_routed_platforms(it)
                 else:
                     it["scheduled_platforms"] = list(clean_plats)
                 it["scheduled_privacy"] = clean_priv
@@ -908,6 +920,12 @@ def ensure_sns_publish_daemon_started(poll_interval_sec: float = 60.0) -> bool:
                 pass
             try:
                 maybe_run_scheduled_sns_publish()
+            except Exception:
+                pass
+            try:
+                from modules.sns.comment_manager import maybe_sync_comments_background
+
+                maybe_sync_comments_background()
             except Exception:
                 pass
             time.sleep(interval)

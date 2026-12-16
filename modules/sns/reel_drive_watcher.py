@@ -122,6 +122,20 @@ def discover_default_reel_drive_folder() -> str:
     return ""
 
 
+_VALID_REEL_PLATFORMS = ("youtube", "instagram", "facebook")
+
+
+def _normalize_reel_platforms(raw_plats: Any) -> List[str]:
+    if not isinstance(raw_plats, (list, tuple, set)):
+        return list(_VALID_REEL_PLATFORMS)
+    cleaned: List[str] = []
+    for p in raw_plats:
+        v = str(p or "").strip().lower()
+        if v in _VALID_REEL_PLATFORMS and v not in cleaned:
+            cleaned.append(v)
+    return cleaned or list(_VALID_REEL_PLATFORMS)
+
+
 def get_reel_drive_settings(settings_path: Optional[str] = None) -> Dict[str, Any]:
     """Return persisted Google Drive dedicated Reel watcher settings with smart defaults."""
     data = load_sns_automation_settings(settings_path=settings_path)
@@ -136,6 +150,7 @@ def get_reel_drive_settings(settings_path: Optional[str] = None) -> Dict[str, An
         "auto_delete": bool(data.get("reel_drive_auto_delete", True)),
         "auto_schedule": bool(data.get("reel_drive_auto_schedule", True)),
         "stability_sec": max(0, min(300, int(data.get("reel_drive_stability_sec", 25) or 25))),
+        "platforms": _normalize_reel_platforms(data.get("reel_drive_platforms")),
     }
 
 
@@ -146,6 +161,7 @@ def save_reel_drive_settings(
     auto_delete: Optional[bool] = None,
     auto_schedule: Optional[bool] = None,
     stability_sec: Optional[int] = None,
+    platforms: Optional[Sequence[str]] = None,
     settings_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Persist Google Drive Reel watcher settings atomically into sns_automation_settings.json."""
@@ -160,6 +176,8 @@ def save_reel_drive_settings(
         updates["reel_drive_auto_schedule"] = bool(auto_schedule)
     if stability_sec is not None:
         updates["reel_drive_stability_sec"] = max(0, min(300, int(stability_sec)))
+    if platforms is not None:
+        updates["reel_drive_platforms"] = _normalize_reel_platforms(list(platforms))
     if updates:
         update_sns_automation_settings(updates, settings_path=settings_path)
     return get_reel_drive_settings(settings_path=settings_path)
@@ -334,6 +352,7 @@ def maybe_process_reel_drive_folder(
             include_finish_snapshot=True,
         )
 
+        drive_plats = _normalize_reel_platforms(cfg.get("platforms"))
         created_drafts: List[Dict[str, Any]] = []
         for sb in storyboards:
             entry = enqueue_shorts_draft(
@@ -343,6 +362,7 @@ def maybe_process_reel_drive_folder(
                 extra_fields={
                     "source_drive_files": list(ready_paths),
                     "staged_source_dir": stage_dir,
+                    "preferred_platforms": list(drive_plats),
                 },
             )
             created_drafts.append(entry)

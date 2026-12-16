@@ -64,13 +64,16 @@ def _build_youtube_client(creds: Any) -> Any:
 def connect_youtube_account(
     client_secret_path: str,
     config_path: Optional[str] = None,
+    account: str = "dojang",
 ) -> Dict[str, Any]:
     """Run local browser OAuth flow with client_secret.json and store YouTube credentials securely."""
     secret_abs = os.path.abspath(str(client_secret_path or "").strip())
     if not secret_abs or not os.path.isfile(secret_abs):
         raise FileNotFoundError(f"client_secret.json 파일을 찾을 수 없습니다: {client_secret_path}")
 
-    print("[Step 1] [YouTubeAPI] 구글 OAuth 로그인 인증 시작 (상태: 시도)")
+    is_news = str(account or "").strip().lower() == "news"
+    slot_lbl = "뉴스 전용 유튜브" if is_news else "도장 유튜브"
+    print(f"[Step 1] [YouTubeAPI] {slot_lbl} 구글 OAuth 로그인 인증 시작 (상태: 시도)")
     from google_auth_oauthlib.flow import InstalledAppFlow
 
     flow = InstalledAppFlow.from_client_secrets_file(secret_abs, YOUTUBE_SCOPES)
@@ -79,7 +82,8 @@ def connect_youtube_account(
     if ca_certs and not prev_req_ca:
         os.environ["REQUESTS_CA_BUNDLE"] = ca_certs
     try:
-        creds = flow.run_local_server(port=0, prompt="consent", timeout_seconds=180)
+        oauth_prompt = "select_account consent" if is_news else "consent"
+        creds = flow.run_local_server(port=0, prompt=oauth_prompt, timeout_seconds=180)
     finally:
         if ca_certs and prev_req_ca is None:
             os.environ.pop("REQUESTS_CA_BUNDLE", None)
@@ -98,6 +102,14 @@ def connect_youtube_account(
     except Exception as ex:
         print(f"[Step 2] [YouTubeAPI] 채널명 조회 건너뜀: {ex}")
 
+    if is_news:
+        dojang_cfg = get_youtube_config(config_path=config_path, account="dojang")
+        dojang_ch_id = str(dojang_cfg.get("channel_id") or "").strip()
+        if ch_id and dojang_ch_id and ch_id == dojang_ch_id:
+            raise RuntimeError(
+                "선택한 채널이 도장 채널과 같습니다! 뉴스 전용 별도 유튜브 채널 계정으로 로그인해 주세요."
+            )
+
     save_youtube_config(
         {
             "client_secret_path": secret_abs,
@@ -107,16 +119,18 @@ def connect_youtube_account(
             "connected_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         },
         config_path=config_path,
+        account=account,
     )
-    print(f"[Step 2] [YouTubeAPI] 유튜브 채널 연결 완료 ({ch_title or ch_id or '기본 채널'}) (상태: 성공)")
-    return {"channel_id": ch_id, "channel_title": ch_title}
+    print(f"[Step 2] [YouTubeAPI] {slot_lbl} 채널 연결 완료 ({ch_title or ch_id or '기본 채널'}) (상태: 성공)")
+    return {"channel_id": ch_id, "channel_title": ch_title, "account": "news" if is_news else "dojang"}
 
 
-def _build_youtube_service(config_path: Optional[str] = None) -> Any:
-    yt_cfg = get_youtube_config(config_path=config_path)
+def _build_youtube_service(config_path: Optional[str] = None, account: str = "dojang") -> Any:
+    yt_cfg = get_youtube_config(config_path=config_path, account=account)
     raw_token = str(yt_cfg.get("token_json") or "").strip()
     if not raw_token:
-        raise RuntimeError("유튜브 계정이 아직 연결되지 않았습니다. 먼저 client_secret.json으로 연결해주세요.")
+        slot_lbl = "뉴스 전용 유튜브" if str(account or "").strip().lower() == "news" else "유튜브"
+        raise RuntimeError(f"{slot_lbl} 계정이 아직 연결되지 않았습니다. 먼저 client_secret.json으로 연결해주세요.")
 
     from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
@@ -139,15 +153,15 @@ def _build_youtube_service(config_path: Optional[str] = None) -> Any:
             raise RuntimeError(
                 f"유튜브 토큰 갱신에 실패했습니다(재연결 필요): {ref_err}"
             ) from ref_err
-        save_youtube_config({"token_json": creds.to_json()}, config_path=config_path)
+        save_youtube_config({"token_json": creds.to_json()}, config_path=config_path, account=account)
         print("[Step 2] [YouTubeAPI] 토큰 갱신 완료 (상태: 성공)")
 
     return _build_youtube_client(creds)
 
 
-def refresh_youtube_channel_info(config_path: Optional[str] = None) -> Dict[str, str]:
+def refresh_youtube_channel_info(config_path: Optional[str] = None, account: str = "dojang") -> Dict[str, str]:
     """Fetch and persist the authorized YouTube channel id and title."""
-    service = _build_youtube_service(config_path=config_path)
+    service = _build_youtube_service(config_path=config_path, account=account)
     ch_resp = service.channels().list(part="snippet", mine=True).execute()
     items = ch_resp.get("items") or []
     ch_id = str(items[0].get("id") or "") if items else ""
@@ -156,6 +170,7 @@ def refresh_youtube_channel_info(config_path: Optional[str] = None) -> Dict[str,
         save_youtube_config(
             {"channel_id": ch_id, "channel_title": ch_title},
             config_path=config_path,
+            account=account,
         )
     return {"channel_id": ch_id, "channel_title": ch_title}
 
@@ -170,6 +185,7 @@ def upload_youtube_short(
     category_id: str = "17",
     config_path: Optional[str] = None,
     service: Any = None,
+    account: str = "dojang",
 ) -> Dict[str, Any]:
     """Upload a 9:16 MP4 video as a YouTube Short with optional custom thumbnail."""
     if not video_path or not os.path.isfile(video_path):
@@ -181,7 +197,7 @@ def upload_youtube_short(
     if "Shorts" not in clean_tags and "shorts" not in [t.lower() for t in clean_tags]:
         clean_tags.append("Shorts")
 
-    yt = service if service is not None else _build_youtube_service(config_path=config_path)
+    yt = service if service is not None else _build_youtube_service(config_path=config_path, account=account)
 
     from googleapiclient.http import MediaFileUpload
 
@@ -252,9 +268,10 @@ def fetch_youtube_comments(
     max_results: int = 25,
     config_path: Optional[str] = None,
     service: Any = None,
+    account: str = "dojang",
 ) -> List[Dict[str, Any]]:
     """Fetch recent top-level comments on a specific video or across the connected channel."""
-    yt = service if service is not None else _build_youtube_service(config_path=config_path)
+    yt = service if service is not None else _build_youtube_service(config_path=config_path, account=account)
     params: Dict[str, Any] = {
         "part": "snippet",
         "maxResults": max(1, min(50, int(max_results or 25))),
@@ -263,7 +280,7 @@ def fetch_youtube_comments(
     if video_id:
         params["videoId"] = video_id
     else:
-        yt_cfg = get_youtube_config(config_path=config_path)
+        yt_cfg = get_youtube_config(config_path=config_path, account=account)
         ch_id = str(yt_cfg.get("channel_id") or "").strip()
         if not ch_id:
             ch_resp = yt.channels().list(part="id", mine=True).execute()
@@ -289,12 +306,29 @@ def fetch_youtube_comments(
             "platform": "youtube",
             "comment_id": cid,
             "video_id": vid,
+            "video_title": "",
             "author": str(c_snip.get("authorDisplayName") or "시청자"),
             "text": str(c_snip.get("textDisplay") or c_snip.get("textOriginal") or "").strip(),
             "published_at": str(c_snip.get("publishedAt") or ""),
             "permalink": f"https://www.youtube.com/watch?v={vid}&lc={cid}" if vid else "",
             "reply_count": int(t_snip.get("totalReplyCount", 0) or 0),
         })
+
+    # Batch-resolve video titles for context-aware AI replies (non-fatal if unavailable)
+    unique_vids = list(dict.fromkeys(r["video_id"] for r in results if r.get("video_id")))[:50]
+    if unique_vids:
+        try:
+            v_resp = yt.videos().list(part="snippet", id=",".join(unique_vids)).execute()
+            title_map = {
+                str(v.get("id") or ""): str(((v.get("snippet") or {}).get("title")) or "").strip()
+                for v in (v_resp.get("items") or [])
+                if v.get("id")
+            }
+            for r in results:
+                r["video_title"] = title_map.get(r["video_id"], "")
+        except Exception:
+            pass
+
     print(f"[Step 2] [YouTubeAPI] 댓글 {len(results)}건 조회 완료 (상태: 성공)")
     return results
 
@@ -304,11 +338,12 @@ def reply_youtube_comment(
     reply_text: str,
     config_path: Optional[str] = None,
     service: Any = None,
+    account: str = "dojang",
 ) -> Dict[str, Any]:
     """Post an official channel reply to a YouTube comment."""
     if not parent_comment_id or not reply_text.strip():
         raise ValueError("댓글 ID와 답글 내용이 필요합니다.")
-    yt = service if service is not None else _build_youtube_service(config_path=config_path)
+    yt = service if service is not None else _build_youtube_service(config_path=config_path, account=account)
     print(f"[Step 1] [YouTubeAPI] 댓글 답글 등록 시도 ({parent_comment_id}) (상태: 시도)")
     resp = (
         yt.comments()

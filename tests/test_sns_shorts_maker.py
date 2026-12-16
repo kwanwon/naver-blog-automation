@@ -5962,6 +5962,286 @@ class TestShortsEngine(unittest.TestCase):
             ]
             self.assertEqual(undef, [], f"Undefined names in {rel_path}: {undef}")
 
+    def test_comment_ai_tailored_reply_age_guard_phone_block_and_bg_sync(self) -> None:
+        from datetime import datetime, timezone
+        from unittest.mock import MagicMock, patch
+        import modules.sns.comment_manager as cm
+
+        # 1) Incoming phone number or URL MUST be forced to yellow (never auto-reply)
+        phone_cls = cm.classify_comment("질문드려요 010-9438-8924로 문자주세요", use_ai=False)
+        self.assertEqual(phone_cls["priority"], "yellow")
+        self.assertFalse(phone_cls["auto_reply_allowed"])
+        self.assertTrue(phone_cls["needs_attention"])
+
+        url_cls = cm.classify_comment("여기 확인하세요 https://spam.example/abc", use_ai=False)
+        self.assertEqual(url_cls["priority"], "yellow")
+        self.assertFalse(url_cls["auto_reply_allowed"])
+
+        # 2) Age guard: >30 days old comment skipped; recent comment allowed
+        fixed_now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+        self.assertTrue(cm._is_comment_too_old_for_auto_reply("2021-09-02T02:39:03Z", max_age_days=30, now=fixed_now))
+        self.assertFalse(cm._is_comment_too_old_for_auto_reply("2026-12-10T10:00:00Z", max_age_days=30, now=fixed_now))
+        self.assertFalse(cm._is_comment_too_old_for_auto_reply("", max_age_days=30, now=fixed_now))
+
+        # 3) use_ai=True when both Gemini & OpenAI fail -> NEVER auto-post legacy boilerplate
+        with (
+            patch("modules.sns.comment_manager._resolve_api_keys", return_value=("", "")),
+        ):
+            ai_fail = cm.classify_comment("이예린 귀여워", author="tester", platform="youtube", use_ai=True)
+            self.assertFalse(ai_fail["auto_reply_allowed"])
+            self.assertTrue(ai_fail.get("reply_pending_ai"))
+            self.assertEqual(ai_fail["suggested_reply"], "")
+
+        # 4) Stale cached legacy boilerplate is re-classified via AI instead of blindly resent,
+        #    and old comments (>30d) are never auto-replied
+        inbox_p = os.path.join(self.tmp_dir, "ai_inbox.json")
+        tip_p = os.path.join(self.tmp_dir, "ai_tips.json")
+        cm.save_comment_inbox(
+            [
+                {
+                    "platform": "youtube",
+                    "comment_id": "c_stale_recent",
+                    "author": "학부모A",
+                    "text": "이예린 귀여워",
+                    "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "reply_count": 0,
+                    "priority": "green",
+                    "auto_reply_allowed": True,
+                    "suggested_reply": "소중한 댓글과 응원 감사합니다! 늘 건강하고 바르게 지도하겠습니다 :)",
+                    "ai_generated": False,
+                    "replied": False,
+                    "reply_attempts": 0,
+                }
+            ],
+            inbox_path=inbox_p,
+        )
+        fetched_comments = [
+            {
+                "platform": "youtube",
+                "comment_id": "c_stale_recent",
+                "author": "학부모A",
+                "text": "이예린 귀여워",
+                "video_id": "v1",
+                "video_title": "전국체전 이서율 하이라이트",
+                "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "reply_count": 0,
+            },
+            {
+                "platform": "youtube",
+                "comment_id": "c_ancient",
+                "author": "옛시청자",
+                "text": "2:20",
+                "video_id": "v2",
+                "published_at": "2021-09-02T02:39:03Z",
+                "reply_count": 0,
+            },
+        ]
+        ai_resp = MagicMock(ok=True)
+        ai_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "priority": "green",
+                                        "reason": "아이 칭찬",
+                                        "suggested_reply": "예린이를 예쁘게 봐주셔서 감사합니다! 앞으로도 즐겁게 수련하도록 잘 지도하겠습니다.",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        with (
+            patch("modules.sns.comment_manager.get_connection_status", return_value={"youtube": {"connected": True}, "instagram": {"connected": False}, "facebook": {"connected": False}}),
+            patch("modules.sns.comment_manager.fetch_youtube_comments", return_value=fetched_comments),
+            patch("modules.sns.comment_manager._resolve_api_keys", return_value=("fake-gem-key", "")),
+            patch("modules.sns.comment_manager.requests.post", return_value=ai_resp) as mock_post,
+            patch("modules.sns.comment_manager.reply_youtube_comment") as mock_reply,
+        ):
+            res = cm.sync_and_triage_comments(
+                auto_reply_green=True,
+                auto_reply_red=True,
+                use_ai=True,
+                inbox_path=inbox_p,
+                tip_queue_path=tip_p,
+                max_comment_age_days=30,
+            )
+        self.assertEqual(res["auto_replied"], 1)
+        mock_reply.assert_called_once()
+        self.assertEqual(mock_reply.call_args[0][0], "c_stale_recent")
+        self.assertIn("예린", mock_reply.call_args[0][1])
+        self.assertNotIn("소중한 댓글과 응원 감사합니다!", mock_reply.call_args[0][1])
+        # Video title was forwarded into Gemini prompt
+        sent_prompt = mock_post.call_args[1]["json"]["contents"][0]["parts"][0]["text"]
+        self.assertIn("전국체전 이서율 하이라이트", sent_prompt)
+
+        # 5) Background auto-sync respects settings toggle and throttling
+        cfg_p = os.path.join(self.tmp_dir, "comment_auto_cfg.json")
+        cm.save_comment_auto_settings(auto_sync_enabled=False, settings_path=cfg_p)
+        cm._LAST_COMMENT_BG_TS = 0.0
+        self.assertIsNone(cm.maybe_sync_comments_background(settings_path=cfg_p, inbox_path=inbox_p, tip_queue_path=tip_p))
+
+        cm.save_comment_auto_settings(auto_sync_enabled=True, sync_interval_min=15, settings_path=cfg_p)
+        with (
+            patch("modules.sns.comment_manager.get_connection_status", return_value={"youtube": {"connected": True}}),
+            patch("modules.sns.comment_manager.sync_and_triage_comments", return_value={"fetched": 0}) as mock_sync,
+        ):
+            r1 = cm.maybe_sync_comments_background(settings_path=cfg_p, now_ts=10000.0)
+            r2 = cm.maybe_sync_comments_background(settings_path=cfg_p, now_ts=10300.0)  # +5 min -> throttled
+            r3 = cm.maybe_sync_comments_background(settings_path=cfg_p, now_ts=11000.0)  # +16.6 min -> runs
+        self.assertIsNotNone(r1)
+        self.assertIsNone(r2)
+        self.assertIsNotNone(r3)
+        self.assertEqual(mock_sync.call_count, 2)
+        cm._LAST_COMMENT_BG_TS = 0.0
+
+    def test_field_reel_preferred_platforms_and_drive_channel_selection(self) -> None:
+        from datetime import datetime
+        from modules.sns.blog_to_shorts import enqueue_shorts_draft
+        from modules.sns.models import ShortsStoryboard
+        from modules.sns.publish_scheduler import schedule_drafts_in_order
+        from modules.sns.reel_drive_watcher import get_reel_drive_settings, save_reel_drive_settings
+
+        settings_p = os.path.join(self.tmp_dir, "reel_chan_settings.json")
+        queue_p = os.path.join(self.tmp_dir, "reel_chan_queue.json")
+        hist_p = os.path.join(self.tmp_dir, "reel_chan_hist.json")
+
+        saved = save_reel_drive_settings(platforms=["instagram", "facebook"], settings_path=settings_p)
+        self.assertEqual(saved["platforms"], ["instagram", "facebook"])
+        self.assertEqual(get_reel_drive_settings(settings_path=settings_p)["platforms"], ["instagram", "facebook"])
+
+        sb_reel = ShortsStoryboard(title="현장 릴스 선택채널 테스트", series_name="현장시리즈", episode_number=1, total_episodes=2)
+        d_reel = enqueue_shorts_draft(
+            sb_reel,
+            source_type="field_reel",
+            queue_path=queue_p,
+            extra_fields={"preferred_platforms": ["youtube", "instagram"]},
+        )
+        sb_news = ShortsStoryboard(title="뉴스 격리 테스트", series_name="뉴스", episode_number=1, total_episodes=1)
+        enqueue_shorts_draft(
+            sb_news,
+            source_type="news",
+            queue_path=queue_p,
+            extra_fields={"preferred_platforms": ["youtube"]},
+        )
+
+        res = schedule_drafts_in_order(
+            draft_ids=None,
+            platforms=None,
+            queue_path=queue_p,
+            settings_path=settings_p,
+            history_path=hist_p,
+            now=datetime(2026, 12, 16, 10, 0, 0),
+            start_daemon=False,
+            auto_route_by_source=True,
+        )
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["draft_id"], d_reel["draft_id"])
+        self.assertEqual(res[0]["platforms"], ["youtube", "instagram"])
+
+    def test_separate_news_youtube_account_isolation_and_same_channel_guard(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from modules.sns.token_store import (
+            clear_platform_credentials,
+            get_connection_status,
+            get_youtube_config,
+            save_youtube_config,
+        )
+        from modules.sns.youtube_uploader import connect_youtube_account
+
+        cred_p = os.path.join(self.tmp_dir, "sns_creds_multi.json")
+        save_youtube_config(
+            {"token_json": '{"token":"dojang"}', "channel_id": "UC_DOJANG", "channel_title": "라이온체육관"},
+            config_path=cred_p,
+            account="dojang",
+        )
+        save_youtube_config(
+            {"token_json": '{"token":"news"}', "channel_id": "UC_NEWS", "channel_title": "합기도 뉴스TV"},
+            config_path=cred_p,
+            account="news",
+        )
+        st = get_connection_status(config_path=cred_p)
+        self.assertTrue(st["youtube"]["connected"])
+        self.assertEqual(st["youtube"]["channel_title"], "라이온체육관")
+        self.assertTrue(st["youtube_news"]["connected"])
+        self.assertEqual(st["youtube_news"]["channel_title"], "합기도 뉴스TV")
+
+        # Clearing youtube_news leaves Dojang intact
+        clear_platform_credentials("youtube_news", config_path=cred_p)
+        st2 = get_connection_status(config_path=cred_p)
+        self.assertTrue(st2["youtube"]["connected"])
+        self.assertFalse(st2["youtube_news"]["connected"])
+
+        # Same-channel safety guard blocks connecting Dojang channel into News slot
+        dummy_secret = os.path.join(self.tmp_dir, "client_secret.json")
+        with open(dummy_secret, "w", encoding="utf-8") as f:
+            json.dump({"installed": {"client_id": "x"}}, f)
+
+        fake_creds = MagicMock()
+        fake_creds.to_json.return_value = '{"token":"same"}'
+        fake_flow = MagicMock()
+        fake_flow.run_local_server.return_value = fake_creds
+        fake_svc = MagicMock()
+        fake_svc.channels.return_value.list.return_value.execute.return_value = {
+            "items": [{"id": "UC_DOJANG", "snippet": {"title": "라이온체육관"}}]
+        }
+        with (
+            patch("google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file", return_value=fake_flow),
+            patch("modules.sns.youtube_uploader._build_youtube_client", return_value=fake_svc),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                connect_youtube_account(dummy_secret, config_path=cred_p, account="news")
+        self.assertIn("도장 채널과 같습니다", str(ctx.exception))
+        self.assertEqual(get_youtube_config(config_path=cred_p, account="news").get("token_json"), "")
+
+    def test_news_tab_password_lock_pbkdf2_and_machine_unlock(self) -> None:
+        from unittest.mock import patch
+        from modules.sns.token_store import (
+            has_news_tab_password_configured,
+            is_news_tab_unlocked_on_machine,
+            save_news_tab_password,
+            set_news_tab_unlocked_on_machine,
+            verify_news_tab_password,
+        )
+
+        lock_cfg = os.path.join(self.tmp_dir, "news_lock_settings.json")
+        with (
+            patch.dict(os.environ, {"LION_NEWS_TAB_PW_HASH": "", "LION_NEWS_TAB_PASSWORD": ""}, clear=False),
+            patch("modules.sns.token_store._load_dotenv_news_lock_values", return_value={}),
+        ):
+            self.assertFalse(has_news_tab_password_configured(settings_path=lock_cfg))
+            self.assertFalse(verify_news_tab_password("", settings_path=lock_cfg))
+            self.assertFalse(verify_news_tab_password("anything", settings_path=lock_cfg))
+            self.assertFalse(is_news_tab_unlocked_on_machine(settings_path=lock_cfg))
+
+            with self.assertRaises(ValueError):
+                save_news_tab_password("123", settings_path=lock_cfg)
+
+            pw_hash = save_news_tab_password("lion-admin-99", settings_path=lock_cfg)
+            self.assertTrue(pw_hash.startswith("pbkdf2_sha256$"))
+            with open(lock_cfg, "r", encoding="utf-8") as f:
+                raw_json = f.read()
+            self.assertNotIn("lion-admin-99", raw_json)
+
+            self.assertTrue(has_news_tab_password_configured(settings_path=lock_cfg))
+            self.assertTrue(verify_news_tab_password("lion-admin-99", settings_path=lock_cfg))
+            self.assertFalse(verify_news_tab_password("wrong-pass", settings_path=lock_cfg))
+
+            set_news_tab_unlocked_on_machine(True, settings_path=lock_cfg)
+            self.assertTrue(is_news_tab_unlocked_on_machine(settings_path=lock_cfg))
+
+            # Changing password automatically invalidates previous machine unlock token
+            save_news_tab_password("new-secret-77", settings_path=lock_cfg)
+            self.assertFalse(is_news_tab_unlocked_on_machine(settings_path=lock_cfg))
+            self.assertFalse(verify_news_tab_password("lion-admin-99", settings_path=lock_cfg))
+            self.assertTrue(verify_news_tab_password("new-secret-77", settings_path=lock_cfg))
+
 
 if __name__ == "__main__":
     unittest.main()

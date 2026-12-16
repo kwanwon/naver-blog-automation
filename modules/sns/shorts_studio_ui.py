@@ -32,10 +32,12 @@ from modules.sns.blog_to_shorts import (
     plan_blog_to_shorts,
 )
 from modules.sns.comment_manager import (
+    get_comment_auto_settings,
     load_comment_inbox,
     load_tip_queue,
     mark_comment_resolved,
     mark_tip_status,
+    save_comment_auto_settings,
     send_manual_reply,
     sync_and_triage_comments,
 )
@@ -89,9 +91,17 @@ from modules.sns.storage_cleanup import (
     remove_managed_output_artifacts,
 )
 from modules.sns.token_store import (
+    clear_platform_credentials,
     get_connection_status,
     get_meta_config,
     get_sns_credentials_path,
+    get_youtube_config,
+    has_news_tab_password_configured,
+    is_developer_machine,
+    is_news_tab_unlocked_on_machine,
+    save_news_tab_password,
+    set_news_tab_unlocked_on_machine,
+    verify_news_tab_password,
 )
 from modules.sns.topic_matcher import TOPIC_PRESETS, get_next_episode_number, match_topic_media
 from modules.sns.tts_narrator import VOICE_PROFILES
@@ -106,7 +116,7 @@ from modules.sns.two_track_automator import (
     save_studio_ui_defaults,
     update_sns_automation_settings,
 )
-from modules.sns.youtube_uploader import connect_youtube_account
+from modules.sns.youtube_uploader import connect_youtube_account, upload_youtube_short
 from utils.path_utils import get_app_data_dir
 
 _THEME_OPTIONS = [
@@ -279,6 +289,8 @@ def build_shorts_studio_tab(
         "news_active_series_idx": 0,
         "news_output_mp4": "",
         "news_thumb_jpg": "",
+        "news_unlocked": is_news_tab_unlocked_on_machine(),
+        "news_yt_connected": False,
         "busy": False,
         "bgm_catalog": list_bgm_catalog(),
         "active_subtab": 0,
@@ -396,8 +408,10 @@ def build_shorts_studio_tab(
     # --- Persisted Automation Settings ---
     _raw_auto_cfg = load_sns_automation_settings()
     _saved_auto_route = bool(_raw_auto_cfg.get("auto_route_by_source", True))
-    _saved_auto_green = bool(_raw_auto_cfg.get("comment_auto_reply_green", True))
-    _saved_auto_red = bool(_raw_auto_cfg.get("comment_auto_reply_red", True))
+    _comment_auto_cfg = get_comment_auto_settings()
+    _saved_auto_sync = bool(_comment_auto_cfg.get("auto_sync_enabled", True))
+    _saved_auto_green = bool(_comment_auto_cfg.get("auto_reply_green", True))
+    _saved_auto_red = bool(_comment_auto_cfg.get("auto_reply_red", True))
 
     # --- Top Connection Badges (Header & Settings mirror) ---
     yt_status_chip = ft.Container(padding=ft.padding.symmetric(horizontal=8, vertical=4), border_radius=8)
@@ -406,6 +420,15 @@ def build_shorts_studio_tab(
     yt_settings_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
     ig_settings_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
     fb_settings_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
+    news_yt_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
+    btn_news_upload_yt_ref: Dict[str, Any] = {"btn": None}
+
+    def _sync_news_upload_btn_state() -> None:
+        btn = btn_news_upload_yt_ref.get("btn")
+        if btn is None:
+            return
+        mp4_ok = bool(state.get("news_output_mp4")) and os.path.isfile(str(state.get("news_output_mp4") or ""))
+        btn.disabled = not (mp4_ok and bool(state.get("news_yt_connected")))
 
     def _refresh_sns_status_badges() -> None:
         st = get_connection_status()
@@ -439,6 +462,20 @@ def build_shorts_studio_tab(
                     weight=ft.FontWeight.W_600,
                     color=txt_color,
                 )
+
+        news_yt_info = st.get("youtube_news", {})
+        news_yt_ok = bool(news_yt_info.get("connected"))
+        state["news_yt_connected"] = news_yt_ok
+        news_yt_lbl = str(news_yt_info.get("label") or ("연결됨" if news_yt_ok else "미연결"))
+        news_yt_chip.bgcolor = ft.Colors.GREEN_50 if news_yt_ok else ft.Colors.GREY_100
+        news_yt_chip.border = ft.border.all(1, ft.Colors.GREEN_300 if news_yt_ok else ft.Colors.GREY_300)
+        news_yt_chip.content = ft.Text(
+            f"📺 뉴스 전용 유튜브: {news_yt_lbl}",
+            size=12,
+            weight=ft.FontWeight.W_600,
+            color=ft.Colors.GREEN_900 if news_yt_ok else ft.Colors.BLUE_GREY_700,
+        )
+        _sync_news_upload_btn_state()
         _safe_update()
 
     # --- Studio Creation Controls (Sub-tab 2: Dojang AI Shorts ONLY) ---
@@ -1128,6 +1165,19 @@ def build_shorts_studio_tab(
             ft.dropdown.Option("red", "🔴 홍선수 집중"),
         ],
     )
+    cb_reel_yt = ft.Checkbox(label="🎬 유튜브 숏츠", value=True)
+    cb_reel_ig = ft.Checkbox(label="📸 인스타 릴스", value=True)
+    cb_reel_fb = ft.Checkbox(label="📘 페이스북 릴스", value=True)
+
+    def _selected_inline_reel_platforms() -> List[str]:
+        plats: List[str] = []
+        if cb_reel_yt.value:
+            plats.append("youtube")
+        if cb_reel_ig.value:
+            plats.append("instagram")
+        if cb_reel_fb.value:
+            plats.append("facebook")
+        return plats
 
     def _refresh_inline_reel_files_txt() -> None:
         vids: List[str] = list(state.get("reel_videos") or [])
@@ -1157,6 +1207,13 @@ def build_shorts_studio_tab(
             inline_reel_status_txt.value = "⚠️ 먼저 [🎥 도장 동영상 선택]으로 동영상 파일을 1개 이상 골라주세요."
             inline_reel_status_txt.color = ft.Colors.ORANGE_800
             _notify("먼저 도장 동영상을 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
+            _safe_update()
+            return
+        picked_reel_plats = _selected_inline_reel_platforms()
+        if not picked_reel_plats:
+            inline_reel_status_txt.value = "⚠️ 올릴 SNS 채널(유튜브·인스타·페북)을 1개 이상 체크해주세요."
+            inline_reel_status_txt.color = ft.Colors.ORANGE_800
+            _notify("올릴 채널을 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
             _safe_update()
             return
         if _guard_busy():
@@ -1216,26 +1273,29 @@ def build_shorts_studio_tab(
                             source_type="field_reel",
                             output_mp4=rendered_mp4 if ep_i == 0 else "",
                             thumbnail_path=thumb_path if ep_i == 0 else "",
+                            extra_fields={"preferred_platforms": list(picked_reel_plats)},
                         )
                     )
                 draft_entry = created_entries[0]
                 state["storyboard"] = sb
                 state["series_storyboards"] = sbs
                 state["active_series_idx"] = 0
-                cb_pub_yt.value = True
-                cb_pub_ig.value = True
-                cb_pub_fb.value = True
+                cb_pub_yt.value = "youtube" in picked_reel_plats
+                cb_pub_ig.value = "instagram" in picked_reel_plats
+                cb_pub_fb.value = "facebook" in picked_reel_plats
                 _rebuild_scene_rows()
                 _set_output_ready(rendered_mp4, thumb_path, title=sb.title)
                 _render_draft_queue()
                 preset_lbl = REEL_PRESET_SPECS.get(sb.render.reel_preset, {}).get("label", "현장 릴스")
+                plat_ko_map = {"youtube": "유튜브", "instagram": "인스타", "facebook": "페북"}
+                plats_lbl = "·".join(plat_ko_map.get(p, p) for p in picked_reel_plats)
                 part_note = f" · 총 {len(sbs)}부작 자동 분할 (시리즈 20분 간격 예약 가능)" if len(sbs) > 1 else ""
-                done_msg = f"✅ 유튜브·인스타·페북 현장 릴스 완성! ({preset_lbl} · {len(sb.scenes)}컷{part_note})"
+                done_msg = f"✅ {plats_lbl} 현장 릴스 완성! ({preset_lbl} · {len(sb.scenes)}컷{part_note})"
                 inline_reel_status_txt.value = done_msg
                 inline_reel_status_txt.color = ft.Colors.GREEN_800
                 status_text.value = done_msg
                 _notify(
-                    f"📸 현장 릴스 {len(sbs)}편 완성! ({draft_entry.get('title', '')}) — 대기함에서 확인 후 유튜브·인스타·페북 예약하세요.",
+                    f"📸 현장 릴스 {len(sbs)}편 완성! ({draft_entry.get('title', '')}) — 대기함에서 [{plats_lbl}] 예약·업로드하세요.",
                     ft.Colors.PINK_700,
                 )
             except Exception as ex:
@@ -2133,6 +2193,7 @@ def build_shorts_studio_tab(
                 btn_news_play.disabled = not os.path.isfile(final_mp4)
                 btn_news_thumb.disabled = not bool(thumb_ok)
                 btn_news_copy_meta.disabled = False
+                _sync_news_upload_btn_state()
                 news_status_text.value = (
                     f"🎉 뉴스 영상 로컬 저장 완료: {os.path.basename(final_mp4)} (도장 채널 대기함 미등록 · 별도 보관)"
                 )
@@ -2189,6 +2250,130 @@ def build_shorts_studio_tab(
     btn_news_copy_meta.on_click = _on_news_copy_meta
     btn_full_auto.on_click = lambda _: _run_generate_plan(auto_render=True)
     btn_render_semi.on_click = _on_render_semi_click
+
+    # --- News Dedicated YouTube Channel Connect & Manual Upload (Strictly Isolated from Dojang) ---
+    news_yt_privacy_dd = ft.Dropdown(
+        label="뉴스 공개 설정",
+        value="unlisted",
+        width=155,
+        dense=True,
+        text_size=12,
+        options=[
+            ft.dropdown.Option("unlisted", "🔗 일부 공개 (추천)"),
+            ft.dropdown.Option("private", "🔒 비공개"),
+            ft.dropdown.Option("public", "🌐 전체 공개"),
+        ],
+    )
+
+    def _connect_news_youtube_with_secret(secret_path: str) -> None:
+        if not secret_path or not os.path.isfile(secret_path):
+            _notify("client_secret.json 파일을 찾을 수 없습니다.", ft.Colors.ORANGE_700)
+            return
+        if _guard_busy():
+            return
+        _set_busy(True, "뉴스 전용 유튜브 구글 로그인 창 여는 중... 뉴스 채널 계정으로 로그인하세요.")
+
+        def _bg() -> None:
+            try:
+                info = connect_youtube_account(secret_path, account="news")
+                _refresh_sns_status_badges()
+                _notify(
+                    f"📺 뉴스 전용 유튜브 연결 완료! ({info.get('channel_title') or '뉴스 채널'})",
+                    ft.Colors.GREEN_700,
+                )
+            except Exception as ex:
+                _notify(f"뉴스 유튜브 연결 오류: {ex}", ft.Colors.RED_700)
+            finally:
+                _set_busy(False)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _on_connect_news_yt_click(_e=None) -> None:
+        existing_secret = str(
+            get_youtube_config(account="news").get("client_secret_path")
+            or get_youtube_config(account="dojang").get("client_secret_path")
+            or ""
+        ).strip()
+        if existing_secret and os.path.isfile(existing_secret):
+            _connect_news_youtube_with_secret(existing_secret)
+            return
+        _pick_files(
+            lambda paths: _connect_news_youtube_with_secret(paths[0]) if paths else None,
+            prompt="뉴스 전용 유튜브 연결용 client_secret.json 선택",
+            allowed_extensions=["json"],
+            allow_multiple=False,
+        )
+
+    def _on_disconnect_news_yt_click(_e=None) -> None:
+        clear_platform_credentials("youtube_news")
+        _refresh_sns_status_badges()
+        _notify("뉴스 전용 유튜브 연결을 해제했습니다.", ft.Colors.BLUE_GREY_700)
+
+    def _on_upload_news_youtube(_e=None) -> None:
+        mp4_p = str(state.get("news_output_mp4") or "").strip()
+        if not mp4_p or not os.path.isfile(mp4_p):
+            _notify("먼저 뉴스 영상을 렌더링해주세요.", ft.Colors.ORANGE_700)
+            return
+        if not state.get("news_yt_connected"):
+            _notify("먼저 [🔗 뉴스 전용 유튜브 연결]로 별도 채널을 연결해주세요.", ft.Colors.ORANGE_700)
+            return
+        if _guard_busy():
+            return
+        nsb = _sync_news_fields_to_sb()
+        title_txt = (nsb.title if nsb else os.path.splitext(os.path.basename(mp4_p))[0]) or "합기도 뉴스 #Shorts"
+        desc_txt = nsb.description if nsb else ""
+        tags_list = list(nsb.hashtags) if nsb else ["합기도", "뉴스", "Shorts"]
+        thumb_p = str(state.get("news_thumb_jpg") or "")
+        priv_val = str(news_yt_privacy_dd.value or "unlisted")
+        news_progress_bar.visible = True
+        news_progress_bar.value = None
+        news_status_text.value = "🚀 뉴스 전용 유튜브 채널에 업로드 중..."
+        news_status_text.color = ft.Colors.RED_800
+        _set_busy(True, "뉴스 전용 유튜브 업로드 중...")
+
+        def _bg() -> None:
+            try:
+                yt_res = upload_youtube_short(
+                    video_path=mp4_p,
+                    title=title_txt,
+                    description=desc_txt,
+                    tags=tags_list,
+                    privacy_status=priv_val,
+                    thumbnail_path=thumb_p,
+                    account="news",
+                )
+                url = str(yt_res.get("url") or "")
+                news_status_text.value = f"✅ 뉴스 전용 유튜브 게시 완료! {url}"
+                news_status_text.color = ft.Colors.GREEN_800
+                pub_res = {
+                    "succeeded": ["youtube"],
+                    "failed": [],
+                    "results": {"youtube": yt_res},
+                    "success_msgs": [f"뉴스 전용 유튜브 ✅ {url}"],
+                    "failure_msgs": [],
+                }
+                _notify("📺 뉴스 전용 유튜브 업로드 완료!", ft.Colors.GREEN_700)
+                show_upload_result_dialog(page, f"[뉴스 채널] {title_txt}", pub_res=pub_res)
+            except Exception as ex:
+                news_status_text.value = f"❌ 뉴스 업로드 오류: {ex}"
+                news_status_text.color = ft.Colors.RED_700
+                _notify(f"뉴스 업로드 오류: {ex}", ft.Colors.RED_700)
+                show_upload_result_dialog(page, f"[뉴스 채널] {title_txt}", error_msg=str(ex))
+            finally:
+                news_progress_bar.visible = False
+                _set_busy(False)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    btn_news_upload_yt = ft.ElevatedButton(
+        text="🚀 뉴스 전용 유튜브에 올리기",
+        icon=ft.Icons.CLOUD_UPLOAD,
+        bgcolor=ft.Colors.RED_700,
+        color=ft.Colors.WHITE,
+        disabled=True,
+        on_click=_on_upload_news_youtube,
+    )
+    btn_news_upload_yt_ref["btn"] = btn_news_upload_yt
 
     # --- Meta Account Connect Dialog ---
     def _open_meta_connect_dialog(_e=None) -> None:
@@ -2708,10 +2893,14 @@ def build_shorts_studio_tab(
         d_cnt = int(state.get("draft_badge_count") or 0)
         t_cnt = int(state.get("tip_count") or 0)
         m_cnt = int(state.get("must_see_count") or 0)
+        news_unlocked = bool(state.get("news_unlocked"))
         nav_buttons[0].text = f"📥 대기함 · 예약 ({d_cnt})" if d_cnt > 0 else "📥 대기함 · 예약"
         nav_buttons[1].text = "📸 현장 릴스 · 드라이브"
         nav_buttons[2].text = "🎬 도장 AI 숏츠"
-        nav_buttons[3].text = f"📰 뉴스 · 제보 ({t_cnt})" if t_cnt > 0 else "📰 뉴스 · 제보"
+        if news_unlocked:
+            nav_buttons[3].text = f"📰 뉴스 · 제보 ({t_cnt})" if t_cnt > 0 else "📰 뉴스 · 제보"
+        else:
+            nav_buttons[3].text = "🔒 뉴스 · 제보"
         nav_buttons[4].text = f"⚙️ 설정 · 계정 · 댓글 🔔({m_cnt})" if m_cnt > 0 else "⚙️ 설정 · 계정 · 댓글"
 
     def _render_draft_queue() -> None:
@@ -2753,7 +2942,12 @@ def build_shorts_studio_tab(
             did = str(d.get("draft_id") or "")
             d_src = str(d.get("source_type") or "blog")
             d_src_lbl = src_ko.get(d_src, d_src)
-            default_plats = default_platforms_for_source_type(d_src)
+            pref_plats = [
+                str(p).strip().lower()
+                for p in (d.get("preferred_platforms") or [])
+                if str(p).strip().lower() in ("youtube", "instagram", "facebook")
+            ]
+            default_plats = [] if d_src == "news" else (pref_plats or default_platforms_for_source_type(d_src))
             default_p_lbl = (
                 "·".join(plat_ko.get(p, p) for p in default_plats)
                 if default_plats
@@ -2787,16 +2981,24 @@ def build_shorts_studio_tab(
 
             rem_plats_for_row = [str(p).strip().lower() for p in (d.get("remaining_platforms") or []) if str(p).strip()]
 
-            def _make_draft_handlers(target_id: str, target_title: str, partial_rem: List[str], row_source: str):
+            def _make_draft_handlers(
+                target_id: str,
+                target_title: str,
+                partial_rem: List[str],
+                row_source: str,
+                row_pref_plats: List[str],
+            ):
                 def _resolve_row_targets() -> List[str]:
                     if bool(auto_route_sw.value):
-                        routed = default_platforms_for_source_type(row_source)
-                        if not routed and row_source == "news":
+                        if row_source == "news":
                             _notify(
                                 "뉴스 초안은 도장 채널에 자동 업로드되지 않습니다. 별도 뉴스 채널 연동 후 이용하세요.",
                                 ft.Colors.ORANGE_800,
                             )
-                        return routed
+                            return []
+                        if row_pref_plats:
+                            return list(row_pref_plats)
+                        return default_platforms_for_source_type(row_source)
                     return _selected_step4_platforms()
 
                 def _approve(_ev) -> None:
@@ -2882,6 +3084,7 @@ def build_shorts_studio_tab(
                 str(d.get("title") or ""),
                 rem_plats_for_row if d_status == "partial_failed" else [],
                 d_src,
+                pref_plats,
             )
             action_btns: List[ft.Control] = []
             if d_mp4 and os.path.isfile(d_mp4):
@@ -2991,20 +3194,51 @@ def build_shorts_studio_tab(
         selectable=True,
     )
 
-    def _on_reel_drive_cfg_change(_e=None) -> None:
+    saved_drive_plats = list(reel_drive_cfg.get("platforms") or ["youtube", "instagram", "facebook"])
+    cb_drive_yt = ft.Checkbox(label="🎬 유튜브 숏츠", value="youtube" in saved_drive_plats)
+    cb_drive_ig = ft.Checkbox(label="📸 인스타 릴스", value="instagram" in saved_drive_plats)
+    cb_drive_fb = ft.Checkbox(label="📘 페이스북 릴스", value="facebook" in saved_drive_plats)
+
+    def _selected_drive_platforms() -> List[str]:
+        plats: List[str] = []
+        if cb_drive_yt.value:
+            plats.append("youtube")
+        if cb_drive_ig.value:
+            plats.append("instagram")
+        if cb_drive_fb.value:
+            plats.append("facebook")
+        return plats
+
+    def _on_reel_drive_cfg_change(e=None) -> None:
+        sel_plats = _selected_drive_platforms()
+        if not sel_plats:
+            if e is not None and getattr(e, "control", None) is not None:
+                e.control.value = True
+            else:
+                cb_drive_yt.value = True
+            _safe_update()
+            _notify("드라이브 자동 업로드 채널은 최소 1개 이상 선택해야 합니다.", ft.Colors.ORANGE_700)
+            return
         saved = save_reel_drive_settings(
             enabled=bool(reel_drive_sw.value),
             auto_delete=bool(reel_autodel_sw.value),
+            platforms=sel_plats,
         )
         if saved.get("enabled") and saved.get("folder"):
             ensure_reel_drive_folder(saved["folder"])
         reel_drive_path_txt.value = f"📂 현재 감시 폴더: {saved.get('folder') or '미지정'}"
         _safe_update()
+        p_ko = {"youtube": "유튜브", "instagram": "인스타", "facebook": "페북"}
+        p_lbl = "·".join(p_ko.get(p, p) for p in saved.get("platforms", sel_plats))
         _notify(
             f"구글 드라이브 릴스 감시: {'켜짐' if saved['enabled'] else '꺼짐'} · "
-            f"완료 시 자동 삭제 {'ON' if saved['auto_delete'] else 'OFF'}",
+            f"채널 [{p_lbl}] · 완료 시 자동 삭제 {'ON' if saved['auto_delete'] else 'OFF'}",
             ft.Colors.PINK_700,
         )
+
+    cb_drive_yt.on_change = _on_reel_drive_cfg_change
+    cb_drive_ig.on_change = _on_reel_drive_cfg_change
+    cb_drive_fb.on_change = _on_reel_drive_cfg_change
 
     def _apply_reel_drive_dir(folder_p: str) -> None:
         if not folder_p:
@@ -3101,33 +3335,37 @@ def build_shorts_studio_tab(
     # --- Comment Inbox Controls (Sub-tab 4: Dojang Settings & Comments) ---
     def _on_comment_auto_cfg_change(_e=None) -> None:
         try:
-            update_sns_automation_settings(
-                {
-                    "comment_auto_reply_green": bool(cb_auto_green.value),
-                    "comment_auto_reply_red": bool(cb_auto_red.value),
-                }
+            save_comment_auto_settings(
+                auto_sync_enabled=bool(cb_auto_sync_comments.value),
+                auto_reply_green=bool(cb_auto_green.value),
+                auto_reply_red=bool(cb_auto_red.value),
             )
         except Exception:
             pass
 
+    cb_auto_sync_comments = ft.Switch(
+        label="🤖 15분마다 댓글 자동 수집 · AI 맞춤 답글 ON (직접 확인 댓글 제외)",
+        value=_saved_auto_sync,
+        on_change=_on_comment_auto_cfg_change,
+    )
     cb_auto_green = ft.Checkbox(
-        label="🟢 응원·칭찬 댓글 자동 답글",
+        label="🟢 응원·칭찬 댓글 AI 자동 답글",
         value=_saved_auto_green,
         on_change=_on_comment_auto_cfg_change,
     )
     cb_auto_red = ft.Checkbox(
-        label="🔴 체험·수강료 문의 1차 안내 자동 답글",
+        label="🔴 체험·수강료 문의 1차 AI 안내 답글",
         value=_saved_auto_red,
         on_change=_on_comment_auto_cfg_change,
     )
     cb_must_see_only = ft.Checkbox(label="🔔 꼭 봐야 할 댓글만 보기 (🔴 문의 · 🟡 주의)", value=True)
     comment_counts_text = ft.Text("", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.TEAL_800)
     comment_status_text = ft.Text(
-        "🟡 민감·항의 댓글은 자동 답글하지 않고 여기에 모아드립니다. (제보 댓글은 [📰 뉴스 · 제보] 탭에 별도 분리됨)",
+        "🟡 항의·논쟁·전화번호·민감 댓글은 절대 자동 답글하지 않고 여기에 모아드립니다.",
         size=12,
         color=ft.Colors.AMBER_900,
     )
-    comment_inbox_col = ft.Column([], spacing=6, scroll=ft.ScrollMode.AUTO, height=260)
+    comment_inbox_col = ft.Column([], spacing=6, scroll=ft.ScrollMode.AUTO, height=280)
 
     def _render_comment_inbox() -> None:
         all_items = load_comment_inbox()
@@ -3135,9 +3373,14 @@ def build_shorts_studio_tab(
         must_see_items = [it for it in all_items if (it.get("needs_attention") and not it.get("resolved"))]
         state["must_see_count"] = len(must_see_items)
         _render_news_tips()
-        comment_counts_text.value = (
-            f"📊 수집된 댓글 전체 {len(all_items)}건 · 🔔 꼭 봐야 할 댓글 {len(must_see_items)}건 · 🕵️ 제보(뉴스 탭 분리) {len(tips)}건"
-        )
+        if state.get("news_unlocked"):
+            comment_counts_text.value = (
+                f"📊 수집된 댓글 전체 {len(all_items)}건 · 🔔 꼭 봐야 할 댓글 {len(must_see_items)}건 · 🕵️ 제보(뉴스 탭 분리) {len(tips)}건"
+            )
+        else:
+            comment_counts_text.value = (
+                f"📊 수집된 댓글 전체 {len(all_items)}건 · 🔔 꼭 봐야 할 댓글 {len(must_see_items)}건"
+            )
 
         show_must_see = bool(cb_must_see_only.value)
         filtered = must_see_items if show_must_see else all_items
@@ -3158,34 +3401,78 @@ def build_shorts_studio_tab(
             badge = "🟡 주의·직접확인" if prio == "yellow" else ("🔴 체험·상담문의" if prio == "red" else "🟢 일반응원")
             bg = ft.Colors.AMBER_50 if prio == "yellow" else (ft.Colors.RED_50 if prio == "red" else ft.Colors.GREEN_50)
             plat_lbl = {"youtube": "유튜브", "instagram": "인스타", "facebook": "페북"}.get(item.get("platform", ""), "SNS")
-            reply_box = ft.TextField(
-                label="답글 작성",
-                value=str(item.get("reply_text") or item.get("suggested_reply") or ""),
-                text_size=12,
-                dense=True,
-                expand=True,
-            )
+            is_replied = bool(item.get("replied"))
+            pub_date = str(item.get("published_at") or item.get("created_at") or "")[:10]
+            vid_title = str(item.get("video_title") or "").strip()
+            meta_suffix = f" · {pub_date}" if pub_date else ""
+            if vid_title:
+                meta_suffix += f" · 🎬 {vid_title[:28]}"
 
-            def _make_actions(c_obj: Dict[str, Any], r_field: ft.TextField):
-                def _send(_ev) -> None:
-                    r_txt = (r_field.value or "").strip()
-                    if not r_txt:
-                        return
-                    try:
-                        send_manual_reply(str(c_obj["platform"]), str(c_obj["comment_id"]), r_txt)
-                        _render_comment_inbox()
-                        _notify("댓글 답글을 등록했습니다!", ft.Colors.GREEN_700)
-                    except Exception as ex:
-                        _notify(f"답글 전송 오류: {ex}", ft.Colors.RED_700)
-
+            def _make_resolve_fn(c_obj: Dict[str, Any]):
                 def _resolve(_ev) -> None:
                     mark_comment_resolved(str(c_obj["comment_id"]))
                     _render_comment_inbox()
 
-                return _send, _resolve
+                return _resolve
 
-            send_fn, res_fn = _make_actions(item, reply_box)
-            status_tag = "✅ 답글됨" if item.get("replied") else "⏳ 미답글"
+            res_fn = _make_resolve_fn(item)
+
+            if is_replied:
+                rep_mode = str(item.get("reply_mode") or "")
+                mode_lbl = "✅ 직접 답글 완료" if rep_mode == "manual" else "✅ 자동 답글 완료"
+                rep_at = str(item.get("replied_at") or "").replace("T", " ")[5:16]
+                status_tag = f"{mode_lbl} ({rep_at})" if rep_at else mode_lbl
+                sent_txt = str(item.get("reply_text") or item.get("suggested_reply") or "").strip()
+                bottom_ctrl: ft.Control = ft.Container(
+                    padding=ft.padding.symmetric(horizontal=10, vertical=6),
+                    border_radius=6,
+                    bgcolor=ft.Colors.WHITE,
+                    border=ft.border.all(1, ft.Colors.GREEN_200),
+                    content=ft.Text(
+                        f"💬 등록된 답글: {sent_txt}" if sent_txt else "💬 답글이 이미 등록되었습니다.",
+                        size=12,
+                        color=ft.Colors.GREEN_900,
+                        selectable=True,
+                    ),
+                )
+            else:
+                skip_reason = str(item.get("auto_reply_skipped_reason") or "").strip()
+                if prio == "yellow":
+                    status_tag = "🟡 직접 답글 필요 (자동 차단)"
+                elif skip_reason:
+                    status_tag = f"⏸️ {skip_reason}"
+                elif item.get("reply_pending_ai"):
+                    status_tag = "⏳ AI 답글 대기 중"
+                else:
+                    status_tag = "⏳ 미답글"
+
+                reply_box = ft.TextField(
+                    label="직접 답글 작성",
+                    value=str(item.get("suggested_reply") or ""),
+                    text_size=12,
+                    dense=True,
+                    expand=True,
+                )
+
+                def _make_send_fn(c_obj: Dict[str, Any], r_field: ft.TextField):
+                    def _send(_ev) -> None:
+                        r_txt = (r_field.value or "").strip()
+                        if not r_txt:
+                            return
+                        try:
+                            send_manual_reply(str(c_obj["platform"]), str(c_obj["comment_id"]), r_txt)
+                            _render_comment_inbox()
+                            _notify("댓글 답글을 등록했습니다!", ft.Colors.GREEN_700)
+                        except Exception as ex:
+                            _notify(f"답글 전송 오류: {ex}", ft.Colors.RED_700)
+
+                    return _send
+
+                bottom_ctrl = ft.Row(
+                    [reply_box, ft.ElevatedButton("답글 전송", on_click=_make_send_fn(item, reply_box), height=36)],
+                    spacing=6,
+                )
+
             cards.append(
                 ft.Container(
                     padding=10,
@@ -3199,7 +3486,7 @@ def build_shorts_studio_tab(
                                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                                 controls=[
                                     ft.Text(
-                                        f"[{plat_lbl}] {badge} · {item.get('author', '시청자')} ({status_tag})",
+                                        f"[{plat_lbl}] {badge} · {item.get('author', '시청자')}{meta_suffix} ({status_tag})",
                                         size=12,
                                         weight=ft.FontWeight.BOLD,
                                     ),
@@ -3207,7 +3494,7 @@ def build_shorts_studio_tab(
                                 ],
                             ),
                             ft.Text(str(item.get("text") or ""), size=12, color=ft.Colors.BLUE_GREY_900),
-                            ft.Row([reply_box, ft.ElevatedButton("답글 전송", on_click=send_fn, height=36)], spacing=6),
+                            bottom_ctrl,
                         ],
                     ),
                 )
@@ -3255,6 +3542,209 @@ def build_shorts_studio_tab(
         threading.Thread(target=_bg_clean, daemon=True).start()
 
     # =========================================================================
+    # News Tab Password Lock Gate (Admin-Only · Locked for Distributed Users)
+    # =========================================================================
+    panel_news_lock = ft.Container(expand=True, padding=24, alignment=ft.alignment.top_center)
+
+    def _relock_news_tab(_e=None) -> None:
+        try:
+            set_news_tab_unlocked_on_machine(False)
+        except Exception:
+            pass
+        state["news_unlocked"] = False
+        _refresh_subtab_labels()
+        _render_comment_inbox()
+        _rebuild_news_lock_view()
+        if state.get("active_subtab") == 3:
+            subtab_host.content = panel_news_lock
+        _safe_update()
+        _notify("🔒 뉴스 · 제보 탭을 다시 잠갔습니다.", ft.Colors.BLUE_GREY_700)
+
+    def _open_change_news_pw_dialog(_e=None) -> None:
+        cur_pw_f = ft.TextField(label="현재 비밀번호", password=True, can_reveal_password=True, text_size=12)
+        new_pw_f = ft.TextField(label="새 비밀번호 (4자 이상)", password=True, can_reveal_password=True, text_size=12)
+        cfm_pw_f = ft.TextField(label="새 비밀번호 확인", password=True, can_reveal_password=True, text_size=12)
+        dlg_err = ft.Text("", size=12, color=ft.Colors.RED_700)
+
+        def _do_change(_ev) -> None:
+            if has_news_tab_password_configured() and not verify_news_tab_password(cur_pw_f.value or ""):
+                dlg_err.value = "❌ 현재 비밀번호가 일치하지 않습니다."
+                _safe_update()
+                return
+            npw = (new_pw_f.value or "").strip()
+            if len(npw) < 4:
+                dlg_err.value = "❌ 새 비밀번호는 4자 이상이어야 합니다."
+                _safe_update()
+                return
+            if npw != (cfm_pw_f.value or "").strip():
+                dlg_err.value = "❌ 새 비밀번호 확인이 일치하지 않습니다."
+                _safe_update()
+                return
+            try:
+                save_news_tab_password(npw)
+                set_news_tab_unlocked_on_machine(True)
+                _close_dialog(dlg)
+                _notify("🔑 뉴스 · 제보 탭 비밀번호를 변경했습니다.", ft.Colors.GREEN_700)
+            except Exception as ex:
+                dlg_err.value = f"❌ 저장 오류: {ex}"
+                _safe_update()
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("🔑 뉴스 · 제보 탭 비밀번호 변경", weight=ft.FontWeight.BOLD),
+            content=ft.Container(
+                width=400,
+                content=ft.Column(
+                    tight=True,
+                    spacing=8,
+                    controls=[cur_pw_f, new_pw_f, cfm_pw_f, dlg_err],
+                ),
+            ),
+            actions=[
+                ft.TextButton("취소", on_click=lambda _: _close_dialog(dlg)),
+                ft.ElevatedButton("변경 저장", bgcolor=ft.Colors.RED_700, color=ft.Colors.WHITE, on_click=_do_change),
+            ],
+        )
+        _open_dialog(dlg)
+
+    def _rebuild_news_lock_view() -> None:
+        has_pw = has_news_tab_password_configured()
+        is_dev = is_developer_machine()
+        lock_msg = ft.Text("", size=12, color=ft.Colors.RED_700)
+
+        if has_pw or not is_dev:
+            pw_input = ft.TextField(
+                label="관리자 비밀번호 입력",
+                password=True,
+                can_reveal_password=True,
+                width=320,
+                text_size=13,
+            )
+            cb_remember = ft.Checkbox(label="이 PC에서 잠금 해제 유지", value=True)
+
+            def _try_unlock(_ev=None) -> None:
+                raw_pw = (pw_input.value or "").strip()
+                if verify_news_tab_password(raw_pw):
+                    state["news_unlocked"] = True
+                    if cb_remember.value:
+                        try:
+                            set_news_tab_unlocked_on_machine(True)
+                        except Exception:
+                            pass
+                    pw_input.value = ""
+                    _refresh_subtab_labels()
+                    _render_news_tips()
+                    _render_comment_inbox()
+                    if len(subtab_panels) > 3:
+                        subtab_host.content = subtab_panels[3]
+                    _safe_update()
+                    _notify("🔓 뉴스 · 제보 탭 잠금이 해제되었습니다.", ft.Colors.GREEN_700)
+                else:
+                    pw_input.value = ""
+                    lock_msg.value = (
+                        "❌ 비밀번호가 일치하지 않습니다."
+                        if has_pw
+                        else "❌ 이 배포 버전에서는 관리자 전용 기능이 잠겨 있습니다."
+                    )
+                    _safe_update()
+
+            pw_input.on_submit = _try_unlock
+            card_controls: List[ft.Control] = [
+                ft.Text("🔒 관리자 전용 공간 — 뉴스 · 제보", size=17, weight=ft.FontWeight.BOLD, color=ft.Colors.RED_900),
+                ft.Text(
+                    "이 탭은 도장 운영자(대표자) 전용 기능입니다.\n"
+                    "배포 버전에서는 기본적으로 잠겨 있으며, 관리자 비밀번호를 입력해야 열 수 있습니다.",
+                    size=12,
+                    color=ft.Colors.BLUE_GREY_700,
+                ),
+                pw_input,
+                cb_remember,
+                ft.ElevatedButton(
+                    text="🔓 잠금 해제",
+                    icon=ft.Icons.LOCK_OPEN,
+                    bgcolor=ft.Colors.RED_700,
+                    color=ft.Colors.WHITE,
+                    on_click=_try_unlock,
+                ),
+                lock_msg,
+            ]
+        else:
+            # First-time setup ONLY on developer's machine (modules/.developer_mode is stripped from release builds)
+            new_pw = ft.TextField(
+                label="관리자 비밀번호 설정 (4자 이상)",
+                password=True,
+                can_reveal_password=True,
+                width=320,
+                text_size=13,
+            )
+            cfm_pw = ft.TextField(
+                label="비밀번호 확인",
+                password=True,
+                can_reveal_password=True,
+                width=320,
+                text_size=13,
+            )
+            cb_remember = ft.Checkbox(label="이 PC에서 잠금 해제 유지", value=True)
+
+            def _setup_first_pw(_ev=None) -> None:
+                p1 = (new_pw.value or "").strip()
+                p2 = (cfm_pw.value or "").strip()
+                if len(p1) < 4:
+                    lock_msg.value = "❌ 비밀번호는 4자 이상으로 입력해주세요."
+                    _safe_update()
+                    return
+                if p1 != p2:
+                    lock_msg.value = "❌ 비밀번호 확인이 일치하지 않습니다."
+                    _safe_update()
+                    return
+                try:
+                    save_news_tab_password(p1)
+                    if cb_remember.value:
+                        set_news_tab_unlocked_on_machine(True)
+                    state["news_unlocked"] = True
+                    _refresh_subtab_labels()
+                    _render_news_tips()
+                    _render_comment_inbox()
+                    if len(subtab_panels) > 3:
+                        subtab_host.content = subtab_panels[3]
+                    _safe_update()
+                    _notify("🔐 관리자 비밀번호 설정 및 잠금 해제 완료!", ft.Colors.GREEN_700)
+                except Exception as ex:
+                    lock_msg.value = f"❌ 설정 오류: {ex}"
+                    _safe_update()
+
+            cfm_pw.on_submit = _setup_first_pw
+            card_controls = [
+                ft.Text("🔑 관리자 전용 비밀번호 최초 설정", size=17, weight=ft.FontWeight.BOLD, color=ft.Colors.RED_900),
+                ft.Text(
+                    "대표님 전용 [뉴스 · 제보] 탭 비밀번호를 한 번만 설정해 두면,\n"
+                    "배포자 PC에서는 잠겨 있고 대표님만 비밀번호로 열 수 있습니다. (단방향 암호화 해시 저장)",
+                    size=12,
+                    color=ft.Colors.BLUE_GREY_700,
+                ),
+                new_pw,
+                cfm_pw,
+                cb_remember,
+                ft.ElevatedButton(
+                    text="🔐 비밀번호 설정 및 열기",
+                    icon=ft.Icons.VPN_KEY,
+                    bgcolor=ft.Colors.RED_700,
+                    color=ft.Colors.WHITE,
+                    on_click=_setup_first_pw,
+                ),
+                lock_msg,
+            ]
+
+        panel_news_lock.content = ft.Container(
+            width=480,
+            padding=24,
+            border_radius=14,
+            bgcolor=ft.Colors.WHITE,
+            border=ft.border.all(1, ft.Colors.RED_200),
+            content=ft.Column(spacing=12, tight=True, controls=card_controls),
+        )
+
+    # =========================================================================
     # Build 5 Dedicated Sub-Tab Panels (Dojang 0..2, Isolated News 3, Settings 4)
     # =========================================================================
     subtab_host = ft.Container(expand=True)
@@ -3272,15 +3762,22 @@ def build_shorts_studio_tab(
             else:
                 btn.bgcolor = ft.Colors.WHITE
                 btn.color = ft.Colors.RED_800 if i == 3 else ft.Colors.BLUE_GREY_800
-        subtab_host.content = subtab_panels[idx]
-        if idx == 0:
-            _render_draft_queue()
-            _render_upload_history()
-        elif idx == 3:
-            _render_news_tips()
-        elif idx == 4:
-            _refresh_sns_status_badges()
-            _render_comment_inbox()
+        if idx == 3:
+            if state.get("news_unlocked"):
+                subtab_host.content = subtab_panels[3]
+                _refresh_sns_status_badges()
+                _render_news_tips()
+            else:
+                _rebuild_news_lock_view()
+                subtab_host.content = panel_news_lock
+        else:
+            subtab_host.content = subtab_panels[idx]
+            if idx == 0:
+                _render_draft_queue()
+                _render_upload_history()
+            elif idx == 4:
+                _refresh_sns_status_badges()
+                _render_comment_inbox()
         _safe_update()
 
     # --- Panel 0: 📥 대기함 · 예약 ---
@@ -3408,6 +3905,17 @@ def build_shorts_studio_tab(
                             ),
                         ),
                         ft.Row(spacing=10, wrap=True, controls=[reel_drive_sw, reel_autodel_sw]),
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Text("📤 드라이브 자동 업로드 채널:", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.PINK_900),
+                                cb_drive_yt,
+                                cb_drive_ig,
+                                cb_drive_fb,
+                            ],
+                        ),
                         reel_drive_path_txt,
                         ft.Row(
                             spacing=8,
@@ -3472,6 +3980,17 @@ def build_shorts_studio_tab(
                             spacing=8,
                             wrap=True,
                             controls=[inline_reel_preset_dd, inline_reel_dur_dd, inline_reel_focus_dd],
+                        ),
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Text("📤 올릴 채널 선택:", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.PINK_900),
+                                cb_reel_yt,
+                                cb_reel_ig,
+                                cb_reel_fb,
+                            ],
                         ),
                         ft.Row(
                             spacing=8,
@@ -3663,28 +4182,71 @@ def build_shorts_studio_tab(
                             spacing=8,
                             controls=[
                                 ft.Text(
-                                    "📺 뉴스 · 이슈 전용 공간 (도장 채널과 완전 분리)",
+                                    "📺 뉴스 · 이슈 전용 공간 (도장 채널과 완전 분리 · 관리자 전용)",
                                     size=15,
                                     weight=ft.FontWeight.BOLD,
                                     color=ft.Colors.RED_900,
                                 ),
-                                ft.OutlinedButton(
-                                    text="📂 완성 영상 폴더 열기",
-                                    icon=ft.Icons.FOLDER_OPEN,
-                                    height=32,
-                                    on_click=lambda _: _open_path_or_notify(_get_sns_outputs_dir(), "완성 영상 폴더"),
+                                ft.Row(
+                                    spacing=6,
+                                    wrap=True,
+                                    controls=[
+                                        ft.OutlinedButton(
+                                            text="📂 완성 영상 폴더",
+                                            icon=ft.Icons.FOLDER_OPEN,
+                                            height=32,
+                                            on_click=lambda _: _open_path_or_notify(_get_sns_outputs_dir(), "완성 영상 폴더"),
+                                        ),
+                                        ft.OutlinedButton(
+                                            text="🔑 비번 변경",
+                                            height=32,
+                                            on_click=_open_change_news_pw_dialog,
+                                        ),
+                                        ft.OutlinedButton(
+                                            text="🔒 다시 잠그기",
+                                            height=32,
+                                            on_click=_relock_news_tab,
+                                        ),
+                                    ],
                                 ),
                             ],
                         ),
                         ft.Text(
-                            "• 도장 채널(라이온체육관 @lionhapki)과 알고리즘이 섞이지 않도록 뉴스·제보 기능을 이 탭으로 완전히 분리했습니다.",
+                            "• 도장 채널(라이온체육관)과 계정이 완전히 분리되어 있으며, 뉴스 영상은 절대 도장 자동 업로드 대기함에 섞이지 않습니다.",
                             size=12,
                             color=ft.Colors.BLUE_GREY_900,
                         ),
                         ft.Text(
-                            "• 새 뉴스 전용 채널 구상 확정 후 별도 계정을 연동할 예정이며, 현재 만든 뉴스 영상은 로컬 폴더에만 저장되고 도장 자동 업로드 대기함에 섞이지 않습니다.",
+                            "• 아래에서 뉴스 전용 유튜브 채널을 별도 연결하면, 완성된 뉴스 영상을 뉴스 채널로만 수동 업로드할 수 있습니다. (실수로 도장 채널 선택 시 자동 차단)",
                             size=12,
                             color=ft.Colors.BLUE_GREY_900,
+                        ),
+                        ft.Divider(height=6, color=ft.Colors.RED_100),
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                news_yt_chip,
+                                ft.ElevatedButton(
+                                    text="🔗 뉴스 전용 유튜브 연결",
+                                    bgcolor=ft.Colors.RED_700,
+                                    color=ft.Colors.WHITE,
+                                    height=34,
+                                    on_click=_on_connect_news_yt_click,
+                                ),
+                                ft.OutlinedButton(
+                                    text="📂 다른 인증 JSON 선택",
+                                    height=34,
+                                    on_click=lambda _: _pick_files(
+                                        lambda paths: _connect_news_youtube_with_secret(paths[0]) if paths else None,
+                                        prompt="뉴스 전용 유튜브 client_secret.json 파일 선택",
+                                        allowed_extensions=["json"],
+                                        allow_multiple=False,
+                                    ),
+                                ),
+                                ft.TextButton("🔌 연결 해제", on_click=_on_disconnect_news_yt_click),
+                            ],
                         ),
                     ],
                 ),
@@ -3754,6 +4316,12 @@ def build_shorts_studio_tab(
                                 btn_news_copy_meta,
                             ],
                         ),
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[news_yt_privacy_dd, btn_news_upload_yt],
+                        ),
                         news_progress_bar,
                         news_status_text,
                     ],
@@ -3790,8 +4358,8 @@ def build_shorts_studio_tab(
         padding=ft.padding.only(left=12, right=12, bottom=16),
         controls=[
             _build_section_card(
-                "🔗 SNS 계정 연결",
-                "유튜브·인스타·페북 계정을 한 번만 연결해두면 자동 업로드와 댓글 관리가 동작합니다.",
+                "🔗 도장 SNS 계정 연결 (도장 숏츠 · 현장 릴스 전용)",
+                "도장 유튜브·인스타·페북 계정을 한 번만 연결해두면 자동 업로드와 AI 댓글 관리가 동작합니다.",
                 ft.Column(
                     spacing=10,
                     controls=[
@@ -3858,12 +4426,13 @@ def build_shorts_studio_tab(
                 ),
             ),
             _build_section_card(
-                "🔔 꼭 봐야 할 댓글함 (도장 댓글 자동 답글 + 중요 문의 분리)",
-                "응원·문의 댓글은 자동 답글하고, 항의·민감 댓글만 모아 확인합니다. (제보 댓글은 [📰 뉴스 · 제보] 탭에 분리됨)",
+                "🔔 꼭 봐야 할 댓글함 (AI 맞춤 자동 답글 + 중요 문의 분리)",
+                "응원·문의 댓글은 15분마다 AI가 댓글 내용에 맞춰 자연스럽게 자동 답글하고, 항의·논쟁·전화번호 포함 댓글은 절대 자동 답글하지 않고 여기에 모아드립니다.",
                 ft.Column(
                     spacing=10,
                     controls=[
                         comment_counts_text,
+                        cb_auto_sync_comments,
                         ft.Row(spacing=10, wrap=True, controls=[cb_auto_green, cb_auto_red, cb_must_see_only]),
                         ft.Row(
                             spacing=10,
@@ -3892,7 +4461,7 @@ def build_shorts_studio_tab(
         "📥 대기함 · 예약",
         "📸 현장 릴스 · 드라이브",
         "🎬 도장 AI 숏츠",
-        "📰 뉴스 · 제보",
+        "📰 뉴스 · 제보" if state.get("news_unlocked") else "🔒 뉴스 · 제보",
         "⚙️ 설정 · 계정 · 댓글",
     ]
     for idx_tab, lbl in enumerate(nav_specs):
