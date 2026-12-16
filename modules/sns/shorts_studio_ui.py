@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Beginner-friendly Flet UI for the v2.0 Shorts Studio (Semi-Auto & Full-Auto)."""
+"""Beginner-friendly Flet UI for the v2.0 Shorts Studio (5 Dedicated Sub-Tabs: Dojang + Isolated News)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import threading
 import time
 import weakref
 import webbrowser
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import flet as ft
 
@@ -31,11 +31,6 @@ from modules.sns.blog_to_shorts import (
     load_draft_queue,
     plan_blog_to_shorts,
 )
-from modules.sns.shorts_editor_window import (
-    launch_shorts_editor_window,
-    open_blog_shorts_series_popup,
-    show_upload_result_dialog,
-)
 from modules.sns.comment_manager import (
     load_comment_inbox,
     load_tip_queue,
@@ -49,9 +44,18 @@ from modules.sns.media_utils import (
     VIDEO_EXTS,
     expand_media_inputs,
     load_default_outro_config,
+    pick_files_cross_platform,
+    pick_folder_cross_platform,
 )
 from modules.sns.meta_uploader import connect_meta_account
 from modules.sns.models import SceneItem, ShortsStoryboard
+from modules.sns.news_researcher import (
+    PRESET_NEWS_QUERIES,
+    anonymize_storyboard,
+    load_case_folder,
+    plan_case_storyline,
+    search_hapkido_news,
+)
 from modules.sns.publish_scheduler import (
     cancel_scheduled_draft,
     default_platforms_for_source_type,
@@ -67,16 +71,13 @@ from modules.sns.reel_drive_watcher import (
     maybe_process_reel_drive_folder,
     save_reel_drive_settings,
 )
-from modules.sns.reel_editor import REEL_PRESET_SPECS, build_field_reel_storyboard, plan_field_reel_series
-from modules.sns.news_researcher import (
-    PRESET_NEWS_QUERIES,
-    anonymize_storyboard,
-    load_case_folder,
-    plan_case_storyline,
-    search_hapkido_news,
+from modules.sns.reel_editor import REEL_PRESET_SPECS, plan_field_reel_series
+from modules.sns.shorts_editor_window import (
+    launch_shorts_editor_window,
+    open_blog_shorts_series_popup,
+    show_upload_result_dialog,
 )
 from modules.sns.shorts_pipeline import build_storyboard, render_storyboard, resolve_bgm_selection
-from modules.sns.sns_copywriter import _resolve_api_keys
 from modules.sns.sns_dispatcher import (
     get_upload_history_path,
     load_upload_history,
@@ -93,16 +94,18 @@ from modules.sns.token_store import (
     get_sns_credentials_path,
 )
 from modules.sns.topic_matcher import TOPIC_PRESETS, get_next_episode_number, match_topic_media
+from modules.sns.tts_narrator import VOICE_PROFILES
 from modules.sns.two_track_automator import (
     build_daily_band_digest_draft,
     get_auto_shorts_target_duration,
     get_band_digest_settings,
     get_studio_ui_defaults,
+    load_sns_automation_settings,
     save_auto_shorts_target_duration,
     save_band_digest_settings,
     save_studio_ui_defaults,
+    update_sns_automation_settings,
 )
-from modules.sns.tts_narrator import VOICE_PROFILES
 from modules.sns.youtube_uploader import connect_youtube_account
 from utils.path_utils import get_app_data_dir
 
@@ -111,8 +114,10 @@ _THEME_OPTIONS = [
     ("news", "🔥 이슈·뉴스 (합기도 뉴스·브리핑)"),
     ("kids", "🎉 키즈·활기 (레크레이션·도장 홍보)"),
     ("series", "📚 시리즈·티칭 (단계별 교육·EP)"),
-    ("reel", "📸 현장 릴스 (인스타·페북)"),
+    ("reel", "📸 현장 릴스 (유튜브·인스타·페북)"),
 ]
+
+_DOJANG_THEME_OPTIONS = [opt for opt in _THEME_OPTIONS if opt[0] != "news"]
 
 _PACE_OPTIONS = [
     ("fast", "⚡ 숏폼 임팩트 (15~22초)"),
@@ -120,6 +125,8 @@ _PACE_OPTIONS = [
     ("teaching", "📚 티칭·정보 (약 40초 · 추천)"),
     ("news", "📰 뉴스·심층 (60~85초)"),
 ]
+
+_DOJANG_PACE_OPTIONS = [opt for opt in _PACE_OPTIONS if opt[0] != "news"]
 
 _VOICE_OPTIONS = [(k, v["label"]) for k, v in VOICE_PROFILES.items()]
 
@@ -135,26 +142,28 @@ _MOTION_OPTIONS = [
 _DURATION_OPTIONS = ["1.8", "2.0", "2.5", "3.0", "3.5", "4.0", "5.0", "6.0", "7.5", "9.0"]
 
 
-def _open_path_in_os(path: str) -> None:
+def _open_path_in_os(path: str) -> bool:
     if not path or not os.path.exists(path):
-        return
+        return False
     if sys.platform == "darwin":
         subprocess.Popen(["open", path])
     elif sys.platform == "win32":
         os.startfile(os.path.normpath(path))  # type: ignore[attr-defined]
     else:
         subprocess.Popen(["xdg-open", path])
+    return True
 
 
-def _open_containing_folder(file_path: str) -> None:
+def _open_containing_folder(file_path: str) -> bool:
     if not file_path or not os.path.exists(file_path):
-        return
+        return False
     if sys.platform == "darwin":
         subprocess.Popen(["open", "-R", file_path])
     elif sys.platform == "win32":
         subprocess.Popen(["explorer", "/select,", os.path.normpath(file_path)])
     else:
         subprocess.Popen(["xdg-open", os.path.dirname(file_path)])
+    return True
 
 
 class _AudioPreviewPlayer:
@@ -177,7 +186,7 @@ class _AudioPreviewPlayer:
                     pass
             self._proc = None
 
-    def play(self, audio_path: str, on_done=None) -> None:
+    def play(self, audio_path: str, on_done: Optional[Callable[[], None]] = None) -> None:
         self.stop()
         if not audio_path or not os.path.isfile(audio_path):
             return
@@ -217,12 +226,12 @@ def _build_section_card(title: str, subtitle: str, body: ft.Control) -> ft.Conta
             [
                 ft.Column(
                     [
-                        ft.Text(title, size=16, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_GREY_900),
+                        ft.Text(title, size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_GREY_900),
                         ft.Text(subtitle, size=12, color=ft.Colors.BLUE_GREY_600),
                     ],
                     spacing=2,
                 ),
-                ft.Divider(height=12, color=ft.Colors.BLUE_GREY_50),
+                ft.Divider(height=10, color=ft.Colors.BLUE_GREY_50),
                 body,
             ],
             spacing=10,
@@ -230,8 +239,22 @@ def _build_section_card(title: str, subtitle: str, body: ft.Control) -> ft.Conta
     )
 
 
-def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] = None) -> ft.Control:
-    """Build the isolated v2.0 Shorts Studio UI tab (Semi-Auto & Full-Auto)."""
+def build_shorts_studio_tab(
+    page: ft.Page,
+    controller: Optional[Dict[str, Any]] = None,
+    *,
+    start_background_tasks: Optional[bool] = None,
+) -> ft.Control:
+    """Build the isolated v2.0 Shorts Studio UI tab with 5 dedicated sub-tabs (Dojang + Isolated News)."""
+    if start_background_tasks is None:
+        _in_test = (
+            "unittest" in sys.modules
+            or "pytest" in sys.modules
+            or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        )
+        run_bg_tasks = not _in_test
+    else:
+        run_bg_tasks = bool(start_background_tasks)
     try:
         ensure_default_bgms()
     except Exception as bgm_init_err:
@@ -240,16 +263,28 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
     default_outro = load_default_outro_config()
     default_outro.enabled = False
 
-    state: Dict[str, object] = {
+    state: Dict[str, Any] = {
         "media_paths": [],
+        "reel_videos": [],
         "storyboard": None,
         "case_folder_path": "",
         "series_storyboards": [],
         "active_series_idx": 0,
         "last_output_mp4": "",
         "last_thumb_jpg": "",
+        "last_rendered_sb_key": None,
+        "news_media_paths": [],
+        "news_storyboard": None,
+        "news_series_storyboards": [],
+        "news_active_series_idx": 0,
+        "news_output_mp4": "",
+        "news_thumb_jpg": "",
         "busy": False,
         "bgm_catalog": list_bgm_catalog(),
+        "active_subtab": 0,
+        "draft_badge_count": 0,
+        "tip_count": 0,
+        "must_see_count": 0,
     }
 
     def _safe_update() -> None:
@@ -272,9 +307,143 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         except Exception:
             pass
 
-    # --- Step 1 Controls ---
+    def _open_dialog(dlg: ft.AlertDialog) -> None:
+        try:
+            page.open(dlg)
+            return
+        except Exception:
+            pass
+        try:
+            page.dialog = dlg
+            dlg.open = True
+            _safe_update()
+        except Exception:
+            pass
+
+    def _close_dialog(dlg: ft.AlertDialog) -> None:
+        try:
+            page.close(dlg)
+            return
+        except Exception:
+            pass
+        try:
+            dlg.open = False
+            _safe_update()
+        except Exception:
+            pass
+
+    def _open_path_or_notify(path: str, label: str = "파일/폴더") -> None:
+        if not _open_path_in_os(path):
+            _notify(f"{label} 경로를 찾을 수 없습니다.", ft.Colors.ORANGE_700)
+
+    def _guard_busy() -> bool:
+        if state.get("busy"):
+            _notify("⏳ 다른 작업이 진행 중입니다. 완료 후 다시 눌러주세요.", ft.Colors.ORANGE_700)
+            return True
+        return False
+
+    # --- Unified Cross-Platform File & Folder Pickers (2 controls in page.overlay) ---
+    file_picker_slot: Dict[str, Any] = {"fn": None}
+    folder_picker_slot: Dict[str, Any] = {"fn": None}
+
+    def _on_studio_file_picker_result(e: ft.FilePickerResultEvent) -> None:
+        cb = file_picker_slot.get("fn")
+        if callable(cb):
+            cb(e)
+
+    def _on_studio_folder_picker_result(e: ft.FilePickerResultEvent) -> None:
+        cb = folder_picker_slot.get("fn")
+        if callable(cb):
+            cb(e)
+
+    studio_file_picker = ft.FilePicker(on_result=_on_studio_file_picker_result)
+    studio_folder_picker = ft.FilePicker(on_result=_on_studio_folder_picker_result)
+    try:
+        page.overlay.append(studio_file_picker)
+        page.overlay.append(studio_folder_picker)
+    except Exception:
+        pass
+
+    allowed_media_exts = sorted(ext.lstrip(".") for ext in (IMAGE_EXTS | VIDEO_EXTS))
+    allowed_video_exts = sorted(ext.lstrip(".") for ext in VIDEO_EXTS)
+
+    def _pick_files(
+        on_paths: Callable[[List[str]], None],
+        *,
+        prompt: str,
+        allowed_extensions: Optional[List[str]] = None,
+        allow_multiple: bool = True,
+    ) -> None:
+        pick_files_cross_platform(
+            studio_file_picker,
+            on_paths,
+            prompt=prompt,
+            allowed_extensions=allowed_extensions,
+            allow_multiple=allow_multiple,
+            callback_slot=file_picker_slot,
+            on_error=lambda m: _notify(m, ft.Colors.RED_700),
+        )
+
+    def _pick_folder(on_folder: Callable[[str], None], *, prompt: str) -> None:
+        pick_folder_cross_platform(
+            studio_folder_picker,
+            on_folder,
+            prompt=prompt,
+            callback_slot=folder_picker_slot,
+            on_error=lambda m: _notify(m, ft.Colors.RED_700),
+        )
+
+    # --- Persisted Automation Settings ---
+    _raw_auto_cfg = load_sns_automation_settings()
+    _saved_auto_route = bool(_raw_auto_cfg.get("auto_route_by_source", True))
+    _saved_auto_green = bool(_raw_auto_cfg.get("comment_auto_reply_green", True))
+    _saved_auto_red = bool(_raw_auto_cfg.get("comment_auto_reply_red", True))
+
+    # --- Top Connection Badges (Header & Settings mirror) ---
+    yt_status_chip = ft.Container(padding=ft.padding.symmetric(horizontal=8, vertical=4), border_radius=8)
+    ig_status_chip = ft.Container(padding=ft.padding.symmetric(horizontal=8, vertical=4), border_radius=8)
+    fb_status_chip = ft.Container(padding=ft.padding.symmetric(horizontal=8, vertical=4), border_radius=8)
+    yt_settings_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
+    ig_settings_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
+    fb_settings_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
+
+    def _refresh_sns_status_badges() -> None:
+        st = get_connection_status()
+        pairs = [
+            ((yt_status_chip, yt_settings_chip), "🎬 유튜브", st.get("youtube", {})),
+            ((ig_status_chip, ig_settings_chip), "📸 인스타", st.get("instagram", {})),
+            ((fb_status_chip, fb_settings_chip), "📘 페북", st.get("facebook", {})),
+        ]
+        for containers, title_prefix, info in pairs:
+            ok = bool(info.get("connected"))
+            expired = bool(info.get("expired"))
+            lbl = str(info.get("label") or ("연결됨" if ok else "미연결"))
+            if ok:
+                bg_c = ft.Colors.GREEN_50
+                bd_c = ft.Colors.GREEN_300
+                txt_color = ft.Colors.GREEN_900
+            elif expired:
+                bg_c = ft.Colors.ORANGE_50
+                bd_c = ft.Colors.ORANGE_400
+                txt_color = ft.Colors.DEEP_ORANGE_900
+            else:
+                bg_c = ft.Colors.GREY_100
+                bd_c = ft.Colors.GREY_300
+                txt_color = ft.Colors.BLUE_GREY_600
+            for idx_c, container in enumerate(containers):
+                container.bgcolor = bg_c
+                container.border = ft.border.all(1, bd_c)
+                container.content = ft.Text(
+                    f"{title_prefix}: {lbl}",
+                    size=11 if idx_c == 0 else 12,
+                    weight=ft.FontWeight.W_600,
+                    color=txt_color,
+                )
+        _safe_update()
+
+    # --- Studio Creation Controls (Sub-tab 2: Dojang AI Shorts ONLY) ---
     topic_field = ft.TextField(
-        label="주제 (예: 낙법, 음악 줄넘기, 합기도 뉴스)",
+        label="주제 (예: 낙법, 음악 줄넘기, 자세 교정)",
         hint_text="주제를 입력하거나 위 칩을 누르고 [폴더 자동 불러오기]를 누르세요",
         expand=True,
         text_size=13,
@@ -282,7 +451,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
 
     series_field = ft.TextField(
         label="시리즈 이름 (선택 · 비우면 단편)",
-        hint_text="예: 낙법 마스터, 합기도 뉴스",
+        hint_text="예: 낙법 마스터, 라이온 티칭",
         width=220,
         text_size=13,
     )
@@ -302,8 +471,8 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
     series_field.on_change = _on_series_change
 
     _saved_studio = get_studio_ui_defaults()
-    _valid_theme_keys = {k for k, _ in _THEME_OPTIONS}
-    _valid_pace_keys = {k for k, _ in _PACE_OPTIONS}
+    _valid_theme_keys = {k for k, _ in _DOJANG_THEME_OPTIONS}
+    _valid_pace_keys = {k for k, _ in _DOJANG_PACE_OPTIONS}
     _init_theme = _saved_studio["theme"] if _saved_studio["theme"] in _valid_theme_keys else "action"
     _init_pace = _saved_studio["pace"] if _saved_studio["pace"] in _valid_pace_keys else "standard"
     default_voice = _saved_studio["voice"] if _saved_studio["voice"] in VOICE_PROFILES else "female_bright"
@@ -322,23 +491,23 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
     theme_dropdown = ft.Dropdown(
         label="시각 테마",
         value=_init_theme,
-        width=260,
-        options=[ft.dropdown.Option(k, lbl) for k, lbl in _THEME_OPTIONS],
+        width=250,
+        options=[ft.dropdown.Option(k, lbl) for k, lbl in _DOJANG_THEME_OPTIONS],
         text_size=13,
         on_change=_on_studio_default_change,
     )
     pace_dropdown = ft.Dropdown(
         label="영상 길이 템포",
         value=_init_pace,
-        width=240,
-        options=[ft.dropdown.Option(k, lbl) for k, lbl in _PACE_OPTIONS],
+        width=235,
+        options=[ft.dropdown.Option(k, lbl) for k, lbl in _DOJANG_PACE_OPTIONS],
         text_size=13,
         on_change=_on_studio_default_change,
     )
     voice_dropdown = ft.Dropdown(
-        label="AI 성우 목소리 (기본 무료 0원 · 유료 초실사 선택 가능)",
+        label="AI 성우 목소리 (기본 0원 · 유료 초실사 선택)",
         value=default_voice,
-        width=310,
+        width=300,
         options=[ft.dropdown.Option(k, lbl) for k, lbl in _VOICE_OPTIONS],
         text_size=13,
         on_change=_on_studio_default_change,
@@ -352,7 +521,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         value=True,
     )
     folder_hint_text = ft.Text(
-        "📁 기본 스캔 폴더: 문서/블로그자동화_데이터/(자동포스팅용블로그-카페사진폴더 · 밴드사진폴더) — 바탕화면 임의 스캔 없음",
+        "📁 기본 스캔 폴더: 문서/블로그자동화_데이터/(자동포스팅용블로그-카페사진폴더 · 밴드사진폴더)",
         size=11,
         color=ft.Colors.BLUE_GREY_500,
     )
@@ -366,8 +535,8 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
     media_preview_chips = ft.Row([], wrap=True, spacing=6, run_spacing=6)
 
     memo_field = ft.TextField(
-        label="현장 한 줄 메모 / 뉴스 핵심 내용",
-        hint_text="예: 초등학생이 넘어져도 안 다치는 비결, 또는 합기도 공청회 핵심 쟁점 3가지",
+        label="현장 한 줄 메모 / 핵심 내용",
+        hint_text="예: 초등학생이 넘어져도 안 다치는 낙법 비결",
         multiline=True,
         min_lines=1,
         max_lines=2,
@@ -376,7 +545,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
 
     def _build_bgm_options() -> List[ft.dropdown.Option]:
         opts = [ft.dropdown.Option("auto", "🎵 자동 랜덤 추천 (최근 곡 제외 · 안 겹침)")]
-        for item in state["bgm_catalog"]:  # type: ignore[index]
+        for item in state["bgm_catalog"]:
             opts.append(ft.dropdown.Option(item["path"], item["label"]))
         opts.append(ft.dropdown.Option("none", "🔇 배경음악 없음 (성우/현장음만)"))
         return opts
@@ -388,10 +557,18 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
     bgm_dropdown = ft.Dropdown(
         label="배경음악 (저작권 안심 무료)",
         value=_init_bgm,
-        width=320,
+        width=310,
         options=_init_bgm_opts,
         text_size=13,
         on_change=_on_studio_default_change,
+    )
+    news_bgm_dd = ft.Dropdown(
+        label="뉴스 배경음악 (저작권 안심 무료)",
+        value="auto",
+        width=290,
+        dense=True,
+        options=_build_bgm_options(),
+        text_size=12,
     )
 
     use_vision_checkbox = ft.Checkbox(
@@ -431,9 +608,12 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
     def _refresh_bgm_list(_e=None) -> None:
         state["bgm_catalog"] = list_bgm_catalog()
         bgm_dropdown.options = _build_bgm_options()
+        news_bgm_dd.options = _build_bgm_options()
         valid_keys = {opt.key for opt in bgm_dropdown.options}
         if bgm_dropdown.value not in valid_keys:
             bgm_dropdown.value = "auto"
+        if news_bgm_dd.value not in valid_keys:
+            news_bgm_dd.value = "auto"
         _safe_update()
         if _e is not None:
             _notify("배경음악 목록을 새로고침했습니다.")
@@ -447,7 +627,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             _notify("다운로드 폴더에 새로 가져올 MP3/음원 파일이 없습니다.", ft.Colors.BLUE_GREY_700)
 
     def _refresh_media_summary() -> None:
-        paths: List[str] = state["media_paths"]  # type: ignore[assignment]
+        paths: List[str] = state["media_paths"]
         if not paths:
             media_summary_text.value = "아직 선택된 사진·영상이 없습니다. 주제 칩을 누르거나 직접 골라주세요."
             media_summary_text.color = ft.Colors.BLUE_GREY_700
@@ -493,11 +673,13 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             _notify("먼저 주제를 입력하거나 칩을 선택해주세요.", ft.Colors.ORANGE_700)
             return
         res = match_topic_media(clean, max_items=8)
-        theme_dropdown.value = res.get("recommended_theme", "action")
-        pace_dropdown.value = res.get("recommended_pace", "standard")
+        rec_theme = str(res.get("recommended_theme") or "action")
+        rec_pace = str(res.get("recommended_pace") or "standard")
+        theme_dropdown.value = rec_theme if rec_theme in _valid_theme_keys else "action"
+        pace_dropdown.value = rec_pace if rec_pace in _valid_pace_keys else "standard"
         voice_dropdown.value = res.get("recommended_voice", "female_bright")
 
-        if clean in ("합기도 뉴스", "라이온 티칭") or theme_dropdown.value in ("news", "series"):
+        if clean == "라이온 티칭" or theme_dropdown.value == "series":
             if not (series_field.value or "").strip():
                 series_field.value = clean
                 _on_series_change()
@@ -526,58 +708,270 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                 on_click=lambda _, n=name: _on_topic_chip_click(n),
             )
             for name in TOPIC_PRESETS.keys()
+            if name != "합기도 뉴스"
         ],
     )
 
-    def _on_files_picked(e: ft.FilePickerResultEvent) -> None:
-        if not e.files:
+    def _apply_picked_media_files(picked: List[str]) -> None:
+        if not picked:
             return
-        picked = [f.path for f in e.files if getattr(f, "path", None)]
-        state["media_paths"] = expand_media_inputs(list(state["media_paths"]) + picked)  # type: ignore[arg-type]
+        state["media_paths"] = expand_media_inputs(list(state["media_paths"]) + picked)
         _refresh_media_summary()
 
-    def _on_folder_picked(e: ft.FilePickerResultEvent) -> None:
-        if not e.path:
+    def _apply_picked_media_folder(picked_dir: str) -> None:
+        if not picked_dir:
             return
-        picked_dir = e.path
-        state["media_paths"] = expand_media_inputs(list(state["media_paths"]) + [picked_dir])  # type: ignore[arg-type]
+        state["media_paths"] = expand_media_inputs(list(state["media_paths"]) + [picked_dir])
         _refresh_media_summary()
 
-    def _on_case_folder_picked(e: ft.FilePickerResultEvent) -> None:
-        if not e.path:
+    # --- Dedicated News Workspace Controls (Sub-tab 3: Isolated from Dojang Studio) ---
+    news_default_voice = "hyunsu_news" if "hyunsu_news" in VOICE_PROFILES else default_voice
+    news_series_field = ft.TextField(
+        label="뉴스 시리즈 이름 (선택)",
+        hint_text="예: 합기도 뉴스, 대회 이슈 브리핑",
+        width=240,
+        dense=True,
+        text_size=12,
+    )
+    news_voice_dd = ft.Dropdown(
+        label="뉴스 성우 목소리",
+        value=news_default_voice,
+        width=280,
+        dense=True,
+        options=[ft.dropdown.Option(k, lbl) for k, lbl in _VOICE_OPTIONS],
+        text_size=12,
+    )
+    news_media_summary_txt = ft.Text(
+        "선택된 뉴스 자료가 없습니다. [🔍 합기도 뉴스 자동 검색] 또는 [📂 사건·자료 폴더 분석]을 눌러주세요.",
+        size=12,
+        color=ft.Colors.BLUE_GREY_600,
+    )
+    news_memo_field = ft.TextField(
+        label="수집된 뉴스 기사 · 사건 메모 (도장 숏츠 메모와 완전 분리)",
+        hint_text="뉴스 검색 결과, 사건 자료 요약, 녹취 핵심 내용이 여기에 들어갑니다.",
+        multiline=True,
+        min_lines=3,
+        max_lines=6,
+        text_size=12,
+    )
+    news_progress_bar = ft.ProgressBar(value=0, visible=False, color=ft.Colors.RED_700)
+    news_status_text = ft.Text(
+        "뉴스 전용 공간입니다. 완성 영상은 로컬 폴더에만 저장되며 도장 채널에 자동 업로드되지 않습니다.",
+        size=12,
+        color=ft.Colors.BLUE_GREY_700,
+    )
+    news_overview_text = ft.Text("", size=13, weight=ft.FontWeight.BOLD, color=ft.Colors.RED_900)
+    news_fact_notes_text = ft.Text("", size=11, color=ft.Colors.BLUE_GREY_700)
+    news_ep_buttons_row = ft.Row([], wrap=True, spacing=6, run_spacing=6)
+    news_hook_field = ft.TextField(label="뉴스 상단 훅 문구", text_size=12, dense=True, expand=True)
+    news_title_field = ft.TextField(label="뉴스 영상 제목", text_size=12, dense=True, expand=True)
+    news_script_preview_text = ft.Text("", size=11, color=ft.Colors.BLUE_GREY_900, selectable=True)
+    news_series_switcher = ft.Container(
+        visible=False,
+        padding=12,
+        border_radius=10,
+        bgcolor=ft.Colors.RED_50,
+        border=ft.border.all(1, ft.Colors.RED_200),
+        content=ft.Column(
+            spacing=8,
+            controls=[
+                news_overview_text,
+                news_ep_buttons_row,
+                news_fact_notes_text,
+                ft.Row([news_hook_field, news_title_field], spacing=8),
+                ft.Container(
+                    padding=8,
+                    border_radius=8,
+                    bgcolor=ft.Colors.WHITE,
+                    border=ft.border.all(1, ft.Colors.RED_100),
+                    content=news_script_preview_text,
+                ),
+            ],
+        ),
+    )
+
+    btn_news_single_plan = ft.OutlinedButton(
+        text="✨ 단편 뉴스 기획서 만들기",
+        icon=ft.Icons.AUTO_AWESOME,
+        height=42,
+    )
+    btn_news_render = ft.ElevatedButton(
+        text="🎬 이 편 뉴스 영상 만들기 (로컬 저장 · 도장 업로드 안 함)",
+        icon=ft.Icons.MOVIE_CREATION,
+        bgcolor=ft.Colors.RED_700,
+        color=ft.Colors.WHITE,
+        height=42,
+        disabled=True,
+    )
+    btn_news_open_editor = ft.OutlinedButton(
+        text="🖥️ 새 창에서 세밀 편집",
+        icon=ft.Icons.OPEN_IN_NEW,
+        height=38,
+        disabled=True,
+    )
+    btn_news_play = ft.ElevatedButton(
+        text="▶️ 뉴스 영상 재생",
+        icon=ft.Icons.PLAY_CIRCLE_FILLED,
+        bgcolor=ft.Colors.GREEN_600,
+        color=ft.Colors.WHITE,
+        height=38,
+        disabled=True,
+    )
+    btn_news_thumb = ft.OutlinedButton(
+        text="🖼️ 썸네일 보기",
+        icon=ft.Icons.IMAGE,
+        height=38,
+        disabled=True,
+    )
+    btn_news_open_folder = ft.OutlinedButton(
+        text="📂 완성 폴더 열기",
+        icon=ft.Icons.FOLDER_OPEN,
+        height=38,
+    )
+    btn_news_copy_meta = ft.OutlinedButton(
+        text="📋 제목·설명·해시태그 복사",
+        icon=ft.Icons.CONTENT_COPY,
+        height=38,
+        disabled=True,
+    )
+
+    def _refresh_news_media_summary() -> None:
+        paths: List[str] = list(state.get("news_media_paths") or [])
+        cdir = str(state.get("case_folder_path") or "").strip()
+        if not paths and not cdir:
+            news_media_summary_txt.value = (
+                "선택된 뉴스 자료가 없습니다. [🔍 합기도 뉴스 자동 검색] 또는 [📂 사건·자료 폴더 분석]을 눌러주세요."
+            )
+            news_media_summary_txt.color = ft.Colors.BLUE_GREY_600
+        else:
+            img_cnt = sum(1 for p in paths if os.path.splitext(p)[1].lower() in IMAGE_EXTS)
+            vid_cnt = sum(1 for p in paths if os.path.splitext(p)[1].lower() in VIDEO_EXTS)
+            folder_note = f"사건 폴더: {os.path.basename(os.path.realpath(cdir))} · " if cdir else ""
+            news_media_summary_txt.value = f"✅ {folder_note}뉴스 자료 {len(paths)}개 (사진 {img_cnt}장 · 영상 {vid_cnt}개)"
+            news_media_summary_txt.color = ft.Colors.RED_800
+        _safe_update()
+
+    def _apply_picked_news_media(picked: List[str]) -> None:
+        if not picked:
+            return
+        state["news_media_paths"] = expand_media_inputs(list(state.get("news_media_paths") or []) + picked)
+        _refresh_news_media_summary()
+
+    def _clear_news_workspace(_e=None) -> None:
+        state["news_media_paths"] = []
+        state["case_folder_path"] = ""
+        news_memo_field.value = ""
+        _refresh_news_media_summary()
+        _notify("뉴스 자료 및 메모를 비웠습니다.", ft.Colors.BLUE_GREY_700)
+
+    def _sync_news_fields_to_sb() -> Optional[ShortsStoryboard]:
+        nsb: Optional[ShortsStoryboard] = state.get("news_storyboard")
+        if nsb is None:
+            return None
+        nsb.theme = "news"
+        nsb.voice_style = str(news_voice_dd.value or news_default_voice)
+        nsb.series_name = (news_series_field.value or "").strip()
+        if (news_hook_field.value or "").strip():
+            nsb.hook_text = (news_hook_field.value or "").strip()
+        if (news_title_field.value or "").strip():
+            nsb.title = (news_title_field.value or "").strip()
+        nsb.bgm_path = resolve_bgm_selection(str(news_bgm_dd.value or "auto"), mood=nsb.mood or "news")
+        return nsb
+
+    def _refresh_news_preview() -> None:
+        sbs: List[ShortsStoryboard] = list(state.get("news_series_storyboards") or [])
+        cur_sb: Optional[ShortsStoryboard] = state.get("news_storyboard")
+        if cur_sb is None and sbs:
+            cur_sb = sbs[0]
+            state["news_storyboard"] = cur_sb
+            state["news_active_series_idx"] = 0
+        if cur_sb is None:
+            news_series_switcher.visible = False
+            btn_news_render.disabled = True
+            btn_news_open_editor.disabled = True
+            btn_news_copy_meta.disabled = True
+            _safe_update()
+            return
+
+        active_idx = int(state.get("news_active_series_idx") or 0)
+        if sbs and active_idx >= len(sbs):
+            active_idx = 0
+            state["news_active_series_idx"] = 0
+
+        btns: List[ft.Control] = []
+        for idx, ep_sb in enumerate(sbs):
+            is_act = idx == active_idx
+            btns.append(
+                ft.ElevatedButton(
+                    text=f"EP.{ep_sb.episode_number:02d} · {ep_sb.hook_text[:14]}",
+                    bgcolor=ft.Colors.RED_700 if is_act else ft.Colors.WHITE,
+                    color=ft.Colors.WHITE if is_act else ft.Colors.RED_900,
+                    on_click=lambda _, i=idx: _select_news_episode(i),
+                )
+            )
+        news_ep_buttons_row.controls = btns
+        notes = cur_sb.fact_check_notes or []
+        srcs = sorted({sc.fact_source for sc in cur_sb.scenes if getattr(sc, "fact_source", "")})
+        notes_line = " | ".join(notes[:2])
+        src_line = f"근거: {', '.join(srcs[:4])}" if srcs else ""
+        news_fact_notes_text.value = " · ".join(p for p in (notes_line, src_line) if p)
+        news_hook_field.value = cur_sb.hook_text
+        news_title_field.value = cur_sb.title
+        lines = [
+            f"{i + 1}컷: {(sc.narration or sc.caption or '').strip()}"
+            for i, sc in enumerate(cur_sb.ordered_scenes())
+            if (sc.narration or sc.caption or "").strip()
+        ]
+        news_script_preview_text.value = "\n".join(lines) if lines else "(대본 없음)"
+        news_series_switcher.visible = True
+        btn_news_render.disabled = bool(state.get("busy"))
+        btn_news_open_editor.disabled = False
+        btn_news_copy_meta.disabled = False
+        _safe_update()
+
+    def _select_news_episode(idx: int, skip_sync: bool = False) -> None:
+        sbs: List[ShortsStoryboard] = list(state.get("news_series_storyboards") or [])
+        if 0 <= idx < len(sbs):
+            if not skip_sync:
+                _sync_news_fields_to_sb()
+            state["news_active_series_idx"] = idx
+            state["news_storyboard"] = sbs[idx]
+            news_series_field.value = sbs[idx].series_name
+            _refresh_news_preview()
+
+    def _apply_picked_case_folder(folder_path: str) -> None:
+        if not folder_path:
             return
         try:
-            state["case_folder_path"] = e.path
-            case_info = load_case_folder(e.path, transcribe_audio=False)
+            state["case_folder_path"] = folder_path
+            case_info = load_case_folder(folder_path, transcribe_audio=False)
             doc_summary = str(case_info.get("summary_text") or "").strip()
             media = list(case_info.get("media_paths") or [])
             audios = list(case_info.get("audio_files") or [])
             if doc_summary:
-                memo_field.value = doc_summary[:1800]
+                news_memo_field.value = doc_summary[:1800]
             if media:
-                state["media_paths"] = media[:12]
-                _refresh_media_summary()
-            theme_dropdown.value = "news"
-            pace_dropdown.value = "news"
-            voice_dropdown.value = default_voice
+                state["news_media_paths"] = media[:12]
+            _refresh_news_media_summary()
             anonymize_checkbox.value = True
-            if not (series_field.value or "").strip():
-                series_field.value = os.path.basename(os.path.realpath(e.path)) or "합기도 뉴스"
-                _on_series_change()
+            if not (news_series_field.value or "").strip():
+                news_series_field.value = os.path.basename(os.path.realpath(folder_path)) or "합기도 뉴스"
             _safe_update()
             _notify(
                 f"사건 폴더 스캔 완료: 문서 {len(case_info.get('documents') or [])}건 · "
                 f"녹취 {len(audios)}건 · 자료 {len(media)}개 ([AI 스토리라인 자동 기획]을 눌러주세요)",
-                ft.Colors.TEAL_700,
+                ft.Colors.RED_700,
             )
         except Exception as ex:
             _notify(f"자료 폴더 불러오기 오류: {ex}", ft.Colors.RED_700)
 
-    def _on_yt_secret_picked(e: ft.FilePickerResultEvent) -> None:
-        if not e.files:
+    def _apply_picked_yt_secret(paths: List[str]) -> None:
+        if not paths:
             return
-        secret_path = getattr(e.files[0], "path", "") or ""
-        if not secret_path:
+        secret_path = paths[0]
+        if not secret_path or not os.path.isfile(secret_path):
+            return
+        if _guard_busy():
             return
         _set_busy(True, "유튜브 구글 로그인 창 여는 중... 브라우저에서 권한을 허용해주세요.")
 
@@ -593,354 +987,278 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
 
         threading.Thread(target=_bg, daemon=True).start()
 
-    def _on_mp4_picked(e: ft.FilePickerResultEvent) -> None:
-        if not e.files:
+    # --- Output / Preview Controls (Shared across Studio & Reel tabs) ---
+    progress_bar = ft.ProgressBar(value=0, visible=False, color=ft.Colors.TEAL_600)
+    status_text = ft.Text(
+        "대기 중 (주제 칩 또는 사진·영상을 고르고 위 버튼을 눌러주세요)",
+        size=13,
+        color=ft.Colors.BLUE_GREY_700,
+    )
+    btn_play_result = ft.ElevatedButton(
+        text="▶️ 완성 영상 바로 재생",
+        icon=ft.Icons.PLAY_CIRCLE_FILLED,
+        bgcolor=ft.Colors.GREEN_600,
+        color=ft.Colors.WHITE,
+        disabled=True,
+    )
+    btn_view_thumb = ft.OutlinedButton(
+        text="🖼️ 썸네일 보기",
+        icon=ft.Icons.IMAGE,
+        disabled=True,
+    )
+    btn_open_folder = ft.OutlinedButton(
+        text="📂 완성 영상 폴더 열기",
+        icon=ft.Icons.FOLDER_OPEN,
+        disabled=False,
+    )
+    btn_copy_meta = ft.OutlinedButton(
+        text="📋 제목·설명·해시태그 복사",
+        icon=ft.Icons.CONTENT_COPY,
+        disabled=True,
+    )
+
+    # Inline Reel Preview Controls (Sub-tab 1)
+    reel_progress_bar = ft.ProgressBar(value=0, visible=False, color=ft.Colors.PINK_600)
+    inline_reel_status_txt = ft.Text(
+        "AI 성우 OFF · 실제 도장 현장음 + BGM 오토덕킹 · 하이라이트 자동 컷편집 · 인스타 세이프존 자막",
+        size=12,
+        color=ft.Colors.BLUE_GREY_700,
+    )
+    btn_reel_play = ft.ElevatedButton(
+        text="▶️ 방금 만든 릴스 재생",
+        icon=ft.Icons.PLAY_CIRCLE_FILLED,
+        bgcolor=ft.Colors.GREEN_600,
+        color=ft.Colors.WHITE,
+        disabled=True,
+    )
+    btn_reel_open_folder = ft.OutlinedButton(
+        text="📂 완성 폴더 열기",
+        icon=ft.Icons.FOLDER_OPEN,
+    )
+
+    selected_mp4_text = ft.Text(
+        "업로드 대기 영상: [📂 완성된 MP4 직접 불러오기]로 고르거나 숏츠/릴스를 제작하세요.",
+        size=12,
+        color=ft.Colors.BLUE_GREY_600,
+    )
+    upload_title_field = ft.TextField(
+        label="직접 올릴 제목 (#Shorts · 비우면 대본 제목 사용)",
+        text_size=12,
+        dense=True,
+        width=360,
+    )
+
+    def _set_output_ready(mp4_path: str, thumb_path: str = "", title: str = "") -> None:
+        valid_mp4 = mp4_path if (mp4_path and os.path.isfile(mp4_path)) else ""
+        if not thumb_path and valid_mp4:
+            cand = f"{os.path.splitext(valid_mp4)[0]}_thumb.jpg"
+            if os.path.isfile(cand):
+                thumb_path = cand
+        valid_thumb = thumb_path if (thumb_path and os.path.isfile(thumb_path)) else ""
+        state["last_output_mp4"] = valid_mp4
+        state["last_thumb_jpg"] = valid_thumb
+        has_mp4 = bool(valid_mp4)
+        btn_play_result.disabled = not has_mp4
+        btn_reel_play.disabled = not has_mp4
+        btn_view_thumb.disabled = not bool(valid_thumb)
+        btn_copy_meta.disabled = state.get("storyboard") is None
+        if has_mp4:
+            selected_mp4_text.value = f"🎬 업로드 대기 영상: {os.path.basename(valid_mp4)}"
+            selected_mp4_text.color = ft.Colors.BLUE_800
+            if not (upload_title_field.value or "").strip():
+                base_stem = os.path.splitext(os.path.basename(valid_mp4))[0].replace("_", " ").strip()
+                upload_title_field.value = title or (f"{base_stem} #Shorts" if base_stem else "라이온 합기도 숏츠 #Shorts")
+        _safe_update()
+
+    def _apply_picked_mp4(paths: List[str]) -> None:
+        if not paths:
             return
-        picked_mp4 = getattr(e.files[0], "path", "") or ""
+        picked_mp4 = paths[0]
         if not picked_mp4 or not os.path.isfile(picked_mp4):
             return
-        state["last_output_mp4"] = picked_mp4
-        base_stem = os.path.splitext(os.path.basename(picked_mp4))[0].replace("_", " ").strip()
-        if not (upload_title_field.value or "").strip():
-            upload_title_field.value = f"{base_stem} #Shorts" if base_stem else "라이온 합기도 숏츠 #Shorts"
-        selected_mp4_text.value = f"🎬 업로드 대기 영상: {os.path.basename(picked_mp4)}"
-        selected_mp4_text.color = ft.Colors.BLUE_800
-        _safe_update()
+        _set_output_ready(picked_mp4)
         _notify(f"MP4 불러오기 완료: {os.path.basename(picked_mp4)}")
 
-    field_reel_picker_state: Dict[str, Any] = {"callback": None}
+    # --- Inline Field Reel Builder (Sub-tab 1) ---
+    inline_reel_files_txt = ft.Text(
+        "아직 선택된 동영상이 없습니다. [🎥 도장 동영상 선택] 버튼으로 1~6개 골라주세요.",
+        size=12,
+        color=ft.Colors.BLUE_GREY_600,
+    )
+    inline_reel_memo_field = ft.TextField(
+        label="한 줄 현장 메모 (선택 · 비워도 AI가 영상을 보고 자동 연출)",
+        hint_text="예: 전국체전 이서율, 초등부 대련, 승급심사, 유치부 놀이체육",
+        text_size=12,
+        dense=True,
+    )
+    inline_reel_preset_dd = ft.Dropdown(
+        label="릴스 분위기 프리셋",
+        value="auto",
+        width=260,
+        dense=True,
+        text_size=12,
+        options=[
+            ft.dropdown.Option("auto", "✨ AI 자동 감지 (대련·시범·심사·수련·캠프)"),
+            ft.dropdown.Option("action_match", REEL_PRESET_SPECS["action_match"]["label"]),
+            ft.dropdown.Option("kids_play", REEL_PRESET_SPECS["kids_play"]["label"]),
+            ft.dropdown.Option("growth_warm", REEL_PRESET_SPECS["growth_warm"]["label"]),
+        ],
+    )
+    inline_reel_dur_dd = ft.Dropdown(
+        label="릴스 목표 길이",
+        value="28",
+        width=210,
+        dense=True,
+        text_size=12,
+        options=[
+            ft.dropdown.Option("20", "⚡ 20초 (초단기)"),
+            ft.dropdown.Option("28", "🎬 27~29초 (30초 미만 추천)"),
+            ft.dropdown.Option("30", "🎞️ 30초 (최대)"),
+        ],
+    )
+    inline_reel_focus_dd = ft.Dropdown(
+        label="주인공 포커스 (대회용)",
+        value="",
+        width=200,
+        dense=True,
+        text_size=12,
+        options=[
+            ft.dropdown.Option("", "🎯 자동 (전체 균형)"),
+            ft.dropdown.Option("blue", "🔵 청선수 집중"),
+            ft.dropdown.Option("red", "🔴 홍선수 집중"),
+        ],
+    )
 
-    def _on_field_reel_videos_picked(e: ft.FilePickerResultEvent) -> None:
-        cb = field_reel_picker_state.get("callback")
-        if callable(cb):
-            cb(e)
+    def _refresh_inline_reel_files_txt() -> None:
+        vids: List[str] = list(state.get("reel_videos") or [])
+        if not vids:
+            inline_reel_files_txt.value = "아직 선택된 동영상이 없습니다. [🎥 도장 동영상 선택] 버튼으로 1~6개 골라주세요."
+            inline_reel_files_txt.color = ft.Colors.BLUE_GREY_600
+        else:
+            names = ", ".join(os.path.basename(p) for p in vids[:4])
+            tail = f" 외 {len(vids) - 4}개" if len(vids) > 4 else ""
+            inline_reel_files_txt.value = f"✅ 선택된 동영상 {len(vids)}개: {names}{tail}"
+            inline_reel_files_txt.color = ft.Colors.PINK_800
+        _safe_update()
 
-    media_file_picker = ft.FilePicker(on_result=_on_files_picked)
-    media_folder_picker = ft.FilePicker(on_result=_on_folder_picked)
-    case_folder_picker = ft.FilePicker(on_result=_on_case_folder_picked)
-    yt_secret_picker = ft.FilePicker(on_result=_on_yt_secret_picked)
-    mp4_file_picker = ft.FilePicker(on_result=_on_mp4_picked)
-    field_reel_video_picker = ft.FilePicker(on_result=_on_field_reel_videos_picked)
-    reel_drive_folder_picker_cb: Dict[str, Any] = {"callback": None}
-
-    def _on_reel_drive_folder_picked(e: ft.FilePickerResultEvent) -> None:
-        cb = reel_drive_folder_picker_cb.get("callback")
-        if callable(cb):
-            cb(e)
-
-    reel_drive_folder_picker = ft.FilePicker(on_result=_on_reel_drive_folder_picked)
-    try:
-        page.overlay.append(media_file_picker)
-        page.overlay.append(media_folder_picker)
-        page.overlay.append(case_folder_picker)
-        page.overlay.append(yt_secret_picker)
-        page.overlay.append(mp4_file_picker)
-        page.overlay.append(field_reel_video_picker)
-        page.overlay.append(reel_drive_folder_picker)
-    except Exception:
-        pass
-
-    def _pick_videos_cross_platform(
-        picker: ft.FilePicker,
-        on_paths: Callable[[List[str]], None],
-        prompt: str,
-        allowed_exts: List[str],
-    ) -> None:
-        if sys.platform == "darwin":
-            safe_prompt = prompt.replace("\\", "\\\\").replace('"', '\\"')
-            type_list = ", ".join(
-                f'"{t}"'
-                for t in ("public.movie", "public.mpeg-4", "com.apple.quicktime-movie", *allowed_exts)
-            )
-            script = (
-                f'set pickedItems to choose file with prompt "{safe_prompt}" '
-                f'of type {{{type_list}}} with multiple selections allowed\n'
-                'set outLines to {}\n'
-                'repeat with f in pickedItems\n'
-                '    set end of outLines to POSIX path of f\n'
-                'end repeat\n'
-                'set AppleScript\'s text item delimiters to linefeed\n'
-                'return outLines as text'
-            )
-
-            def _mac_pick() -> None:
-                try:
-                    res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
-                    if res.returncode == 0 and (res.stdout or "").strip():
-                        paths = [
-                            ln.strip()
-                            for ln in res.stdout.splitlines()
-                            if ln.strip() and os.path.isfile(ln.strip())
-                        ]
-                        if paths:
-                            on_paths(paths)
-                except Exception as ex:
-                    print(f"[Step 2] [ShortsStudio] macOS 동영상 선택 창 오류: {ex}")
-
-            threading.Thread(target=_mac_pick, daemon=True).start()
+    def _apply_inline_reel_videos(picked: List[str]) -> None:
+        if not picked:
             return
+        state["reel_videos"] = picked[:6]
+        _refresh_inline_reel_files_txt()
 
-        def _win_cb(ev: ft.FilePickerResultEvent) -> None:
-            if not ev.files:
-                return
-            paths = [f.path for f in ev.files if getattr(f, "path", None) and os.path.isfile(f.path)]
-            if paths:
-                on_paths(paths)
+    def _clear_inline_reel_videos(_e=None) -> None:
+        state["reel_videos"] = []
+        _refresh_inline_reel_files_txt()
 
-        field_reel_picker_state["callback"] = _win_cb
-        picker.pick_files(
-            dialog_title=prompt,
-            allow_multiple=True,
-            file_type=ft.FilePickerFileType.CUSTOM,
-            allowed_extensions=allowed_exts,
-        )
-
-    def _pick_folder_cross_platform(
-        picker: ft.FilePicker,
-        on_folder: Callable[[str], None],
-        prompt: str,
-    ) -> None:
-        if sys.platform == "darwin":
-            safe_prompt = prompt.replace("\\", "\\\\").replace('"', '\\"')
-            script = f'POSIX path of (choose folder with prompt "{safe_prompt}")'
-
-            def _mac_folder() -> None:
-                try:
-                    res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
-                    folder_p = (res.stdout or "").strip().rstrip("/")
-                    if res.returncode == 0 and folder_p and os.path.isdir(folder_p):
-                        on_folder(folder_p)
-                except Exception as ex:
-                    print(f"[Step 2] [ShortsStudio] macOS 폴더 선택 창 오류: {ex}")
-
-            threading.Thread(target=_mac_folder, daemon=True).start()
+    def _run_inline_reel_build(_e=None) -> None:
+        vids = list(state.get("reel_videos") or [])
+        if not vids:
+            inline_reel_status_txt.value = "⚠️ 먼저 [🎥 도장 동영상 선택]으로 동영상 파일을 1개 이상 골라주세요."
+            inline_reel_status_txt.color = ft.Colors.ORANGE_800
+            _notify("먼저 도장 동영상을 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
+            _safe_update()
             return
+        if _guard_busy():
+            return
+        _set_busy(True, "📸 현장 릴스 하이라이트 분석 & 프로 자동 편집 중...")
+        reel_progress_bar.visible = True
+        reel_progress_bar.value = None
+        inline_reel_status_txt.value = "1/3 동영상 소리·움직임 피크 분석 및 하이라이트 컷 선정 중..."
+        inline_reel_status_txt.color = ft.Colors.PINK_800
+        _safe_update()
 
-        def _win_cb(ev: ft.FilePickerResultEvent) -> None:
-            if ev.path and os.path.isdir(ev.path):
-                on_folder(ev.path)
+        memo_val = (inline_reel_memo_field.value or "").strip()
+        preset_val = str(inline_reel_preset_dd.value or "auto")
+        dur_val = float(inline_reel_dur_dd.value or 28.0)
+        focus_val = str(inline_reel_focus_dd.value or "")
 
-        reel_drive_folder_picker_cb["callback"] = _win_cb
-        picker.get_directory_path(dialog_title=prompt)
-
-    def _open_field_reel_dialog(_e=None) -> None:
-        preselected_vids = [
-            p for p in (state.get("media_paths") or [])
-            if p and os.path.isfile(p) and os.path.splitext(p)[1].lower() in VIDEO_EXTS
-        ]
-        reel_state: Dict[str, Any] = {"videos": list(preselected_vids)}
-        reel_files_txt = ft.Text(
-            f"선택된 동영상 {len(preselected_vids)}개: " + ", ".join(os.path.basename(p) for p in preselected_vids[:4])
-            if preselected_vids
-            else "아직 선택된 동영상이 없습니다. 위 [🎥 도장 동영상 선택] 버튼으로 도장 영상을 1~6개 골라주세요.",
-            size=12,
-            color=ft.Colors.PINK_800 if preselected_vids else ft.Colors.BLUE_GREY_600,
-        )
-        reel_memo_field = ft.TextField(
-            label="한 줄 현장 메모 (선택 · 비워도 AI가 영상을 보고 자동 연출)",
-            hint_text="예: 초등부 대련, 승급심사, 유치부 놀이체육",
-            value=(memo_field.value or "").strip(),
-            text_size=12,
-            dense=True,
-        )
-        reel_preset_dd = ft.Dropdown(
-            label="릴스 분위기 프리셋",
-            value="auto",
-            width=260,
-            dense=True,
-            text_size=12,
-            options=[
-                ft.dropdown.Option("auto", "✨ AI 자동 감지 (대련·시범·심사·수련·캠프 자동 판별)"),
-                ft.dropdown.Option("action_match", REEL_PRESET_SPECS["action_match"]["label"]),
-                ft.dropdown.Option("kids_play", REEL_PRESET_SPECS["kids_play"]["label"]),
-                ft.dropdown.Option("growth_warm", REEL_PRESET_SPECS["growth_warm"]["label"]),
-            ],
-        )
-        reel_dur_dd = ft.Dropdown(
-            label="릴스 목표 길이",
-            value="28",
-            width=215,
-            dense=True,
-            text_size=12,
-            options=[
-                ft.dropdown.Option("20", "⚡ 20초 (초단기)"),
-                ft.dropdown.Option("28", "🎬 27~29초 (30초 미만 추천)"),
-                ft.dropdown.Option("30", "🎞️ 30초 (최대)"),
-            ],
-        )
-        reel_focus_dd = ft.Dropdown(
-            label="주인공 포커스 (대회용)",
-            value="",
-            width=215,
-            dense=True,
-            text_size=12,
-            options=[
-                ft.dropdown.Option("", "🎯 자동 (전체 균형)"),
-                ft.dropdown.Option("blue", "🔵 청선수 집중"),
-                ft.dropdown.Option("red", "🔴 홍선수 집중"),
-            ],
-        )
-        reel_status_txt = ft.Text(
-            "AI 성우 OFF · 실제 도장 현장음 + BGM 오토덕킹 · 하이라이트 자동 컷편집 · 인스타 세이프존 자막",
-            size=11,
-            color=ft.Colors.BLUE_GREY_700,
-        )
-
-        def _apply_picked_videos(picked: List[str]) -> None:
-            if picked:
-                reel_state["videos"] = picked[:6]
-                names = ", ".join(os.path.basename(p) for p in reel_state["videos"][:4])
-                tail = f" 외 {len(reel_state['videos']) - 4}개" if len(reel_state["videos"]) > 4 else ""
-                reel_files_txt.value = f"선택된 동영상 {len(reel_state['videos'])}개: {names}{tail}"
-                reel_files_txt.color = ft.Colors.PINK_800
-                _safe_update()
-
-        allowed_video_exts = sorted(ext.lstrip(".") for ext in VIDEO_EXTS)
-
-        def _close_dlg(_ev=None) -> None:
+        def _bg() -> None:
             try:
-                page.close(dlg)
-            except Exception:
-                dlg.open = False
+                sbs = plan_field_reel_series(
+                    media_paths=vids,
+                    memo=memo_val,
+                    preset=preset_val,
+                    target_duration_sec=dur_val,
+                    bgm_path="auto",
+                    use_ai=True,
+                    use_vision=bool(use_vision_checkbox.value),
+                    max_parts=2,
+                    include_finish_snapshot=True,
+                    focus_athlete=focus_val,
+                )
+                sb = sbs[0]
+                inline_reel_status_txt.value = (
+                    f"2/3 총 {len(sbs)}부작 구성 완료 — 1부 색감 보정 · 슬로우모션 · 마무리 스샷 렌더링 중..."
+                    if len(sbs) > 1
+                    else "2/3 색감 보정 · 슬로우모션 · 현장음+BGM 오토덕킹 · 마무리 스샷 렌더링 중..."
+                )
                 _safe_update()
+                out_dir = _get_sns_outputs_dir()
+                out_mp4 = os.path.join(out_dir, build_readable_output_filename(sb))
 
-        def _run_reel_build(_ev=None) -> None:
-            vids = list(reel_state.get("videos") or [])
-            if not vids:
-                reel_status_txt.value = "⚠️ 먼저 동영상 파일을 1개 이상 선택해주세요."
-                reel_status_txt.color = ft.Colors.ORANGE_800
-                _safe_update()
-                return
-            if state["busy"]:
-                return
-            _close_dlg()
-            _set_busy(True, "📸 현장 릴스 하이라이트 분석 & 프로 자동 편집 중...")
-            progress_bar.visible = True
-            progress_bar.value = None
-            status_text.value = "1/3 동영상 소리·움직임 피크 분석 및 하이라이트 컷 선정 중..."
-            _safe_update()
-
-            memo_val = (reel_memo_field.value or "").strip()
-            preset_val = str(reel_preset_dd.value or "auto")
-            dur_val = float(reel_dur_dd.value or 28.0)
-            focus_val = str(reel_focus_dd.value or "")
-
-            def _bg() -> None:
-                try:
-                    sbs = plan_field_reel_series(
-                        media_paths=vids,
-                        memo=memo_val,
-                        preset=preset_val,
-                        target_duration_sec=dur_val,
-                        bgm_path="auto",
-                        use_ai=True,
-                        use_vision=bool(use_vision_checkbox.value),
-                        max_parts=2,
-                        include_finish_snapshot=True,
-                        focus_athlete=focus_val,
-                    )
-                    sb = sbs[0]
-                    status_text.value = (
-                        f"2/3 총 {len(sbs)}부작 구성 완료 — 1부 색감 보정 · 슬로우모션 · 마무리 스샷 렌더링 중..."
-                        if len(sbs) > 1
-                        else "2/3 색감 보정 · 슬로우모션 · 현장음+BGM 오토덕킹 · 마무리 스샷 렌더링 중..."
-                    )
+                def _on_reel_prog(step: int, total: int, msg: str) -> None:
+                    frac = step / float(max(1, total))
+                    reel_progress_bar.value = frac
+                    progress_bar.value = frac
+                    inline_reel_status_txt.value = f"[{step}/{total}] {msg}"
+                    status_text.value = f"[{step}/{total}] {msg}"
                     _safe_update()
-                    out_dir = _get_outputs_dir()
-                    out_mp4 = os.path.join(out_dir, build_readable_output_filename(sb))
-                    rendered_mp4 = render_storyboard(
-                        sb,
-                        out_mp4,
-                        on_progress=lambda step, total, msg: (
-                            setattr(progress_bar, "value", step / float(max(1, total))),
-                            setattr(status_text, "value", f"[{step}/{total}] {msg}"),
-                            _safe_update(),
-                        ),
-                    )
-                    thumb_cand = f"{os.path.splitext(rendered_mp4)[0]}_thumb.jpg"
-                    thumb_path = thumb_cand if os.path.isfile(thumb_cand) else ""
-                    created_entries: List[Dict[str, Any]] = []
-                    for ep_i, sb_ep in enumerate(sbs):
-                        created_entries.append(
-                            enqueue_shorts_draft(
-                                sb_ep,
-                                source_type="field_reel",
-                                output_mp4=rendered_mp4 if ep_i == 0 else "",
-                                thumbnail_path=thumb_path if ep_i == 0 else "",
-                            )
+
+                rendered_mp4 = render_storyboard(sb, out_mp4, on_progress=_on_reel_prog)
+                thumb_cand = f"{os.path.splitext(rendered_mp4)[0]}_thumb.jpg"
+                thumb_path = thumb_cand if os.path.isfile(thumb_cand) else ""
+                created_entries: List[Dict[str, Any]] = []
+                for ep_i, sb_ep in enumerate(sbs):
+                    created_entries.append(
+                        enqueue_shorts_draft(
+                            sb_ep,
+                            source_type="field_reel",
+                            output_mp4=rendered_mp4 if ep_i == 0 else "",
+                            thumbnail_path=thumb_path if ep_i == 0 else "",
                         )
-                    draft_entry = created_entries[0]
-                    state["storyboard"] = sb
-                    state["output_mp4"] = rendered_mp4
-                    state["thumbnail_path"] = thumb_path
-                    cb_pub_yt.value = False
-                    cb_pub_ig.value = True
-                    cb_pub_fb.value = True
-                    _sync_storyboard_to_editor(sb)
-                    _render_output_preview(rendered_mp4, thumb_path)
-                    _render_draft_queue()
-                    preset_lbl = REEL_PRESET_SPECS.get(sb.render.reel_preset, {}).get("label", "현장 릴스")
-                    part_note = f" · 총 {len(sbs)}부작 자동 분할 (시리즈 20분 간격 예약 가능)" if len(sbs) > 1 else ""
-                    status_text.value = (
-                        f"✅ 인스타·페북 현장 릴스 완성! ({preset_lbl} · {len(sb.scenes)}컷{part_note})"
                     )
-                    _notify(
-                        f"📸 현장 릴스 {len(sbs)}편 완성! ({draft_entry.get('title', '')}) — 미리보기 확인 후 인스타·페북 예약하세요.",
-                        ft.Colors.PINK_700,
-                    )
-                except Exception as ex:
-                    status_text.value = f"❌ 현장 릴스 생성 오류: {ex}"
-                    _notify(f"현장 릴스 생성 오류: {ex}", ft.Colors.RED_700)
-                finally:
-                    progress_bar.visible = False
-                    _set_busy(False)
+                draft_entry = created_entries[0]
+                state["storyboard"] = sb
+                state["series_storyboards"] = sbs
+                state["active_series_idx"] = 0
+                cb_pub_yt.value = True
+                cb_pub_ig.value = True
+                cb_pub_fb.value = True
+                _rebuild_scene_rows()
+                _set_output_ready(rendered_mp4, thumb_path, title=sb.title)
+                _render_draft_queue()
+                preset_lbl = REEL_PRESET_SPECS.get(sb.render.reel_preset, {}).get("label", "현장 릴스")
+                part_note = f" · 총 {len(sbs)}부작 자동 분할 (시리즈 20분 간격 예약 가능)" if len(sbs) > 1 else ""
+                done_msg = f"✅ 유튜브·인스타·페북 현장 릴스 완성! ({preset_lbl} · {len(sb.scenes)}컷{part_note})"
+                inline_reel_status_txt.value = done_msg
+                inline_reel_status_txt.color = ft.Colors.GREEN_800
+                status_text.value = done_msg
+                _notify(
+                    f"📸 현장 릴스 {len(sbs)}편 완성! ({draft_entry.get('title', '')}) — 대기함에서 확인 후 유튜브·인스타·페북 예약하세요.",
+                    ft.Colors.PINK_700,
+                )
+            except Exception as ex:
+                inline_reel_status_txt.value = f"❌ 현장 릴스 생성 오류: {ex}"
+                inline_reel_status_txt.color = ft.Colors.RED_700
+                status_text.value = f"❌ 현장 릴스 생성 오류: {ex}"
+                _notify(f"현장 릴스 생성 오류: {ex}", ft.Colors.RED_700)
+            finally:
+                reel_progress_bar.visible = False
+                _set_busy(False)
 
-            threading.Thread(target=_bg, daemon=True).start()
+        threading.Thread(target=_bg, daemon=True).start()
 
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("📸 인스타·페북 현장 릴스 자동 편집", weight=ft.FontWeight.BOLD),
-            content=ft.Container(
-                width=520,
-                content=ft.Column(
-                    tight=True,
-                    spacing=10,
-                    controls=[
-                        ft.OutlinedButton(
-                            text="🎥 도장 동영상 선택 (1~6개 · MP4/MOV)",
-                            icon=ft.Icons.VIDEO_LIBRARY,
-                            on_click=lambda _: _pick_videos_cross_platform(
-                                field_reel_video_picker,
-                                _apply_picked_videos,
-                                prompt="인스타·페북 현장 릴스로 만들 도장 동영상을 선택하세요 (1~6개)",
-                                allowed_exts=allowed_video_exts,
-                            ),
-                        ),
-                        reel_files_txt,
-                        reel_memo_field,
-                        ft.Row([reel_preset_dd, reel_dur_dd], spacing=8, wrap=True),
-                        ft.Row([reel_focus_dd], spacing=8, wrap=True),
-                        reel_status_txt,
-                    ],
-                ),
-            ),
-            actions=[
-                ft.TextButton("닫기", on_click=_close_dlg),
-                ft.ElevatedButton(
-                    "🎬 릴스 자동 편집 시작",
-                    bgcolor=ft.Colors.PINK_700,
-                    color=ft.Colors.WHITE,
-                    on_click=_run_reel_build,
-                ),
-            ],
-        )
-        try:
-            page.open(dlg)
-        except Exception:
-            page.dialog = dlg
-            dlg.open = True
-            _safe_update()
+    btn_reel_build = ft.ElevatedButton(
+        text="🎬 현장 릴스 자동 편집 시작",
+        icon=ft.Icons.MOVIE_FILTER,
+        bgcolor=ft.Colors.PINK_700,
+        color=ft.Colors.WHITE,
+        height=44,
+        on_click=_run_inline_reel_build,
+    )
 
+    # --- Dialogs (News Search, Blog-to-Shorts, Meta Connect) ---
     def _open_news_search_dialog(_e=None) -> None:
         news_query_field = ft.TextField(
             label="검색어",
@@ -1005,17 +1323,13 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                 _notify("반영할 기사를 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
                 return
             summary_lines = [f"- [{it['source']}] {it['title']}: {it['summary']}" for it in picked]
-            memo_field.value = "\n".join(summary_lines)[:1800]
-            theme_dropdown.value = "news"
-            pace_dropdown.value = "news"
-            voice_dropdown.value = default_voice
+            news_memo_field.value = "\n".join(summary_lines)[:1800]
             anonymize_checkbox.value = True
-            if not (series_field.value or "").strip():
-                series_field.value = "합기도 뉴스"
-                _on_series_change()
-            dlg.open = False
+            if not (news_series_field.value or "").strip():
+                news_series_field.value = "합기도 뉴스"
+            _close_dialog(dlg)
             _safe_update()
-            _notify(f"선택한 기사 {len(picked)}건을 뉴스 대본 메모에 반영했습니다!")
+            _notify(f"선택한 기사 {len(picked)}건을 뉴스 탭 메모에 반영했습니다!", ft.Colors.RED_700)
 
         preset_row = ft.Row(
             wrap=True,
@@ -1052,7 +1366,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                 ),
             ),
             actions=[
-                ft.TextButton("닫기", on_click=lambda _: (setattr(dlg, "open", False), _safe_update())),
+                ft.TextButton("닫기", on_click=lambda _: _close_dialog(dlg)),
                 ft.ElevatedButton(
                     "선택 기사 반영",
                     bgcolor=ft.Colors.TEAL_700,
@@ -1061,15 +1375,8 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                 ),
             ],
         )
-        try:
-            page.open(dlg)
-        except Exception:
-            page.dialog = dlg
-            dlg.open = True
-            _safe_update()
+        _open_dialog(dlg)
         _do_search(PRESET_NEWS_QUERIES[0])
-
-    allowed_media_exts = sorted(ext.lstrip(".") for ext in (IMAGE_EXTS | VIDEO_EXTS))
 
     def _open_blog_to_shorts_dialog(_e=None) -> None:
         from modules.sns.visual_cards import get_ai_illustration_budget_status, set_ai_illustration_enabled
@@ -1088,7 +1395,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             value=bool(budget_st["enabled"]),
             on_change=lambda ev: set_ai_illustration_enabled(bool(ev.control.value)),
         )
-        cb_queue_draft = ft.Checkbox(label="생성 후 Step 4 승인 대기 숏츠함에도 함께 저장", value=True)
+        cb_queue_draft = ft.Checkbox(label="생성 후 대기함에도 함께 저장", value=True)
         dlg_msg = ft.Text(
             "본문 분량과 도장 사진을 매칭해 약 40초 내외(자동화 기본 길이 설정 반영) 1~2부 + 인포그래픽 카드를 자동 작성합니다.",
             size=11,
@@ -1109,7 +1416,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                     res = plan_blog_to_shorts(
                         title=t_val or "우리 아이 성장 가이드",
                         body=body_val or t_val,
-                        media_paths=list(state.get("media_paths") or []) or None,  # type: ignore[arg-type]
+                        media_paths=list(state.get("media_paths") or []) or None,
                         voice_style=str(voice_dropdown.value or default_voice),
                         use_ai=True,
                         allow_ai_illustration=bool(cb_ai_illust.value),
@@ -1130,7 +1437,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                         f"📝 블로그 → 숏츠 기획: 총 {len(sbs)}부작 ({res.get('reason', '')})"
                     )
                     _select_series_episode(0, skip_sync=True)
-                    dlg.open = False
+                    _close_dialog(dlg)
                     _safe_update()
                     _notify(f"블로그 글 -> {len(sbs)}부작 숏츠 기획 완료!", ft.Colors.TEAL_700)
                     if created_entries:
@@ -1158,20 +1465,15 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                 ),
             ),
             actions=[
-                ft.TextButton("닫기", on_click=lambda _: (setattr(dlg, "open", False), _safe_update())),
+                ft.TextButton("닫기", on_click=lambda _: _close_dialog(dlg)),
                 ft.ElevatedButton("✨ 숏츠 기획 생성", bgcolor=ft.Colors.TEAL_700, color=ft.Colors.WHITE, on_click=_plan_now),
             ],
         )
-        try:
-            page.open(dlg)
-        except Exception:
-            page.dialog = dlg
-            dlg.open = True
-            _safe_update()
+        _open_dialog(dlg)
 
     def _on_open_editor_window(_e=None) -> None:
         sb = _sync_editor_back_to_storyboard()
-        series_sbs = list(state.get("series_storyboards") or [])  # type: ignore[arg-type]
+        series_sbs = list(state.get("series_storyboards") or [])
         if sb is None and not series_sbs:
             pending = [
                 d
@@ -1182,54 +1484,6 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                 launch_shorts_editor_window(draft_id=str(pending[0].get("draft_id") or ""), page=page)
                 return
         launch_shorts_editor_window(storyboard=sb, series_storyboards=series_sbs or None, page=page)
-
-    def _on_test_blog_popup(_e=None) -> None:
-        if state["busy"]:
-            return
-        _set_busy(True, "🧪 블로그 → 숏츠 시리즈 팝업 샘플 생성 중...")
-
-        def _bg() -> None:
-            try:
-                sample_title = "초등학생 거북목 예방과 바른 자세 습관 3가지"
-                sample_dojo = (default_outro.dojang_name or "우리 체육관").strip()
-                sample_body = (
-                    "1. 스마트폰과 태블릿 사용 시간이 길어지면서 초등학생 거북목과 굽은 어깨가 빠르게 늘고 있습니다.\n"
-                    "2. 첫째, 30분 집중 후에는 반드시 3분간 목과 어깨를 펴는 스트레칭을 함께 해주세요.\n"
-                    "3. 둘째, 전신 낙법과 하체 중심 균형 운동은 코어 근육을 길러 척추 정렬을 바로잡는 데 큰 도움이 됩니다.\n"
-                    f"4. 셋째, {sample_dojo}에서는 아이 눈높이에 맞춘 바른 자세·기초 체력 프로그램을 매일 지도하고 있습니다."
-                )
-                res = plan_blog_to_shorts(
-                    title=sample_title,
-                    body=sample_body,
-                    media_paths=list(state.get("media_paths") or []) or None,  # type: ignore[arg-type]
-                    voice_style=str(voice_dropdown.value or default_voice),
-                    use_ai=True,
-                    target_duration_sec=float(get_auto_shorts_target_duration() or 40),
-                )
-                sbs = list(res.get("storyboards") or [])
-                if not sbs:
-                    raise RuntimeError("샘플 블로그 숏츠 생성 결과가 비어 있습니다.")
-                created_entries = [enqueue_shorts_draft(sb_item, source_type="blog") for sb_item in sbs]
-                state["series_storyboards"] = sbs
-                state["active_series_idx"] = 0
-                state["storyboard"] = sbs[0]
-                series_overview_text.value = (
-                    f"📝 블로그 → 숏츠 기획: 총 {len(sbs)}부작 ({res.get('reason', '')})"
-                )
-                _select_series_episode(0, skip_sync=True)
-                _render_draft_queue()
-                open_blog_shorts_series_popup(
-                    page,
-                    created_entries,
-                    res,
-                    on_drafts_changed=_render_draft_queue,
-                )
-            except Exception as ex:
-                _notify(f"팝업 테스트 오류: {ex}", ft.Colors.RED_700)
-            finally:
-                _set_busy(False)
-
-        threading.Thread(target=_bg, daemon=True).start()
 
     def _clear_media(_e) -> None:
         state["media_paths"] = []
@@ -1247,7 +1501,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         icon=ft.Icons.AUTO_STORIES,
         bgcolor=ft.Colors.INDIGO_700,
         color=ft.Colors.WHITE,
-        height=44,
+        height=42,
         tooltip="사건 폴더의 문서·녹취(.m4a/.mp3)·영상을 모두 읽고 최적 부작 수 + 2차 팩트검증을 수행합니다",
     )
     btn_full_auto = ft.ElevatedButton(
@@ -1320,7 +1574,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
     )
 
     def _sync_editor_back_to_storyboard() -> Optional[ShortsStoryboard]:
-        sb: Optional[ShortsStoryboard] = state.get("storyboard")  # type: ignore[assignment]
+        sb: Optional[ShortsStoryboard] = state.get("storyboard")
         if sb is None:
             return None
         sb.theme = str(theme_dropdown.value or sb.theme)
@@ -1340,7 +1594,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         return sb
 
     def _rebuild_scene_rows() -> None:
-        sb: Optional[ShortsStoryboard] = state.get("storyboard")  # type: ignore[assignment]
+        sb: Optional[ShortsStoryboard] = state.get("storyboard")
         if sb is None:
             editor_body.visible = False
             editor_empty_hint.visible = True
@@ -1515,53 +1769,25 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         scenes_column.controls = rows
         _safe_update()
 
-    # --- Step 3 Controls (Progress & Output) ---
-    progress_bar = ft.ProgressBar(value=0, visible=False, color=ft.Colors.TEAL_600)
-    status_text = ft.Text("대기 중 (주제 칩 또는 사진·영상을 고르고 위 버튼을 눌러주세요)", size=13, color=ft.Colors.BLUE_GREY_700)
-
-    btn_play_result = ft.ElevatedButton(
-        text="▶️ 완성 영상 바로 재생",
-        icon=ft.Icons.PLAY_CIRCLE_FILLED,
-        bgcolor=ft.Colors.GREEN_600,
-        color=ft.Colors.WHITE,
-        disabled=True,
-    )
-    btn_view_thumb = ft.OutlinedButton(
-        text="🖼️ 썸네일 보기",
-        icon=ft.Icons.IMAGE,
-        disabled=True,
-    )
-    btn_open_folder = ft.OutlinedButton(
-        text="📂 완성 영상 폴더 열기",
-        icon=ft.Icons.FOLDER_OPEN,
-        disabled=False,
-    )
-    btn_copy_meta = ft.OutlinedButton(
-        text="📋 제목·설명·해시태그 복사",
-        icon=ft.Icons.CONTENT_COPY,
-        disabled=True,
-    )
-
     def _on_play_result(_e) -> None:
         out_mp4 = str(state.get("last_output_mp4") or "")
-        if out_mp4 and os.path.isfile(out_mp4):
-            _open_path_in_os(out_mp4)
+        _open_path_or_notify(out_mp4, "완성 영상")
 
     def _on_view_thumb(_e) -> None:
         thumb = str(state.get("last_thumb_jpg") or "")
-        if thumb and os.path.isfile(thumb):
-            _open_path_in_os(thumb)
+        _open_path_or_notify(thumb, "썸네일 이미지")
 
     def _on_open_result_folder(_e) -> None:
         out_mp4 = str(state.get("last_output_mp4") or "")
         if out_mp4 and os.path.isfile(out_mp4):
             _open_containing_folder(out_mp4)
         else:
-            _open_path_in_os(_get_sns_outputs_dir())
+            _open_path_or_notify(_get_sns_outputs_dir(), "완성 영상 폴더")
 
     def _on_copy_meta(_e) -> None:
-        sb: Optional[ShortsStoryboard] = state.get("storyboard")  # type: ignore[assignment]
+        sb: Optional[ShortsStoryboard] = state.get("storyboard")
         if sb is None:
+            _notify("복사할 대본 정보가 아직 없습니다.", ft.Colors.ORANGE_700)
             return
         _sync_editor_back_to_storyboard()
         tags_str = " ".join(f"#{t}" for t in sb.hashtags)
@@ -1571,22 +1797,28 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         except Exception:
             try:
                 import pyperclip
+
                 pyperclip.copy(clip_txt)
             except Exception:
                 pass
         _notify("제목 · 본문 · 해시태그를 클립보드에 복사했습니다!")
 
     btn_play_result.on_click = _on_play_result
+    btn_reel_play.on_click = _on_play_result
     btn_view_thumb.on_click = _on_view_thumb
     btn_open_folder.on_click = _on_open_result_folder
+    btn_reel_open_folder.on_click = _on_open_result_folder
     btn_copy_meta.on_click = _on_copy_meta
 
     def _set_busy(busy: bool, msg: str = "") -> None:
         state["busy"] = busy
         btn_build_plan.disabled = busy
         btn_storyline_plan.disabled = busy
+        btn_news_single_plan.disabled = busy
+        btn_news_render.disabled = busy or (state.get("news_storyboard") is None)
         btn_full_auto.disabled = busy
         btn_render_semi.disabled = busy
+        btn_reel_build.disabled = busy
         progress_bar.visible = busy
         if busy:
             progress_bar.value = None
@@ -1621,26 +1853,16 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             except Exception:
                 pass
         thumb_path = f"{os.path.splitext(final_path)[0]}_thumb.jpg"
-        state["last_output_mp4"] = final_path
-        state["last_thumb_jpg"] = thumb_path if os.path.isfile(thumb_path) else ""
         state["last_rendered_sb_key"] = sb_render_key
-        selected_mp4_text.value = f"🎬 업로드 대기 영상: {os.path.basename(final_path)}"
-        selected_mp4_text.color = ft.Colors.BLUE_800
-        if not (upload_title_field.value or "").strip() and sb.title:
-            upload_title_field.value = sb.title
-
-        btn_play_result.disabled = False
-        btn_view_thumb.disabled = not bool(state["last_thumb_jpg"])
-        btn_open_folder.disabled = False
-        btn_copy_meta.disabled = False
+        _set_output_ready(final_path, thumb_path if os.path.isfile(thumb_path) else "", title=sb.title)
         _on_series_change()
         status_text.value = f"🎉 완성! {os.path.basename(final_path)} (유튜브·인스타·페북 규격 & 썸네일 저장)"
         _notify("숏츠 영상 제작 완료! [완성 영상 바로 재생]을 눌러 확인해보세요.", ft.Colors.GREEN_700)
 
     def _run_generate_plan(auto_render: bool) -> None:
-        if state["busy"]:
+        if _guard_busy():
             return
-        paths: List[str] = list(state["media_paths"])  # type: ignore[arg-type]
+        paths: List[str] = list(state["media_paths"])
         topic_val = (topic_field.value or "").strip()
         if not paths and not topic_val:
             _notify("주제 칩을 선택하거나 사진·영상을 1개 이상 골라주세요.", ft.Colors.ORANGE_700)
@@ -1665,8 +1887,6 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                     voice_style=str(voice_dropdown.value or default_voice),
                     series_name=(series_field.value or "").strip(),
                 )
-                if anonymize_checkbox.value:
-                    anonymize_storyboard(sb)
                 state["storyboard"] = sb
                 if not paths and sb.scenes:
                     state["media_paths"] = [s.media_path for s in sb.scenes]
@@ -1689,7 +1909,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_render_semi_click(_e) -> None:
-        if state["busy"]:
+        if _guard_busy():
             return
         sb = _sync_editor_back_to_storyboard()
         if sb is None:
@@ -1711,7 +1931,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _refresh_series_switcher() -> None:
-        sbs: List[ShortsStoryboard] = list(state.get("series_storyboards") or [])  # type: ignore[arg-type]
+        sbs: List[ShortsStoryboard] = list(state.get("series_storyboards") or [])
         if not sbs:
             series_switcher_container.visible = False
             _safe_update()
@@ -1743,7 +1963,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         _safe_update()
 
     def _select_series_episode(idx: int, skip_sync: bool = False) -> None:
-        sbs: List[ShortsStoryboard] = list(state.get("series_storyboards") or [])  # type: ignore[arg-type]
+        sbs: List[ShortsStoryboard] = list(state.get("series_storyboards") or [])
         if 0 <= idx < len(sbs):
             if not skip_sync:
                 _sync_editor_back_to_storyboard()
@@ -1756,20 +1976,24 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             _refresh_series_switcher()
 
     def _run_storyline_plan(_e=None) -> None:
-        if state["busy"]:
+        if _guard_busy():
             return
         case_dir = str(state.get("case_folder_path") or "").strip()
-        memo_val = (memo_field.value or "").strip()
+        memo_val = (news_memo_field.value or "").strip()
         if not case_dir and not memo_val:
-            case_folder_picker.get_directory_path(dialog_title="스토리라인을 짤 사건·자료 폴더 선택")
+            _pick_folder(_apply_picked_case_folder, prompt="스토리라인을 짤 사건·자료 폴더 선택")
             return
 
-        _set_busy(True, "1/3 사건 문서·녹취(.m4a/.mp3) 분석 및 전체 스토리라인 기획 중...")
+        news_progress_bar.visible = True
+        news_progress_bar.value = None
+        news_status_text.value = "1/3 사건 문서·녹취(.m4a/.mp3) 분석 및 전체 스토리라인 기획 중..."
+        news_status_text.color = ft.Colors.RED_800
+        _set_busy(True, "뉴스 스토리라인 기획 중...")
 
         def _worker() -> None:
             try:
                 if case_dir:
-                    status_text.value = "1/3 사건 폴더 문서 읽기 + 녹취 자동 듣기·전사 중..."
+                    news_status_text.value = "1/3 사건 폴더 문서 읽기 + 녹취 자동 듣기·전사 중..."
                     _safe_update()
                     case_info = load_case_folder(
                         case_dir,
@@ -1782,264 +2006,191 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                         "audio_files": [],
                         "transcripts": [],
                         "summary_text": memo_val,
-                        "media_paths": list(state.get("media_paths") or []),
+                        "media_paths": list(state.get("news_media_paths") or []),
                         "video_info": {},
                         "image_info": {},
                         "asset_inventory_text": "",
                     }
 
-                status_text.value = "2/3 AI 최적 부작 결정 & 2차 팩트·역풍 검증 중..."
+                news_status_text.value = "2/3 AI 최적 부작 결정 & 2차 팩트·역풍 검증 중..."
                 _safe_update()
                 plan = plan_case_storyline(
                     case_info=case_info,
-                    series_name=(series_field.value or "").strip(),
+                    series_name=(news_series_field.value or "").strip() or "합기도 뉴스",
                     target_episodes=0,
                     anonymize=bool(anonymize_checkbox.value),
-                    voice_style=str(voice_dropdown.value or default_voice),
+                    voice_style=str(news_voice_dd.value or news_default_voice),
                     run_fact_check=True,
                 )
                 sbs: List[ShortsStoryboard] = list(plan.get("storyboards") or [])
                 if not sbs:
                     raise RuntimeError("스토리라인 생성 결과가 비어 있습니다.")
 
-                state["series_storyboards"] = sbs
-                state["active_series_idx"] = 0
-                state["storyboard"] = sbs[0]
-                series_overview_text.value = (
-                    f"📚 AI 추천 스토리라인: 총 {len(sbs)}부작 "
+                state["news_series_storyboards"] = sbs
+                state["news_active_series_idx"] = 0
+                state["news_storyboard"] = sbs[0]
+                news_overview_text.value = (
+                    f"📚 뉴스 AI 추천 스토리라인: 총 {len(sbs)}부작 "
                     f"({plan.get('official_event_name') or plan.get('series_name')}) — {plan.get('rationale', '')}"
                 )
-                _select_series_episode(0, skip_sync=True)
-                status_text.value = (
-                    f"3/3 총 {len(sbs)}부작 스토리라인 + 팩트 검증 완료! 위 EP 버튼으로 편마다 검수·렌더링하세요."
+                _select_news_episode(0, skip_sync=True)
+                news_status_text.value = (
+                    f"3/3 총 {len(sbs)}부작 뉴스 스토리라인 + 팩트 검증 완료! (도장 채널 대기함에는 추가되지 않습니다)"
                 )
-                _notify(f"총 {len(sbs)}부작 스토리라인 및 팩트체크 완료!", ft.Colors.INDIGO_700)
+                news_status_text.color = ft.Colors.GREEN_800
+                _notify(f"총 {len(sbs)}부작 뉴스 스토리라인 및 팩트체크 완료!", ft.Colors.RED_700)
             except Exception as ex:
-                print(f"[Step 3] [ShortsStudio] 스토리라인 자동 기획 실패: {ex} (상태: 실패)")
-                status_text.value = f"❌ 스토리라인 오류: {ex}"
-                _notify(f"스토리라인 기획 오류: {ex}", ft.Colors.RED_700)
+                print(f"[Step 3] [ShortsStudio] 뉴스 스토리라인 자동 기획 실패: {ex} (상태: 실패)")
+                news_status_text.value = f"❌ 스토리라인 오류: {ex}"
+                news_status_text.color = ft.Colors.RED_700
+                _notify(f"뉴스 스토리라인 기획 오류: {ex}", ft.Colors.RED_700)
             finally:
+                news_progress_bar.visible = False
                 _set_busy(False)
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _run_news_single_plan(_e=None) -> None:
+        if _guard_busy():
+            return
+        memo_val = (news_memo_field.value or "").strip()
+        paths = list(state.get("news_media_paths") or [])
+        if not memo_val and not paths:
+            _notify("먼저 뉴스를 검색하거나 사건 자료/메모를 입력해주세요.", ft.Colors.ORANGE_700)
+            return
+
+        news_progress_bar.visible = True
+        news_progress_bar.value = None
+        news_status_text.value = "✨ 단편 뉴스 기획서 작성 중..."
+        news_status_text.color = ft.Colors.RED_800
+        _set_busy(True, "단편 뉴스 기획서 작성 중...")
+
+        def _worker() -> None:
+            try:
+                sb = build_storyboard(
+                    media_paths=paths,
+                    memo=memo_val,
+                    mode="semi",
+                    use_ai=True,
+                    use_vision=bool(use_vision_checkbox.value),
+                    bgm_path=str(news_bgm_dd.value or "auto"),
+                    outro=default_outro,
+                    pace="news",
+                    topic="합기도 뉴스",
+                    theme="news",
+                    voice_style=str(news_voice_dd.value or news_default_voice),
+                    series_name=(news_series_field.value or "").strip() or "합기도 뉴스",
+                )
+                if anonymize_checkbox.value:
+                    anonymize_storyboard(sb)
+                state["news_series_storyboards"] = [sb]
+                state["news_active_series_idx"] = 0
+                state["news_storyboard"] = sb
+                news_overview_text.value = f"📰 단편 뉴스 기획 완료 ({len(sb.scenes)}컷)"
+                _select_news_episode(0, skip_sync=True)
+                news_status_text.value = "✅ 단편 뉴스 기획 완료! 아래 버튼으로 렌더링하거나 새 창에서 편집하세요."
+                news_status_text.color = ft.Colors.GREEN_800
+                _notify("단편 뉴스 기획서 준비 완료!", ft.Colors.RED_700)
+            except Exception as ex:
+                news_status_text.value = f"❌ 뉴스 기획 오류: {ex}"
+                news_status_text.color = ft.Colors.RED_700
+                _notify(f"뉴스 기획 오류: {ex}", ft.Colors.RED_700)
+            finally:
+                news_progress_bar.visible = False
+                _set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_news_render(_e=None) -> None:
+        if _guard_busy():
+            return
+        nsb = _sync_news_fields_to_sb()
+        if nsb is None:
+            _notify("먼저 뉴스 기획서를 만들어주세요.", ft.Colors.ORANGE_700)
+            return
+        news_progress_bar.visible = True
+        news_progress_bar.value = None
+        news_status_text.value = "🎬 뉴스 영상 렌더링 중 (로컬 저장 · 도장 자동 업로드 안 함)..."
+        news_status_text.color = ft.Colors.RED_800
+        _set_busy(True, "뉴스 영상 렌더링 중...")
+
+        def _worker() -> None:
+            try:
+                ts = time.strftime("%Y%m%d_%H%M%S")
+                out_dir = _get_sns_outputs_dir()
+                out_mp4 = os.path.join(out_dir, build_readable_output_filename(nsb, fallback_ts=ts))
+
+                def _on_prog(step: int, total: int, msg: str) -> None:
+                    news_progress_bar.value = step / float(max(1, total))
+                    news_status_text.value = f"[{step}/{total}] {msg}"
+                    _safe_update()
+
+                final_mp4 = render_storyboard(nsb, out_mp4, on_progress=_on_prog)
+                thumb_cand = f"{os.path.splitext(final_mp4)[0]}_thumb.jpg"
+                thumb_ok = thumb_cand if os.path.isfile(thumb_cand) else ""
+                state["news_output_mp4"] = final_mp4
+                state["news_thumb_jpg"] = thumb_ok
+                btn_news_play.disabled = not os.path.isfile(final_mp4)
+                btn_news_thumb.disabled = not bool(thumb_ok)
+                btn_news_copy_meta.disabled = False
+                news_status_text.value = (
+                    f"🎉 뉴스 영상 로컬 저장 완료: {os.path.basename(final_mp4)} (도장 채널 대기함 미등록 · 별도 보관)"
+                )
+                news_status_text.color = ft.Colors.GREEN_800
+                _notify("뉴스 영상 렌더링 완료! (완성 폴더에 별도 저장됨)", ft.Colors.GREEN_700)
+            except Exception as ex:
+                news_status_text.value = f"❌ 뉴스 렌더링 오류: {ex}"
+                news_status_text.color = ft.Colors.RED_700
+                _notify(f"뉴스 렌더링 오류: {ex}", ft.Colors.RED_700)
+            finally:
+                news_progress_bar.visible = False
+                _set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_news_open_editor(_e=None) -> None:
+        nsb = _sync_news_fields_to_sb()
+        nsbs = list(state.get("news_series_storyboards") or [])
+        if nsb is None and not nsbs:
+            _notify("먼저 뉴스 기획서를 만들어주세요.", ft.Colors.ORANGE_700)
+            return
+        launch_shorts_editor_window(storyboard=nsb, series_storyboards=nsbs or None, page=page)
+
+    def _on_news_copy_meta(_e=None) -> None:
+        nsb = _sync_news_fields_to_sb()
+        if nsb is None:
+            _notify("복사할 뉴스 기획서가 없습니다.", ft.Colors.ORANGE_700)
+            return
+        tags_str = " ".join(f"#{t}" for t in nsb.hashtags)
+        clip_txt = f"{nsb.title}\n\n{nsb.description}\n\n{tags_str}".strip()
+        try:
+            page.set_clipboard(clip_txt)
+        except Exception:
+            try:
+                import pyperclip
+
+                pyperclip.copy(clip_txt)
+            except Exception:
+                pass
+        _notify("뉴스 제목 · 설명 · 해시태그를 클립보드에 복사했습니다!")
+
     btn_build_plan.on_click = lambda _: _run_generate_plan(auto_render=False)
     btn_storyline_plan.on_click = _run_storyline_plan
+    btn_news_single_plan.on_click = _run_news_single_plan
+    btn_news_render.on_click = _run_news_render
+    btn_news_open_editor.on_click = _on_news_open_editor
+    btn_news_play.on_click = lambda _: _open_path_or_notify(str(state.get("news_output_mp4") or ""), "뉴스 영상")
+    btn_news_thumb.on_click = lambda _: _open_path_or_notify(str(state.get("news_thumb_jpg") or ""), "뉴스 썸네일")
+    btn_news_open_folder.on_click = lambda _: (
+        _open_containing_folder(str(state.get("news_output_mp4") or ""))
+        if os.path.isfile(str(state.get("news_output_mp4") or ""))
+        else _open_path_or_notify(_get_sns_outputs_dir(), "완성 영상 폴더")
+    )
+    btn_news_copy_meta.on_click = _on_news_copy_meta
     btn_full_auto.on_click = lambda _: _run_generate_plan(auto_render=True)
     btn_render_semi.on_click = _on_render_semi_click
 
-    step1_card = _build_section_card(
-        "① 주제 · 사진·영상 고르기 & AI 성우/테마 설정",
-        "주제만 누르면 해당 폴더의 안 쓴 사진·영상을 자동으로 끌어오고, 테마·성우·음원까지 한 번에 맞춥니다.",
-        ft.Column(
-            spacing=10,
-            controls=[
-                topic_chips_row,
-                ft.Row(
-                    spacing=8,
-                    controls=[
-                        topic_field,
-                        ft.ElevatedButton(
-                            text="🪄 주제 폴더 자동 불러오기",
-                            on_click=lambda _: _apply_topic_auto_match(topic_field.value or ""),
-                            bgcolor=ft.Colors.BLUE_GREY_700,
-                            color=ft.Colors.WHITE,
-                        ),
-                    ],
-                ),
-                folder_hint_text,
-                ft.Row(
-                    spacing=8,
-                    wrap=True,
-                    controls=[
-                        ft.ElevatedButton(
-                            text="📷 사진·영상 직접 선택",
-                            icon=ft.Icons.ADD_PHOTO_ALTERNATE,
-                            on_click=lambda _: media_file_picker.pick_files(
-                                allow_multiple=True,
-                                allowed_extensions=allowed_media_exts,
-                            ),
-                        ),
-                        ft.OutlinedButton(
-                            text="📁 폴더 불러오기",
-                            icon=ft.Icons.FOLDER_OPEN,
-                            on_click=lambda _: media_folder_picker.get_directory_path(
-                                dialog_title="숏츠로 만들 사진/영상 폴더 선택"
-                            ),
-                        ),
-                        ft.OutlinedButton(
-                            text="📂 사건·자료 폴더 분석",
-                            icon=ft.Icons.POLICY,
-                            tooltip="노천종 사건 폴더처럼 문서(MD/PDF/DOCX) + 사진·영상을 한 번에 불러옵니다",
-                            on_click=lambda _: case_folder_picker.get_directory_path(
-                                dialog_title="뉴스/사건 자료 폴더 선택"
-                            ),
-                        ),
-                        ft.ElevatedButton(
-                            text="🔍 합기도 뉴스 자동 검색",
-                            icon=ft.Icons.NEWSPAPER,
-                            bgcolor=ft.Colors.RED_700,
-                            color=ft.Colors.WHITE,
-                            on_click=_open_news_search_dialog,
-                        ),
-                        ft.ElevatedButton(
-                            text="📸 인스타·페북 현장 릴스 자동 만들기",
-                            icon=ft.Icons.MOVIE_FILTER,
-                            bgcolor=ft.Colors.PINK_700,
-                            color=ft.Colors.WHITE,
-                            tooltip="도장 동영상만 넣으면 AI 성우 없이 현장음+BGM 오토덕킹·하이라이트 컷편집·슬로우모션으로 22~25초 릴스를 자동 완성합니다",
-                            on_click=_open_field_reel_dialog,
-                        ),
-                        ft.ElevatedButton(
-                            text="📝 블로그 정보글 → 숏츠 기획",
-                            icon=ft.Icons.ARTICLE,
-                            bgcolor=ft.Colors.TEAL_700,
-                            color=ft.Colors.WHITE,
-                            tooltip="블로그 건강·자세 정보글을 1~3부작 쇼츠로 자동 요약·기획합니다",
-                            on_click=_open_blog_to_shorts_dialog,
-                        ),
-                        ft.ElevatedButton(
-                            text="🧪 블로그→숏츠 자동 팝업 테스트",
-                            icon=ft.Icons.AUTO_AWESOME_MOTION,
-                            bgcolor=ft.Colors.DEEP_PURPLE_600,
-                            color=ft.Colors.WHITE,
-                            tooltip="블로그 발행 직후 자동 시리즈 팝업과 새 창 에디터를 5초 만에 미리 확인합니다",
-                            on_click=_on_test_blog_popup,
-                        ),
-                        ft.TextButton(text="🗑️ 비우기", on_click=_clear_media),
-                    ],
-                ),
-                media_summary_text,
-                media_preview_chips,
-                memo_field,
-                ft.Row(
-                    spacing=10,
-                    wrap=True,
-                    controls=[theme_dropdown, pace_dropdown, voice_dropdown, series_field, ep_badge_text],
-                ),
-                ft.Row(
-                    spacing=8,
-                    wrap=True,
-                    controls=[
-                        bgm_dropdown,
-                        preview_btn,
-                        ft.OutlinedButton(
-                            text="🌐 유튜브 무료음원 열기",
-                            tooltip="유튜브 스튜디오 → 오디오 라이브러리에서 '저작자 표시 불필요' MP3 다운로드",
-                            on_click=lambda _: webbrowser.open(YOUTUBE_AUDIO_LIBRARY_URL),
-                        ),
-                        ft.OutlinedButton(
-                            text="🌐 Mixkit 무료음원",
-                            tooltip="Mixkit 상업용 무료 배경음원 사이트 열기",
-                            on_click=lambda _: webbrowser.open(MIXKIT_MUSIC_URL),
-                        ),
-                        ft.OutlinedButton(
-                            text="📥 다운로드 MP3 가져오기",
-                            tooltip="방금 다운로드 받은 MP3를 자동으로 내 BGM 폴더로 복사합니다",
-                            on_click=_on_import_downloads,
-                        ),
-                        ft.OutlinedButton(
-                            text="📂 내 BGM 폴더",
-                            icon=ft.Icons.LIBRARY_MUSIC,
-                            on_click=lambda _: _open_path_in_os(get_user_bgm_dir(create=True)),
-                        ),
-                        ft.IconButton(
-                            icon=ft.Icons.REFRESH,
-                            tooltip="배경음악 목록 새로고침",
-                            on_click=_refresh_bgm_list,
-                        ),
-                    ],
-                ),
-                use_vision_checkbox,
-                anonymize_checkbox,
-                transcribe_audio_checkbox,
-                ft.Row(spacing=10, wrap=True, controls=[btn_build_plan, btn_storyline_plan, btn_full_auto]),
-            ],
-        ),
-    )
-
-    step2_card = _build_section_card(
-        "② 10초 간편 수정 (세미 자동 편집기)",
-        "자극적인 훅 문구·자막(*강조*)·성우 대본을 10초만 다듬고 최종 렌더링할 수 있습니다. (넓은 화면은 새 창 편집 버튼 사용)",
-        ft.Column(
-            [
-                ft.Row(
-                    [
-                        ft.ElevatedButton(
-                            text="🖥️ 넓은 새 창에서 자유롭게 편집하기",
-                            icon=ft.Icons.OPEN_IN_NEW,
-                            bgcolor=ft.Colors.INDIGO_700,
-                            color=ft.Colors.WHITE,
-                            on_click=_on_open_editor_window,
-                        ),
-                        ft.Text("사진 교체 · 장면 추가 · 9:16 실시간 미리보기를 새 창에서 바로 할 수 있습니다.", size=11, color=ft.Colors.BLUE_GREY_600),
-                    ],
-                    wrap=True,
-                    spacing=8,
-                ),
-                series_switcher_container,
-                editor_empty_hint,
-                editor_body,
-            ],
-            spacing=8,
-        ),
-    )
-
-    step3_card = _build_section_card(
-        "③ 제작 진행 & 완성 영상 + 썸네일",
-        "15초~1분 30초 세로 영상과 커버 썸네일이 함께 저장됩니다. (유튜브·인스타·페북 규격 100% 호환)",
-        ft.Column(
-            spacing=10,
-            controls=[
-                progress_bar,
-                status_text,
-                ft.Row(
-                    spacing=10,
-                    wrap=True,
-                    controls=[btn_play_result, btn_view_thumb, btn_open_folder, btn_copy_meta],
-                ),
-            ],
-        ),
-    )
-
-    # --- Step 4 Controls (Account Link, Direct Upload & Must-See Comment Inbox) ---
-    yt_status_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
-    ig_status_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
-    fb_status_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
-
-    def _refresh_sns_status_badges() -> None:
-        st = get_connection_status()
-        pairs = [
-            (yt_status_chip, "🎬 유튜브", st.get("youtube", {})),
-            (ig_status_chip, "📸 인스타", st.get("instagram", {})),
-            (fb_status_chip, "📘 페이스북", st.get("facebook", {})),
-        ]
-        for container, title_prefix, info in pairs:
-            ok = bool(info.get("connected"))
-            expired = bool(info.get("expired"))
-            lbl = str(info.get("label") or ("연결됨" if ok else "미연결"))
-            if ok:
-                container.bgcolor = ft.Colors.GREEN_50
-                container.border = ft.border.all(1, ft.Colors.GREEN_300)
-                txt_color = ft.Colors.GREEN_900
-            elif expired:
-                container.bgcolor = ft.Colors.ORANGE_50
-                container.border = ft.border.all(1, ft.Colors.ORANGE_400)
-                txt_color = ft.Colors.DEEP_ORANGE_900
-            else:
-                container.bgcolor = ft.Colors.GREY_100
-                container.border = ft.border.all(1, ft.Colors.GREY_300)
-                txt_color = ft.Colors.BLUE_GREY_600
-            container.content = ft.Text(
-                f"{title_prefix}: {lbl}",
-                size=12,
-                weight=ft.FontWeight.W_600,
-                color=txt_color,
-            )
-        _safe_update()
-
-    _refresh_sns_status_badges()
-
+    # --- Meta Account Connect Dialog ---
     def _open_meta_connect_dialog(_e=None) -> None:
         saved_meta = get_meta_config()
         saved_app_id = str(saved_meta.get("app_id") or "").strip()
@@ -2090,7 +2241,11 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             icon=ft.Icons.OPEN_IN_NEW,
             on_click=lambda _: webbrowser.open(explorer_url),
         )
-        dlg_status = ft.Text("페이스북 페이지와 연결된 인스타 프로페셔널 계정을 자동으로 찾아 저장합니다.", size=11, color=ft.Colors.BLUE_GREY_600)
+        dlg_status = ft.Text(
+            "페이스북 페이지와 연결된 인스타 프로페셔널 계정을 자동으로 찾아 저장합니다.",
+            size=11,
+            color=ft.Colors.BLUE_GREY_600,
+        )
 
         def _connect_now(_ev) -> None:
             raw_tok = (tok_field.value or "").strip()
@@ -2107,7 +2262,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                         app_id=(app_id_field.value or "").strip(),
                         app_secret=(app_sec_field.value or "").strip(),
                     )
-                    dlg.open = False
+                    _close_dialog(dlg)
                     _refresh_sns_status_badges()
                     if info.get("ig_user_id"):
                         cb_pub_ig.value = True
@@ -2139,24 +2294,35 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                 ),
             ),
             actions=[
-                ft.TextButton("닫기", on_click=lambda _: (setattr(dlg, "open", False), _safe_update())),
+                ft.TextButton("닫기", on_click=lambda _: _close_dialog(dlg)),
                 ft.ElevatedButton("연동 저장", bgcolor=ft.Colors.INDIGO_700, color=ft.Colors.WHITE, on_click=_connect_now),
             ],
         )
-        try:
-            page.open(dlg)
-        except Exception:
-            page.dialog = dlg
-            dlg.open = True
-            _safe_update()
+        _open_dialog(dlg)
 
-    _init_conn = get_connection_status()
+    # --- Queue, Direct Upload, Scheduler & History Controls (Sub-tab 0 & Sub-tab 4) ---
     cb_pub_yt = ft.Checkbox(label="🎬 유튜브 숏츠", value=True)
-    cb_pub_ig = ft.Checkbox(label="📸 인스타 릴스", value=False)
-    cb_pub_fb = ft.Checkbox(label="📘 페이스북 릴스", value=False)
+    cb_pub_ig = ft.Checkbox(label="📸 인스타 릴스", value=True)
+    cb_pub_fb = ft.Checkbox(label="📘 페이스북 릴스", value=True)
+
+    def _on_auto_route_change(_e=None) -> None:
+        val = bool(auto_route_sw.value)
+        try:
+            update_sns_automation_settings({"auto_route_by_source": val})
+        except Exception:
+            pass
+        _refresh_queue_pacing_summary()
+        _notify(
+            "🔀 채널 자동 배정: ON (자동 블로그→유튜브 전용 / 현장·숏츠 영상→유튜브·인스타·페북)"
+            if val
+            else "🔀 채널 자동 배정: OFF (직접 체크한 채널로 업로드)",
+            ft.Colors.INDIGO_700,
+        )
+
     auto_route_sw = ft.Switch(
-        label="🔀 채널 자동 분리 (블로그·밴드→유튜브 · 현장/드라이브 릴스→인스타·페북)",
-        value=True,
+        label="🔀 채널 자동 배정 (자동 블로그→유튜브 전용 · 현장/숏츠 영상→유튜브·인스타·페북)",
+        value=_saved_auto_route,
+        on_change=_on_auto_route_change,
     )
     yt_privacy_dropdown = ft.Dropdown(
         label="유튜브 공개 설정",
@@ -2170,20 +2336,9 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             ft.dropdown.Option("private", "비공개 (나만 보기)"),
         ],
     )
-    selected_mp4_text = ft.Text(
-        "업로드 대기 영상: 위에서 만들거나 [📂 완성된 MP4 직접 불러오기]로 고르세요.",
-        size=12,
-        color=ft.Colors.BLUE_GREY_600,
-    )
-    upload_title_field = ft.TextField(
-        label="직접 올릴 제목 (#Shorts · 비우면 대본 제목 사용)",
-        text_size=12,
-        dense=True,
-        width=360,
-    )
     upload_progress_bar = ft.ProgressBar(value=None, visible=False, color=ft.Colors.BLUE_700)
     upload_result_text = ft.Text("", size=12, color=ft.Colors.BLUE_GREY_700, weight=ft.FontWeight.W_600, selectable=True)
-    upload_history_col = ft.Column([], spacing=6, scroll=ft.ScrollMode.AUTO, height=180)
+    upload_history_col = ft.Column([], spacing=6, scroll=ft.ScrollMode.AUTO, height=220)
     _HIST_PLATFORM_LABELS = {
         "youtube": "🎬 유튜브 숏츠",
         "instagram": "📸 인스타 릴스",
@@ -2282,14 +2437,14 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         _safe_update()
 
     def _on_direct_upload(_e) -> None:
-        if state["busy"]:
+        if _guard_busy():
             return
         mp4 = str(state.get("last_output_mp4") or "")
         if not mp4 or not os.path.isfile(mp4):
-            warn_msg = "⚠️ 선택된 MP4가 없습니다. [📂 완성된 MP4 직접 불러오기]로 고르거나 아래 [📥 승인 대기 숏츠함]의 [🚀 승인 & 업로드]를 눌러주세요."
+            warn_msg = "⚠️ 선택된 MP4가 없습니다. [📂 완성된 MP4 직접 불러오기]로 고르거나 위 대기함의 [🚀 지금 업로드]를 눌러주세요."
             upload_result_text.value = warn_msg
             upload_result_text.color = ft.Colors.ORANGE_800
-            _notify("먼저 위에서 숏츠를 만들거나 MP4 파일을 직접 불러와 주세요.", ft.Colors.ORANGE_700)
+            _notify("먼저 MP4 파일을 불러오거나 숏츠/릴스를 만들어 주세요.", ft.Colors.ORANGE_700)
             _safe_update()
             return
         targets: List[str] = []
@@ -2348,6 +2503,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                             selected_mp4_text.value = "✅ 업로드 완료 (임시 완성 영상 자동 정리됨)"
                             selected_mp4_text.color = ft.Colors.GREEN_700
                             btn_play_result.disabled = True
+                            btn_reel_play.disabled = True
                             btn_view_thumb.disabled = True
                     except Exception:
                         pass
@@ -2440,6 +2596,15 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
     )
 
     pub_sched_cfg = get_auto_publish_settings()
+    queue_pacing_summary_txt = ft.Text("", size=12, color=ft.Colors.BLUE_GREY_700)
+
+    def _refresh_queue_pacing_summary() -> None:
+        cfg = get_auto_publish_settings()
+        on_lbl = "ON" if cfg.get("enabled", True) else "일시중지"
+        cap_lbl = "행사 모드(최대 5편/일)" if cfg.get("event_mode") else f"하루 최대 {cfg.get('daily_limit', 3)}편"
+        route_lbl = "채널 자동 분리 ON" if bool(auto_route_sw.value) else "수동 채널 선택"
+        queue_pacing_summary_txt.value = f"🗓️ 자동 발행 {on_lbl} · {cap_lbl} · 🔀 {route_lbl}"
+        _safe_update()
 
     def _selected_step4_platforms() -> List[str]:
         plats: List[str] = []
@@ -2458,13 +2623,16 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         except (TypeError, ValueError):
             cap_val = 3
         new_event = bool(event_mode_sw.value)
-        pacing_changed = (cap_val != int(prev_cfg.get("daily_limit", 3))) or (new_event != bool(prev_cfg.get("event_mode", False)))
+        pacing_changed = (cap_val != int(prev_cfg.get("daily_limit", 3))) or (
+            new_event != bool(prev_cfg.get("event_mode", False))
+        )
         saved = save_auto_publish_settings(
             enabled=bool(auto_pub_sw.value),
             daily_limit=cap_val,
             event_mode=new_event,
         )
         resched = reschedule_all_scheduled_drafts() if pacing_changed else []
+        _refresh_queue_pacing_summary()
         _render_draft_queue()
         mode_lbl = "🎉 행사 모드(최대 5편/일)" if saved["event_mode"] else f"일반(하루 최대 {saved['daily_limit']}편)"
         extra = f" · 기존 예약 {len(resched)}건 시간 재계산 완료" if resched else ""
@@ -2515,7 +2683,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             _notify("예약할 승인 대기 초안이 없습니다.", ft.Colors.BLUE_GREY_700)
             return
         first_slot = str(res[0].get("scheduled_publish_at") or "")[5:16].replace("T", " ")
-        route_note = " · 블로그→유튜브 / 현장릴스→인스타·페북 자동 배정" if use_auto_route else ""
+        route_note = " · 자동 블로그→유튜브 / 현장·숏츠→유튜브·인스타·페북 자동 배정" if use_auto_route else ""
         _notify(
             f"🗓️ {len(res)}편 자동 순서 예약 완료! (첫 발행 {first_slot}{route_note})",
             ft.Colors.INDIGO_700,
@@ -2529,7 +2697,22 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         on_click=_on_schedule_all_pending,
     )
 
-    draft_queue_col = ft.Column([], spacing=6, scroll=ft.ScrollMode.AUTO, height=190)
+    draft_queue_col = ft.Column([], spacing=8, scroll=ft.ScrollMode.AUTO, height=320)
+
+    # Forward-declared subtab badge updater hook
+    nav_buttons: List[ft.ElevatedButton] = []
+
+    def _refresh_subtab_labels() -> None:
+        if len(nav_buttons) < 5:
+            return
+        d_cnt = int(state.get("draft_badge_count") or 0)
+        t_cnt = int(state.get("tip_count") or 0)
+        m_cnt = int(state.get("must_see_count") or 0)
+        nav_buttons[0].text = f"📥 대기함 · 예약 ({d_cnt})" if d_cnt > 0 else "📥 대기함 · 예약"
+        nav_buttons[1].text = "📸 현장 릴스 · 드라이브"
+        nav_buttons[2].text = "🎬 도장 AI 숏츠"
+        nav_buttons[3].text = f"📰 뉴스 · 제보 ({t_cnt})" if t_cnt > 0 else "📰 뉴스 · 제보"
+        nav_buttons[4].text = f"⚙️ 설정 · 계정 · 댓글 🔔({m_cnt})" if m_cnt > 0 else "⚙️ 설정 · 계정 · 댓글"
 
     def _render_draft_queue() -> None:
         status_rank = {"publishing": 0, "scheduled": 1, "pending_approval": 2, "partial_failed": 3, "failed": 4}
@@ -2538,6 +2721,9 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             for d in load_draft_queue()
             if d.get("status") in ("pending_approval", "scheduled", "publishing", "partial_failed", "failed")
         ]
+        state["draft_badge_count"] = len(drafts)
+        _refresh_subtab_labels()
+
         drafts.sort(
             key=lambda d: (
                 status_rank.get(str(d.get("status") or ""), 9),
@@ -2547,7 +2733,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         )
         if not drafts:
             draft_queue_col.controls = [
-                ft.Text("현재 승인 대기 또는 예약 중인 숏츠 초안이 없습니다.", size=12, color=ft.Colors.BLUE_GREY_500)
+                ft.Text("현재 승인 대기 또는 예약 중인 숏츠·릴스 초안이 없습니다.", size=12, color=ft.Colors.BLUE_GREY_500)
             ]
             _safe_update()
             return
@@ -2558,6 +2744,9 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             "field_reel": "현장 릴스",
             "drive_reel": "드라이브 릴스",
             "band_daily": "밴드 쇼츠",
+            "studio": "스튜디오 쇼츠",
+            "manual": "직접 제작",
+            "news": "뉴스(별도채널)",
         }
         rows: List[ft.Control] = []
         for d in drafts[:20]:
@@ -2565,8 +2754,13 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             d_src = str(d.get("source_type") or "blog")
             d_src_lbl = src_ko.get(d_src, d_src)
             default_plats = default_platforms_for_source_type(d_src)
-            default_p_lbl = "·".join(plat_ko.get(p, p) for p in default_plats)
+            default_p_lbl = (
+                "·".join(plat_ko.get(p, p) for p in default_plats)
+                if default_plats
+                else "별도 뉴스 채널 (자동 제외)"
+            )
             d_status = str(d.get("status") or "pending_approval")
+            d_mp4 = str(d.get("output_mp4") or "").strip()
             ep_info = (
                 f" ({d.get('episode_number')}/{d.get('total_episodes')}부)"
                 if int(d.get("total_episodes") or 0) > 1
@@ -2596,11 +2790,17 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             def _make_draft_handlers(target_id: str, target_title: str, partial_rem: List[str], row_source: str):
                 def _resolve_row_targets() -> List[str]:
                     if bool(auto_route_sw.value):
-                        return default_platforms_for_source_type(row_source)
+                        routed = default_platforms_for_source_type(row_source)
+                        if not routed and row_source == "news":
+                            _notify(
+                                "뉴스 초안은 도장 채널에 자동 업로드되지 않습니다. 별도 뉴스 채널 연동 후 이용하세요.",
+                                ft.Colors.ORANGE_800,
+                            )
+                        return routed
                     return _selected_step4_platforms()
 
                 def _approve(_ev) -> None:
-                    if state["busy"]:
+                    if _guard_busy():
                         return
                     targets = list(partial_rem) if partial_rem else _resolve_row_targets()
                     if not targets:
@@ -2683,21 +2883,26 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                 rem_plats_for_row if d_status == "partial_failed" else [],
                 d_src,
             )
-            action_btns: List[ft.Control] = [
+            action_btns: List[ft.Control] = []
+            if d_mp4 and os.path.isfile(d_mp4):
+                action_btns.append(
+                    ft.OutlinedButton(
+                        "▶️ 재생",
+                        on_click=lambda _, p=d_mp4: _open_path_or_notify(p, "초안 영상"),
+                        height=34,
+                    )
+                )
+            action_btns.append(
                 ft.OutlinedButton(
                     "✏️ 새 창 편집",
                     on_click=lambda _, edit_id=did: launch_shorts_editor_window(draft_id=edit_id, page=page),
                     height=34,
-                ),
-            ]
+                )
+            )
             if d_status == "scheduled":
-                action_btns.append(
-                    ft.OutlinedButton("⏸️ 예약취소", on_click=cancel_sched_fn, height=34)
-                )
+                action_btns.append(ft.OutlinedButton("⏸️ 예약취소", on_click=cancel_sched_fn, height=34))
             elif d_status != "publishing":
-                action_btns.append(
-                    ft.OutlinedButton("🗓️ 순서 예약", on_click=sched_one_fn, height=34)
-                )
+                action_btns.append(ft.OutlinedButton("🗓️ 순서 예약", on_click=sched_one_fn, height=34))
             if d_status != "publishing":
                 if d_status == "partial_failed":
                     action_btns.append(
@@ -2711,27 +2916,39 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                     )
                 else:
                     action_btns.append(
-                        ft.ElevatedButton("🚀 지금 업로드", on_click=approve_fn, bgcolor=ft.Colors.TEAL_700, color=ft.Colors.WHITE, height=34)
+                        ft.ElevatedButton(
+                            "🚀 지금 업로드",
+                            on_click=approve_fn,
+                            bgcolor=ft.Colors.TEAL_700,
+                            color=ft.Colors.WHITE,
+                            height=34,
+                        )
                     )
                 action_btns.append(ft.TextButton("삭제", on_click=dismiss_fn))
 
             rows.append(
                 ft.Container(
-                    padding=8,
+                    padding=10,
                     border_radius=8,
                     bgcolor=card_bg,
-                    content=ft.Row(
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    border=ft.border.all(1, ft.Colors.BLUE_GREY_100),
+                    content=ft.Column(
+                        spacing=6,
                         controls=[
-                            ft.Column(
-                                spacing=2,
-                                expand=True,
+                            ft.Row(
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                                 controls=[
-                                    ft.Text(f"[{d_src_lbl}] {d.get('title', '')}{ep_info}", size=12, weight=ft.FontWeight.BOLD),
-                                    ft.Text(f"{st_lbl} · {d.get('created_at', '')}", size=11, color=ft.Colors.BLUE_GREY_700),
+                                    ft.Column(
+                                        spacing=2,
+                                        expand=True,
+                                        controls=[
+                                            ft.Text(f"[{d_src_lbl}] {d.get('title', '')}{ep_info}", size=13, weight=ft.FontWeight.BOLD),
+                                            ft.Text(f"{st_lbl} · {d.get('created_at', '')}", size=11, color=ft.Colors.BLUE_GREY_700),
+                                        ],
+                                    ),
                                 ],
                             ),
-                            ft.Row(spacing=6, controls=action_btns),
+                            ft.Row(spacing=6, wrap=True, controls=action_btns),
                         ],
                     ),
                 )
@@ -2740,7 +2957,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         _safe_update()
 
     def _on_build_band_digest_now(_e) -> None:
-        if state["busy"]:
+        if _guard_busy():
             return
         _set_busy(True, "오늘 오후 밴드 현장 사진으로 하이라이트 숏츠 초안 만드는 중...")
 
@@ -2759,16 +2976,19 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
 
         threading.Thread(target=_bg, daemon=True).start()
 
+    # --- Google Drive Reel Watcher Controls (Sub-tab 1) ---
     reel_drive_cfg = get_reel_drive_settings()
-    if reel_drive_cfg.get("enabled") and reel_drive_cfg.get("folder"):
+    if run_bg_tasks and reel_drive_cfg.get("enabled") and reel_drive_cfg.get("folder"):
         try:
             ensure_reel_drive_folder(reel_drive_cfg["folder"])
         except Exception:
             pass
     reel_drive_path_txt = ft.Text(
-        f"📂 릴스 전용 폴더: {reel_drive_cfg.get('folder') or '미지정 (폴더 변경 클릭)'}",
-        size=11,
+        f"📂 현재 감시 폴더: {reel_drive_cfg.get('folder') or '미지정 (폴더 변경 클릭)'}",
+        size=12,
+        weight=ft.FontWeight.W_600,
         color=ft.Colors.PINK_900 if reel_drive_cfg.get("folder") else ft.Colors.BLUE_GREY_600,
+        selectable=True,
     )
 
     def _on_reel_drive_cfg_change(_e=None) -> None:
@@ -2778,7 +2998,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         )
         if saved.get("enabled") and saved.get("folder"):
             ensure_reel_drive_folder(saved["folder"])
-        reel_drive_path_txt.value = f"📂 릴스 전용 폴더: {saved.get('folder') or '미지정'}"
+        reel_drive_path_txt.value = f"📂 현재 감시 폴더: {saved.get('folder') or '미지정'}"
         _safe_update()
         _notify(
             f"구글 드라이브 릴스 감시: {'켜짐' if saved['enabled'] else '꺼짐'} · "
@@ -2791,15 +3011,15 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
             return
         saved = save_reel_drive_settings(folder=folder_p, enabled=True)
         reel_drive_sw.value = True
-        reel_drive_path_txt.value = f"📂 릴스 전용 폴더: {saved['folder']}"
+        reel_drive_path_txt.value = f"📂 현재 감시 폴더: {saved['folder']}"
         reel_drive_path_txt.color = ft.Colors.PINK_900
         _safe_update()
         _notify(f"릴스 전용 폴더 변경 완료: {saved['folder']}", ft.Colors.PINK_700)
 
     def _on_scan_reel_drive_now(_e=None) -> None:
-        if state["busy"]:
+        if _guard_busy():
             return
-        _set_busy(True, "구글 드라이브 릴스 전용 폴더 스캔 및 1~3부 자동 편집 중...")
+        _set_busy(True, "구글 드라이브 릴스 전용 폴더 스캔 및 1~2부 자동 편집 중...")
 
         def _bg() -> None:
             try:
@@ -2807,7 +3027,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                 _render_draft_queue()
                 if res and res.get("parts_count"):
                     _notify(
-                        f"📸 구글 드라이브 영상 감지 -> {res['parts_count']}부작 생성 & 인스타·페북 시리즈 20분 간격 예약 완료!",
+                        f"📸 구글 드라이브 영상 감지 -> {res['parts_count']}부작 생성 & 유튜브·인스타·페북 시리즈 20분 간격 예약 완료!",
                         ft.Colors.PINK_700,
                     )
                 else:
@@ -2820,81 +3040,115 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         threading.Thread(target=_bg, daemon=True).start()
 
     reel_drive_sw = ft.Switch(
-        label="📁 구글 드라이브 릴스 자동 감시 (1~3부 · 시리즈 20분 간격)",
+        label="📁 구글 드라이브 릴스 자동 감시 ON (60초마다 확인 · 1~2부 · 20분 간격)",
         value=bool(reel_drive_cfg.get("enabled", False)),
         on_change=_on_reel_drive_cfg_change,
     )
     reel_autodel_sw = ft.Switch(
-        label="🗑️ 전체 업로드 완료 시 드라이브 원본 자동 삭제",
+        label="🗑️ 1·2부 모두 업로드 완료 시 드라이브 원본 자동 삭제",
         value=bool(reel_drive_cfg.get("auto_delete", True)),
         on_change=_on_reel_drive_cfg_change,
     )
 
-    _render_draft_queue()
-    _render_upload_history()
+    # --- News Tip Inbox Controls (Sub-tab 3: Isolated News Tab) ---
+    news_tip_count_txt = ft.Text("", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.RED_800)
+    news_tip_list_col = ft.Column([], spacing=6, scroll=ft.ScrollMode.AUTO, height=220)
 
-    cb_auto_green = ft.Checkbox(label="🟢 응원·칭찬 댓글 자동 답글", value=True)
-    cb_auto_red = ft.Checkbox(label="🔴 체험·수강료 문의 1차 안내 자동 답글", value=True)
-    cb_must_see_only = ft.Checkbox(label="🔔 꼭 봐야 할 댓글만 보기 (🔴 문의 · 🟡 항의/제보)", value=True)
-    cb_tip_only = ft.Checkbox(label="🕵️ 제보함만 보기", value=False)
+    def _render_news_tips() -> None:
+        tips = load_tip_queue()
+        unreviewed = [t for t in tips if str(t.get("status") or "new") != "reviewed"]
+        state["tip_count"] = len(unreviewed)
+        _refresh_subtab_labels()
+        news_tip_count_txt.value = f"🕵️ 수집된 제보 전체 {len(tips)}건 · 미검토 {len(unreviewed)}건"
+        tip_cards: List[ft.Control] = []
+        if not tips:
+            tip_cards.append(ft.Text("수집된 제보 댓글이 없습니다.", size=12, color=ft.Colors.BLUE_GREY_500))
+        for t_item in tips[:40]:
+            t_cid = str(t_item.get("comment_id") or "")
+            t_plat = {"youtube": "유튜브", "instagram": "인스타", "facebook": "페북"}.get(t_item.get("platform", ""), "SNS")
+
+            def _mk_review(cid_val: str):
+                return lambda _ev: (mark_tip_status(cid_val, "reviewed"), _render_news_tips())
+
+            tip_cards.append(
+                ft.Container(
+                    padding=10,
+                    border_radius=8,
+                    bgcolor=ft.Colors.AMBER_50,
+                    border=ft.border.all(1, ft.Colors.AMBER_200),
+                    content=ft.Column(
+                        spacing=4,
+                        controls=[
+                            ft.Row(
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                controls=[
+                                    ft.Text(
+                                        f"[{t_plat}] 🕵️ 제보 ({t_item.get('status', 'new')}) · {t_item.get('author', '제보자')}",
+                                        size=12,
+                                        weight=ft.FontWeight.BOLD,
+                                    ),
+                                    ft.TextButton("검토 완료", on_click=_mk_review(t_cid)),
+                                ],
+                            ),
+                            ft.Text(str(t_item.get("text") or ""), size=12, color=ft.Colors.BLUE_GREY_900),
+                        ],
+                    ),
+                )
+            )
+        news_tip_list_col.controls = tip_cards
+        _safe_update()
+
+    # --- Comment Inbox Controls (Sub-tab 4: Dojang Settings & Comments) ---
+    def _on_comment_auto_cfg_change(_e=None) -> None:
+        try:
+            update_sns_automation_settings(
+                {
+                    "comment_auto_reply_green": bool(cb_auto_green.value),
+                    "comment_auto_reply_red": bool(cb_auto_red.value),
+                }
+            )
+        except Exception:
+            pass
+
+    cb_auto_green = ft.Checkbox(
+        label="🟢 응원·칭찬 댓글 자동 답글",
+        value=_saved_auto_green,
+        on_change=_on_comment_auto_cfg_change,
+    )
+    cb_auto_red = ft.Checkbox(
+        label="🔴 체험·수강료 문의 1차 안내 자동 답글",
+        value=_saved_auto_red,
+        on_change=_on_comment_auto_cfg_change,
+    )
+    cb_must_see_only = ft.Checkbox(label="🔔 꼭 봐야 할 댓글만 보기 (🔴 문의 · 🟡 주의)", value=True)
+    comment_counts_text = ft.Text("", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.TEAL_800)
     comment_status_text = ft.Text(
-        "🟡 민감·항의·법적·제보 댓글은 절대 자동 답글하지 않고 여기에 따로 모아드립니다.",
+        "🟡 민감·항의 댓글은 자동 답글하지 않고 여기에 모아드립니다. (제보 댓글은 [📰 뉴스 · 제보] 탭에 별도 분리됨)",
         size=12,
         color=ft.Colors.AMBER_900,
     )
-    comment_inbox_col = ft.Column([], spacing=6, scroll=ft.ScrollMode.AUTO, height=230)
+    comment_inbox_col = ft.Column([], spacing=6, scroll=ft.ScrollMode.AUTO, height=260)
 
     def _render_comment_inbox() -> None:
-        if bool(cb_tip_only.value):
-            tips = load_tip_queue()
-            tip_cards: List[ft.Control] = []
-            if not tips:
-                tip_cards.append(ft.Text("수집된 제보 댓글이 없습니다.", size=12, color=ft.Colors.BLUE_GREY_500))
-            for t_item in tips[:40]:
-                t_cid = str(t_item.get("comment_id") or "")
-                t_plat = {"youtube": "유튜브", "instagram": "인스타", "facebook": "페북"}.get(t_item.get("platform", ""), "SNS")
-
-                def _mk_review(cid_val: str):
-                    return lambda _ev: (mark_tip_status(cid_val, "reviewed"), _render_comment_inbox())
-
-                tip_cards.append(
-                    ft.Container(
-                        padding=10,
-                        border_radius=8,
-                        bgcolor=ft.Colors.AMBER_50,
-                        border=ft.border.all(1, ft.Colors.AMBER_200),
-                        content=ft.Column(
-                            spacing=4,
-                            controls=[
-                                ft.Row(
-                                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                                    controls=[
-                                        ft.Text(
-                                            f"[{t_plat}] 🕵️ 제보 ({t_item.get('status', 'new')}) · {t_item.get('author', '제보자')}",
-                                            size=12,
-                                            weight=ft.FontWeight.BOLD,
-                                        ),
-                                        ft.TextButton("검토 완료", on_click=_mk_review(t_cid)),
-                                    ],
-                                ),
-                                ft.Text(str(t_item.get("text") or ""), size=12, color=ft.Colors.BLUE_GREY_900),
-                            ],
-                        ),
-                    )
-                )
-            comment_inbox_col.controls = tip_cards
-            _safe_update()
-            return
-
         all_items = load_comment_inbox()
+        tips = load_tip_queue()
+        must_see_items = [it for it in all_items if (it.get("needs_attention") and not it.get("resolved"))]
+        state["must_see_count"] = len(must_see_items)
+        _render_news_tips()
+        comment_counts_text.value = (
+            f"📊 수집된 댓글 전체 {len(all_items)}건 · 🔔 꼭 봐야 할 댓글 {len(must_see_items)}건 · 🕵️ 제보(뉴스 탭 분리) {len(tips)}건"
+        )
+
         show_must_see = bool(cb_must_see_only.value)
-        filtered = [it for it in all_items if (it.get("needs_attention") and not it.get("resolved"))] if show_must_see else all_items
+        filtered = must_see_items if show_must_see else all_items
 
         cards: List[ft.Control] = []
         if not filtered:
             cards.append(
                 ft.Text(
-                    "현재 확인할 새 댓글이 없습니다." if show_must_see else "수집된 댓글이 없습니다.",
+                    "현재 직접 확인할 긴급/문의 댓글이 없습니다. (전체 댓글을 보려면 위 체크박스를 해제하세요)"
+                    if show_must_see
+                    else "수집된 댓글이 없습니다.",
                     size=12,
                     color=ft.Colors.BLUE_GREY_500,
                 )
@@ -2912,7 +3166,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                 expand=True,
             )
 
-            def _make_actions(c_obj: Dict[str, object], r_field: ft.TextField):
+            def _make_actions(c_obj: Dict[str, Any], r_field: ft.TextField):
                 def _send(_ev) -> None:
                     r_txt = (r_field.value or "").strip()
                     if not r_txt:
@@ -2931,7 +3185,7 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
                 return _send, _resolve
 
             send_fn, res_fn = _make_actions(item, reply_box)
-            status_tag = f"✅ 답글됨" if item.get("replied") else "⏳ 미답글"
+            status_tag = "✅ 답글됨" if item.get("replied") else "⏳ 미답글"
             cards.append(
                 ft.Container(
                     padding=10,
@@ -2962,11 +3216,9 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
         _safe_update()
 
     cb_must_see_only.on_change = lambda _: _render_comment_inbox()
-    cb_tip_only.on_change = lambda _: _render_comment_inbox()
-    _render_comment_inbox()
 
     def _on_sync_comments(_e) -> None:
-        if state["busy"]:
+        if _guard_busy():
             return
         _set_busy(True, "유튜브·인스타·페북 댓글 수집 및 3단계 분류 중...")
 
@@ -2989,178 +3241,6 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
 
         threading.Thread(target=_bg, daemon=True).start()
 
-    step4_card = _build_section_card(
-        "④ SNS 계정 연결 · 바로 업로드 & 🔔 꼭 봐야 할 댓글함",
-        "유튜브·인스타·페북 계정을 한 번만 연결해두면 PC에서도, 밖에서 스마트폰 포탈로도 바로 올리고 댓글까지 정리합니다.",
-        ft.Column(
-            spacing=10,
-            controls=[
-                ft.Row(spacing=8, wrap=True, controls=[yt_status_chip, ig_status_chip, fb_status_chip]),
-                ft.Row(
-                    spacing=8,
-                    wrap=True,
-                    controls=[
-                        ft.OutlinedButton(
-                            text="🔗 유튜브 연결 (client_secret.json)",
-                            on_click=lambda _: yt_secret_picker.pick_files(
-                                allow_multiple=False, allowed_extensions=["json"]
-                            ),
-                        ),
-                        ft.OutlinedButton(
-                            text="🔗 인스타·페북 연동 (Meta 토큰)",
-                            on_click=_open_meta_connect_dialog,
-                        ),
-                    ],
-                ),
-                ft.Divider(height=8, color=ft.Colors.BLUE_GREY_50),
-                ft.Row(
-                    spacing=8,
-                    wrap=True,
-                    controls=[
-                        ft.OutlinedButton(
-                            text="📂 완성된 MP4 직접 불러오기",
-                            icon=ft.Icons.VIDEO_FILE,
-                            tooltip="채팅이나 외부에서 만든 완성 MP4를 골라 유튜브·인스타·페북에 바로 올립니다",
-                            on_click=lambda _: mp4_file_picker.pick_files(
-                                allow_multiple=False,
-                                allowed_extensions=["mp4", "mov", "m4v"],
-                            ),
-                        ),
-                        selected_mp4_text,
-                    ],
-                ),
-                upload_title_field,
-                ft.Row(
-                    spacing=10,
-                    wrap=True,
-                    controls=[
-                        cb_pub_yt,
-                        cb_pub_ig,
-                        cb_pub_fb,
-                        yt_privacy_dropdown,
-                        btn_direct_upload,
-                    ],
-                ),
-                upload_progress_bar,
-                upload_result_text,
-                ft.Divider(height=10, color=ft.Colors.BLUE_GREY_50),
-                ft.Row(
-                    spacing=8,
-                    wrap=True,
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    controls=[
-                        ft.Text("📥 승인 대기 숏츠함 (블로그/자동 초안 승인 후 게시)", size=14, weight=ft.FontWeight.BOLD),
-                        ft.Row(
-                            spacing=6,
-                            controls=[
-                                ft.OutlinedButton(
-                                    text="🌙 오늘 밴드 현장 사진으로 지금 초안 만들기",
-                                    on_click=_on_build_band_digest_now,
-                                ),
-                                ft.IconButton(
-                                    icon=ft.Icons.REFRESH,
-                                    tooltip="승인 대기함 새로고침",
-                                    on_click=lambda _: _render_draft_queue(),
-                                ),
-                            ],
-                        ),
-                    ],
-                ),
-                ft.Container(
-                    padding=8,
-                    border_radius=10,
-                    bgcolor=ft.Colors.TEAL_50,
-                    border=ft.border.all(1, ft.Colors.TEAL_200),
-                    content=ft.Column(
-                        spacing=8,
-                        controls=[
-                            ft.Row(
-                                spacing=10,
-                                wrap=True,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                                controls=[band_auto_sw, band_hour_dd, auto_dur_dd],
-                            ),
-                            ft.Row(
-                                spacing=10,
-                                wrap=True,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                                controls=[auto_pub_sw, daily_cap_dd, event_mode_sw, btn_schedule_all],
-                            ),
-                            auto_route_sw,
-                            ft.Divider(height=6, color=ft.Colors.TEAL_100),
-                            ft.Row(
-                                spacing=10,
-                                wrap=True,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                                controls=[reel_drive_sw, reel_autodel_sw],
-                            ),
-                            ft.Row(
-                                spacing=8,
-                                wrap=True,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                                controls=[
-                                    reel_drive_path_txt,
-                                    ft.OutlinedButton(
-                                        "📂 릴스 폴더 열기",
-                                        height=30,
-                                        on_click=lambda _: _open_path_in_os(
-                                            ensure_reel_drive_folder() or get_reel_drive_settings().get("folder", "")
-                                        ),
-                                    ),
-                                    ft.OutlinedButton(
-                                        "📁 폴더 변경",
-                                        height=30,
-                                        on_click=lambda _: _pick_folder_cross_platform(
-                                            reel_drive_folder_picker,
-                                            _apply_reel_drive_dir,
-                                            prompt="구글 드라이브 릴스 전용 폴더 선택",
-                                        ),
-                                    ),
-                                    ft.OutlinedButton(
-                                        "🔄 지금 스캔",
-                                        height=30,
-                                        on_click=_on_scan_reel_drive_now,
-                                    ),
-                                ],
-                            ),
-                        ],
-                    ),
-                ),
-                draft_queue_col,
-                ft.Divider(height=10, color=ft.Colors.BLUE_GREY_50),
-                ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    controls=[
-                        ft.Text("📋 최근 SNS 업로드 완료 내역 (클릭해서 바로 확인)", size=14, weight=ft.FontWeight.BOLD),
-                        ft.IconButton(
-                            icon=ft.Icons.REFRESH,
-                            tooltip="업로드 내역 새로고침",
-                            on_click=lambda _: _render_upload_history(),
-                        ),
-                    ],
-                ),
-                upload_history_col,
-                ft.Divider(height=10, color=ft.Colors.BLUE_GREY_50),
-                ft.Text("🔔 꼭 봐야 할 댓글함 (통합 댓글 자동 답글 + 중요 댓글 · 제보 분리)", size=14, weight=ft.FontWeight.BOLD),
-                ft.Row(spacing=10, wrap=True, controls=[cb_auto_green, cb_auto_red, cb_must_see_only, cb_tip_only]),
-                ft.Row(
-                    spacing=10,
-                    controls=[
-                        ft.ElevatedButton(
-                            text="🔄 새 댓글 가져오기 + 자동 답글 실행",
-                            icon=ft.Icons.FORUM,
-                            bgcolor=ft.Colors.TEAL_700,
-                            color=ft.Colors.WHITE,
-                            on_click=_on_sync_comments,
-                        ),
-                    ],
-                ),
-                comment_status_text,
-                comment_inbox_col,
-            ],
-        ),
-    )
-
     def _on_cleanup_storage_click(_e=None) -> None:
         def _bg_clean() -> None:
             try:
@@ -3174,14 +3254,734 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
 
         threading.Thread(target=_bg_clean, daemon=True).start()
 
-    try:
-        threading.Thread(target=cleanup_sns_storage, kwargs={"aggressive": False}, daemon=True).start()
-    except Exception:
-        pass
-    try:
-        ensure_sns_publish_daemon_started()
-    except Exception:
-        pass
+    # =========================================================================
+    # Build 5 Dedicated Sub-Tab Panels (Dojang 0..2, Isolated News 3, Settings 4)
+    # =========================================================================
+    subtab_host = ft.Container(expand=True)
+    subtab_panels: List[ft.Control] = []
+
+    def _select_subtab(idx: int) -> None:
+        if not (0 <= idx < len(subtab_panels)):
+            return
+        state["active_subtab"] = idx
+        for i, btn in enumerate(nav_buttons):
+            is_sel = i == idx
+            if is_sel:
+                btn.bgcolor = ft.Colors.RED_700 if i == 3 else ft.Colors.TEAL_700
+                btn.color = ft.Colors.WHITE
+            else:
+                btn.bgcolor = ft.Colors.WHITE
+                btn.color = ft.Colors.RED_800 if i == 3 else ft.Colors.BLUE_GREY_800
+        subtab_host.content = subtab_panels[idx]
+        if idx == 0:
+            _render_draft_queue()
+            _render_upload_history()
+        elif idx == 3:
+            _render_news_tips()
+        elif idx == 4:
+            _refresh_sns_status_badges()
+            _render_comment_inbox()
+        _safe_update()
+
+    # --- Panel 0: 📥 대기함 · 예약 ---
+    panel_queue = ft.ListView(
+        expand=True,
+        spacing=12,
+        padding=ft.padding.only(left=12, right=12, bottom=16),
+        controls=[
+            _build_section_card(
+                "📥 승인 대기 · 자동 예약 숏츠함",
+                "블로그·밴드·구글 드라이브에서 자동 생성된 숏츠/릴스를 미리보고 예약·업로드합니다.",
+                ft.Column(
+                    spacing=10,
+                    controls=[
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                btn_schedule_all,
+                                ft.OutlinedButton(
+                                    text="🌙 오늘 밴드 사진 초안 만들기",
+                                    on_click=_on_build_band_digest_now,
+                                ),
+                                ft.OutlinedButton(
+                                    text="⚙️ 발행 규칙 변경",
+                                    on_click=lambda _: _select_subtab(4),
+                                ),
+                                ft.IconButton(
+                                    icon=ft.Icons.REFRESH,
+                                    tooltip="대기함 새로고침",
+                                    on_click=lambda _: (_render_draft_queue(), _notify("대기함을 새로고침했습니다.")),
+                                ),
+                            ],
+                        ),
+                        queue_pacing_summary_txt,
+                        draft_queue_col,
+                        upload_progress_bar,
+                        upload_result_text,
+                    ],
+                ),
+            ),
+            _build_section_card(
+                "📂 완성된 MP4 직접 바로 올리기",
+                "PC에 있는 완성 MP4 파일을 골라 선택한 채널로 즉시 올립니다.",
+                ft.Column(
+                    spacing=8,
+                    controls=[
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.OutlinedButton(
+                                    text="📂 완성된 MP4 직접 불러오기",
+                                    icon=ft.Icons.VIDEO_FILE,
+                                    on_click=lambda _: _pick_files(
+                                        _apply_picked_mp4,
+                                        prompt="업로드할 완성 MP4 영상을 선택하세요",
+                                        allowed_extensions=["mp4", "mov", "m4v"],
+                                        allow_multiple=False,
+                                    ),
+                                ),
+                                selected_mp4_text,
+                            ],
+                        ),
+                        upload_title_field,
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[cb_pub_yt, cb_pub_ig, cb_pub_fb, yt_privacy_dropdown, btn_direct_upload],
+                        ),
+                    ],
+                ),
+            ),
+            _build_section_card(
+                "📋 최근 SNS 업로드 완료 내역",
+                "게시 완료된 영상의 유튜브·인스타·페북 링크를 클릭해 바로 확인합니다.",
+                ft.Column(
+                    spacing=8,
+                    controls=[
+                        ft.Row(
+                            alignment=ft.MainAxisAlignment.END,
+                            controls=[
+                                ft.OutlinedButton(
+                                    text="🔄 내역 새로고침",
+                                    height=30,
+                                    on_click=lambda _: (_render_upload_history(), _notify("업로드 내역을 새로고침했습니다.")),
+                                ),
+                            ],
+                        ),
+                        upload_history_col,
+                    ],
+                ),
+            ),
+        ],
+    )
+
+    # --- Panel 1: 📸 현장 릴스 · 드라이브 ---
+    panel_reels = ft.ListView(
+        expand=True,
+        spacing=12,
+        padding=ft.padding.only(left=12, right=12, bottom=16),
+        controls=[
+            _build_section_card(
+                "📁 구글 드라이브 릴스 자동 감시 (폰에서 올리면 자동 완성!)",
+                "폰으로 찍은 도장·대회 영상을 구글 드라이브 전용 폴더에 넣기만 하면 알아서 1~2부 편집·예약·원본 정리까지 끝냅니다.",
+                ft.Column(
+                    spacing=10,
+                    controls=[
+                        ft.Container(
+                            padding=12,
+                            border_radius=10,
+                            bgcolor=ft.Colors.PINK_50,
+                            border=ft.border.all(1, ft.Colors.PINK_200),
+                            content=ft.Column(
+                                spacing=4,
+                                controls=[
+                                    ft.Text("📱 사용 방법 (3단계)", size=13, weight=ft.FontWeight.BOLD, color=ft.Colors.PINK_900),
+                                    ft.Text("1. 폰 구글 드라이브 앱 → [내 드라이브 > 릴스자동업로드] 폴더에 영상 업로드", size=12, color=ft.Colors.BLUE_GREY_900),
+                                    ft.Text("2. 프로그램이 60초마다 자동 감지 → 1~2부 릴스 자동 편집 + 유튜브·인스타·페북 20분 간격 자동 예약", size=12, color=ft.Colors.BLUE_GREY_900),
+                                    ft.Text("3. 1·2부 모두 게시 완료되면 구글 드라이브 원본 영상은 자동 삭제 (용량 걱정 0)", size=12, color=ft.Colors.BLUE_GREY_900),
+                                ],
+                            ),
+                        ),
+                        ft.Row(spacing=10, wrap=True, controls=[reel_drive_sw, reel_autodel_sw]),
+                        reel_drive_path_txt,
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[
+                                ft.ElevatedButton(
+                                    text="📂 릴스 폴더 열기",
+                                    icon=ft.Icons.FOLDER_OPEN,
+                                    bgcolor=ft.Colors.PINK_700,
+                                    color=ft.Colors.WHITE,
+                                    on_click=lambda _: _open_path_or_notify(
+                                        ensure_reel_drive_folder() or get_reel_drive_settings().get("folder", ""),
+                                        "구글 드라이브 릴스 폴더",
+                                    ),
+                                ),
+                                ft.OutlinedButton(
+                                    text="📁 폴더 변경",
+                                    icon=ft.Icons.DRIVE_FILE_MOVE,
+                                    on_click=lambda _: _pick_folder(
+                                        _apply_reel_drive_dir,
+                                        prompt="구글 드라이브 릴스 전용 폴더 선택",
+                                    ),
+                                ),
+                                ft.OutlinedButton(
+                                    text="🔄 지금 바로 스캔",
+                                    icon=ft.Icons.SYNC,
+                                    on_click=_on_scan_reel_drive_now,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ),
+            _build_section_card(
+                "🎬 PC 동영상으로 현장 릴스 직접 만들기",
+                "PC에 저장된 도장·대회 영상을 골라 바로 20~30초 현장 릴스(1~2부)로 편집합니다.",
+                ft.Column(
+                    spacing=10,
+                    controls=[
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[
+                                ft.ElevatedButton(
+                                    text="🎥 도장 동영상 선택 (1~6개 · MP4/MOV)",
+                                    icon=ft.Icons.VIDEO_LIBRARY,
+                                    bgcolor=ft.Colors.BLUE_GREY_800,
+                                    color=ft.Colors.WHITE,
+                                    on_click=lambda _: _pick_files(
+                                        _apply_inline_reel_videos,
+                                        prompt="현장 릴스로 만들 도장 동영상을 선택하세요 (1~6개)",
+                                        allowed_extensions=allowed_video_exts,
+                                        allow_multiple=True,
+                                    ),
+                                ),
+                                ft.TextButton("🗑️ 선택 비우기", on_click=_clear_inline_reel_videos),
+                            ],
+                        ),
+                        inline_reel_files_txt,
+                        inline_reel_memo_field,
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[inline_reel_preset_dd, inline_reel_dur_dd, inline_reel_focus_dd],
+                        ),
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[
+                                btn_reel_build,
+                                btn_reel_play,
+                                btn_reel_open_folder,
+                                ft.OutlinedButton(
+                                    text="📥 대기함에서 확인",
+                                    on_click=lambda _: _select_subtab(0),
+                                ),
+                            ],
+                        ),
+                        reel_progress_bar,
+                        inline_reel_status_txt,
+                    ],
+                ),
+            ),
+        ],
+    )
+
+    # --- Panel 2: 🎬 도장 AI 숏츠 (뉴스 기능 완전 분리됨) ---
+    panel_studio = ft.ListView(
+        expand=True,
+        spacing=12,
+        padding=ft.padding.only(left=12, right=12, bottom=16),
+        controls=[
+            _build_section_card(
+                "⚡ 빠른 시작 (도장 숏츠 제작)",
+                "자동 블로그 글은 유튜브 전용으로, 밴드·도장 직접 제작 숏츠는 유튜브·인스타·페북 3곳 모두 올릴 수 있습니다.",
+                ft.Row(
+                    spacing=8,
+                    wrap=True,
+                    controls=[
+                        ft.ElevatedButton(
+                            text="📝 블로그 정보글 → 숏츠 기획 (유튜브)",
+                            icon=ft.Icons.ARTICLE,
+                            bgcolor=ft.Colors.TEAL_700,
+                            color=ft.Colors.WHITE,
+                            on_click=_open_blog_to_shorts_dialog,
+                        ),
+                        ft.OutlinedButton(
+                            text="🌙 오늘 밴드 사진 → 숏츠 초안",
+                            on_click=_on_build_band_digest_now,
+                        ),
+                        ft.ElevatedButton(
+                            text="🖥️ 넓은 새 창 에디터 열기",
+                            icon=ft.Icons.OPEN_IN_NEW,
+                            bgcolor=ft.Colors.INDIGO_700,
+                            color=ft.Colors.WHITE,
+                            on_click=_on_open_editor_window,
+                        ),
+                    ],
+                ),
+            ),
+            _build_section_card(
+                "① 주제 · 사진·영상 · 성우 · 배경음악 설정",
+                "주제 칩을 누르거나 사진·영상을 고르면 테마·성우·BGM을 맞춰 숏츠를 제작합니다.",
+                ft.Column(
+                    spacing=10,
+                    controls=[
+                        topic_chips_row,
+                        ft.Row(
+                            spacing=8,
+                            controls=[
+                                topic_field,
+                                ft.ElevatedButton(
+                                    text="🪄 주제 폴더 자동 불러오기",
+                                    on_click=lambda _: _apply_topic_auto_match(topic_field.value or ""),
+                                    bgcolor=ft.Colors.BLUE_GREY_700,
+                                    color=ft.Colors.WHITE,
+                                ),
+                            ],
+                        ),
+                        folder_hint_text,
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[
+                                ft.ElevatedButton(
+                                    text="📷 사진·영상 직접 선택",
+                                    icon=ft.Icons.ADD_PHOTO_ALTERNATE,
+                                    on_click=lambda _: _pick_files(
+                                        _apply_picked_media_files,
+                                        prompt="숏츠로 만들 사진·영상을 선택하세요",
+                                        allowed_extensions=allowed_media_exts,
+                                        allow_multiple=True,
+                                    ),
+                                ),
+                                ft.OutlinedButton(
+                                    text="📁 폴더 불러오기",
+                                    icon=ft.Icons.FOLDER_OPEN,
+                                    on_click=lambda _: _pick_folder(
+                                        _apply_picked_media_folder,
+                                        prompt="숏츠로 만들 사진/영상 폴더 선택",
+                                    ),
+                                ),
+                                ft.TextButton(text="🗑️ 비우기", on_click=_clear_media),
+                            ],
+                        ),
+                        media_summary_text,
+                        media_preview_chips,
+                        memo_field,
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            controls=[theme_dropdown, pace_dropdown, voice_dropdown, series_field, ep_badge_text],
+                        ),
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[
+                                bgm_dropdown,
+                                preview_btn,
+                                ft.OutlinedButton(
+                                    text="🌐 유튜브 무료음원",
+                                    on_click=lambda _: webbrowser.open(YOUTUBE_AUDIO_LIBRARY_URL),
+                                ),
+                                ft.OutlinedButton(
+                                    text="🌐 Mixkit 무료음원",
+                                    on_click=lambda _: webbrowser.open(MIXKIT_MUSIC_URL),
+                                ),
+                                ft.OutlinedButton(
+                                    text="📥 다운로드 MP3",
+                                    on_click=_on_import_downloads,
+                                ),
+                                ft.OutlinedButton(
+                                    text="📂 내 BGM 폴더",
+                                    icon=ft.Icons.LIBRARY_MUSIC,
+                                    on_click=lambda _: _open_path_or_notify(get_user_bgm_dir(create=True), "BGM 폴더"),
+                                ),
+                                ft.IconButton(
+                                    icon=ft.Icons.REFRESH,
+                                    tooltip="배경음악 목록 새로고침",
+                                    on_click=_refresh_bgm_list,
+                                ),
+                            ],
+                        ),
+                        use_vision_checkbox,
+                        ft.Row(spacing=10, wrap=True, controls=[btn_build_plan, btn_full_auto]),
+                    ],
+                ),
+            ),
+            _build_section_card(
+                "② 10초 간편 수정 (세미 자동 편집기)",
+                "훅 문구·자막(*강조*)·성우 대본을 빠르게 다듬고 렌더링합니다.",
+                ft.Column(
+                    [series_switcher_container, editor_empty_hint, editor_body],
+                    spacing=8,
+                ),
+            ),
+            _build_section_card(
+                "③ 제작 진행 & 완성 영상 + 썸네일",
+                "완성된 9:16 세로 영상과 커버 썸네일을 바로 재생·확인합니다.",
+                ft.Column(
+                    spacing=10,
+                    controls=[
+                        progress_bar,
+                        status_text,
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            controls=[btn_play_result, btn_view_thumb, btn_open_folder, btn_copy_meta],
+                        ),
+                    ],
+                ),
+            ),
+        ],
+    )
+
+    # --- Panel 3: 📰 뉴스 · 제보 (별도 채널 전용 분리 공간) ---
+    panel_news = ft.ListView(
+        expand=True,
+        spacing=12,
+        padding=ft.padding.only(left=12, right=12, bottom=16),
+        controls=[
+            ft.Container(
+                padding=14,
+                border_radius=12,
+                bgcolor=ft.Colors.RED_50,
+                border=ft.border.all(1, ft.Colors.RED_200),
+                content=ft.Column(
+                    spacing=6,
+                    controls=[
+                        ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            wrap=True,
+                            spacing=8,
+                            controls=[
+                                ft.Text(
+                                    "📺 뉴스 · 이슈 전용 공간 (도장 채널과 완전 분리)",
+                                    size=15,
+                                    weight=ft.FontWeight.BOLD,
+                                    color=ft.Colors.RED_900,
+                                ),
+                                ft.OutlinedButton(
+                                    text="📂 완성 영상 폴더 열기",
+                                    icon=ft.Icons.FOLDER_OPEN,
+                                    height=32,
+                                    on_click=lambda _: _open_path_or_notify(_get_sns_outputs_dir(), "완성 영상 폴더"),
+                                ),
+                            ],
+                        ),
+                        ft.Text(
+                            "• 도장 채널(라이온체육관 @lionhapki)과 알고리즘이 섞이지 않도록 뉴스·제보 기능을 이 탭으로 완전히 분리했습니다.",
+                            size=12,
+                            color=ft.Colors.BLUE_GREY_900,
+                        ),
+                        ft.Text(
+                            "• 새 뉴스 전용 채널 구상 확정 후 별도 계정을 연동할 예정이며, 현재 만든 뉴스 영상은 로컬 폴더에만 저장되고 도장 자동 업로드 대기함에 섞이지 않습니다.",
+                            size=12,
+                            color=ft.Colors.BLUE_GREY_900,
+                        ),
+                    ],
+                ),
+            ),
+            _build_section_card(
+                "📰 뉴스 · 사건 자료 수집 & AI 스토리라인 기획",
+                "합기도 뉴스 검색, 사건·녹취 폴더 분석, 실명 익명화, 다부작 스토리라인 기획을 도장 작업과 완전히 따로 진행합니다.",
+                ft.Column(
+                    spacing=10,
+                    controls=[
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[
+                                ft.ElevatedButton(
+                                    text="🔍 합기도 뉴스 자동 검색",
+                                    icon=ft.Icons.NEWSPAPER,
+                                    bgcolor=ft.Colors.RED_700,
+                                    color=ft.Colors.WHITE,
+                                    on_click=_open_news_search_dialog,
+                                ),
+                                ft.OutlinedButton(
+                                    text="📂 사건·자료 폴더 분석",
+                                    icon=ft.Icons.POLICY,
+                                    on_click=lambda _: _pick_folder(
+                                        _apply_picked_case_folder,
+                                        prompt="뉴스/사건 자료 폴더 선택",
+                                    ),
+                                ),
+                                ft.OutlinedButton(
+                                    text="📷 뉴스 자료 사진·영상 추가",
+                                    icon=ft.Icons.ADD_PHOTO_ALTERNATE,
+                                    on_click=lambda _: _pick_files(
+                                        _apply_picked_news_media,
+                                        prompt="뉴스 영상에 쓸 사진·영상을 선택하세요",
+                                        allowed_extensions=allowed_media_exts,
+                                        allow_multiple=True,
+                                    ),
+                                ),
+                                ft.TextButton("🗑️ 자료 비우기", on_click=_clear_news_workspace),
+                            ],
+                        ),
+                        news_media_summary_txt,
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[news_series_field, news_voice_dd, news_bgm_dd],
+                        ),
+                        news_memo_field,
+                        anonymize_checkbox,
+                        transcribe_audio_checkbox,
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[btn_storyline_plan, btn_news_single_plan],
+                        ),
+                        news_series_switcher,
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[
+                                btn_news_render,
+                                btn_news_open_editor,
+                                btn_news_play,
+                                btn_news_thumb,
+                                btn_news_open_folder,
+                                btn_news_copy_meta,
+                            ],
+                        ),
+                        news_progress_bar,
+                        news_status_text,
+                    ],
+                ),
+            ),
+            _build_section_card(
+                "🕵️ 제보함 (시청자 제보 댓글 모음)",
+                "제보로 분류된 댓글은 자동 답글하지 않고 이 뉴스 전용 탭에만 따로 모아 관리합니다.",
+                ft.Column(
+                    spacing=8,
+                    controls=[
+                        ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                news_tip_count_txt,
+                                ft.OutlinedButton(
+                                    text="🔄 제보함 새로고침",
+                                    height=30,
+                                    on_click=lambda _: (_render_news_tips(), _notify("제보함을 새로고침했습니다.")),
+                                ),
+                            ],
+                        ),
+                        news_tip_list_col,
+                    ],
+                ),
+            ),
+        ],
+    )
+
+    # --- Panel 4: ⚙️ 설정 · 계정 · 댓글 ---
+    panel_settings = ft.ListView(
+        expand=True,
+        spacing=12,
+        padding=ft.padding.only(left=12, right=12, bottom=16),
+        controls=[
+            _build_section_card(
+                "🔗 SNS 계정 연결",
+                "유튜브·인스타·페북 계정을 한 번만 연결해두면 자동 업로드와 댓글 관리가 동작합니다.",
+                ft.Column(
+                    spacing=10,
+                    controls=[
+                        ft.Row(spacing=8, wrap=True, controls=[yt_settings_chip, ig_settings_chip, fb_settings_chip]),
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[
+                                ft.OutlinedButton(
+                                    text="🔗 유튜브 연결 (client_secret.json)",
+                                    on_click=lambda _: _pick_files(
+                                        _apply_picked_yt_secret,
+                                        prompt="구글 클라우드 client_secret.json 파일을 선택하세요",
+                                        allowed_extensions=["json"],
+                                        allow_multiple=False,
+                                    ),
+                                ),
+                                ft.OutlinedButton(
+                                    text="🔗 인스타·페북 연동 (Meta 토큰)",
+                                    on_click=_open_meta_connect_dialog,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ),
+            _build_section_card(
+                "⚙️ 자동화 규칙 & 용량 정리",
+                "자동 생성 시각, 쇼츠 기본 길이, 하루 업로드 한도, 채널 분리 규칙을 설정합니다.",
+                ft.Column(
+                    spacing=10,
+                    controls=[
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[band_auto_sw, band_hour_dd, auto_dur_dd],
+                        ),
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[auto_pub_sw, daily_cap_dd, event_mode_sw],
+                        ),
+                        auto_route_sw,
+                        ft.Divider(height=6, color=ft.Colors.BLUE_GREY_50),
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[
+                                ft.OutlinedButton(
+                                    text="🧹 임시·옛 영상 정리",
+                                    icon=ft.Icons.CLEANING_SERVICES,
+                                    on_click=_on_cleanup_storage_click,
+                                ),
+                                ft.OutlinedButton(
+                                    text="📂 완성 영상 폴더 열기",
+                                    icon=ft.Icons.FOLDER_OPEN,
+                                    on_click=lambda _: _open_path_or_notify(_get_sns_outputs_dir(), "완성 영상 폴더"),
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ),
+            _build_section_card(
+                "🔔 꼭 봐야 할 댓글함 (도장 댓글 자동 답글 + 중요 문의 분리)",
+                "응원·문의 댓글은 자동 답글하고, 항의·민감 댓글만 모아 확인합니다. (제보 댓글은 [📰 뉴스 · 제보] 탭에 분리됨)",
+                ft.Column(
+                    spacing=10,
+                    controls=[
+                        comment_counts_text,
+                        ft.Row(spacing=10, wrap=True, controls=[cb_auto_green, cb_auto_red, cb_must_see_only]),
+                        ft.Row(
+                            spacing=10,
+                            controls=[
+                                ft.ElevatedButton(
+                                    text="🔄 새 댓글 가져오기 + 자동 답글 실행",
+                                    icon=ft.Icons.FORUM,
+                                    bgcolor=ft.Colors.TEAL_700,
+                                    color=ft.Colors.WHITE,
+                                    on_click=_on_sync_comments,
+                                ),
+                            ],
+                        ),
+                        comment_status_text,
+                        comment_inbox_col,
+                    ],
+                ),
+            ),
+        ],
+    )
+
+    subtab_panels.extend([panel_queue, panel_reels, panel_studio, panel_news, panel_settings])
+
+    # --- Compact Top Bar + 5 Sub-Tab Pill Buttons ---
+    nav_specs = [
+        "📥 대기함 · 예약",
+        "📸 현장 릴스 · 드라이브",
+        "🎬 도장 AI 숏츠",
+        "📰 뉴스 · 제보",
+        "⚙️ 설정 · 계정 · 댓글",
+    ]
+    for idx_tab, lbl in enumerate(nav_specs):
+        nav_buttons.append(
+            ft.ElevatedButton(
+                text=lbl,
+                height=38,
+                bgcolor=ft.Colors.TEAL_700 if idx_tab == 0 else ft.Colors.WHITE,
+                color=(
+                    ft.Colors.WHITE
+                    if idx_tab == 0
+                    else (ft.Colors.RED_800 if idx_tab == 3 else ft.Colors.BLUE_GREY_800)
+                ),
+                on_click=lambda _, target_idx=idx_tab: _select_subtab(target_idx),
+            )
+        )
+
+    top_header_and_nav = ft.Container(
+        padding=ft.padding.symmetric(horizontal=14, vertical=10),
+        bgcolor=ft.Colors.TEAL_50,
+        border=ft.border.only(bottom=ft.BorderSide(1, ft.Colors.TEAL_200)),
+        content=ft.Column(
+            spacing=8,
+            controls=[
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    wrap=True,
+                    spacing=8,
+                    controls=[
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Text(
+                                    "🎬 라이온 숏츠·릴스 스튜디오",
+                                    size=16,
+                                    weight=ft.FontWeight.BOLD,
+                                    color=ft.Colors.TEAL_900,
+                                ),
+                                yt_status_chip,
+                                ig_status_chip,
+                                fb_status_chip,
+                            ],
+                        ),
+                        ft.Row(
+                            spacing=6,
+                            wrap=True,
+                            controls=[
+                                ft.ElevatedButton(
+                                    text="🖥️ 새 창 에디터",
+                                    icon=ft.Icons.OPEN_IN_NEW,
+                                    bgcolor=ft.Colors.INDIGO_700,
+                                    color=ft.Colors.WHITE,
+                                    height=34,
+                                    on_click=_on_open_editor_window,
+                                ),
+                                ft.OutlinedButton(
+                                    text="📂 완성 폴더",
+                                    icon=ft.Icons.FOLDER_OPEN,
+                                    height=34,
+                                    on_click=lambda _: _open_path_or_notify(_get_sns_outputs_dir(), "완성 영상 폴더"),
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                ft.Row(spacing=8, wrap=True, controls=nav_buttons),
+            ],
+        ),
+    )
+
+    # Initial population
+    _refresh_sns_status_badges()
+    _refresh_queue_pacing_summary()
+    _render_draft_queue()
+    _render_upload_history()
+    _render_comment_inbox()
+    subtab_host.content = subtab_panels[0]
+
+    if run_bg_tasks:
+        try:
+            threading.Thread(target=cleanup_sns_storage, kwargs={"aggressive": False}, daemon=True).start()
+        except Exception:
+            pass
+        try:
+            ensure_sns_publish_daemon_started()
+        except Exception:
+            pass
 
     def _start_studio_auto_refresh() -> None:
         page_ref = weakref.ref(page)
@@ -3224,86 +4024,27 @@ def build_shorts_studio_tab(page: ft.Page, controller: Optional[Dict[str, Any]] 
 
         threading.Thread(target=_poll, name="sns-studio-ui-sync", daemon=True).start()
 
-    try:
-        _start_studio_auto_refresh()
-    except Exception:
-        pass
-
-    header_banner = ft.Container(
-        padding=14,
-        border_radius=12,
-        bgcolor=ft.Colors.TEAL_50,
-        border=ft.border.all(1, ft.Colors.TEAL_200),
-        content=ft.Row(
-            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-            wrap=True,
-            controls=[
-                ft.Column(
-                    spacing=2,
-                    controls=[
-                        ft.Text(
-                            "🎬 라이온 숏츠 스튜디오 (v2.0 · 조회수 업그레이드판)",
-                            size=18,
-                            weight=ft.FontWeight.BOLD,
-                            color=ft.Colors.TEAL_900,
-                        ),
-                        ft.Text(
-                            "4종 테마 · 무료 AI 성우 더빙(0원 기본) · 15~88초 지원 · 자동 용량 관리 (기존 네이버 기능과 100% 분리)",
-                            size=12,
-                            color=ft.Colors.TEAL_700,
-                        ),
-                    ],
-                ),
-                ft.Row(
-                    spacing=8,
-                    wrap=True,
-                    controls=[
-                        ft.ElevatedButton(
-                            text="🖥️ 커스텀 에디터 새 창 열기",
-                            icon=ft.Icons.OPEN_IN_NEW,
-                            bgcolor=ft.Colors.INDIGO_700,
-                            color=ft.Colors.WHITE,
-                            on_click=_on_open_editor_window,
-                        ),
-                        ft.OutlinedButton(
-                            text="📂 완성 영상 폴더",
-                            icon=ft.Icons.FOLDER_OPEN,
-                            tooltip="만든 쇼츠 MP4가 모여 있는 sns_outputs 폴더를 바로 엽니다",
-                            on_click=lambda _: _open_path_in_os(_get_sns_outputs_dir()),
-                        ),
-                        ft.OutlinedButton(
-                            text="🧹 임시·옛 영상 정리",
-                            icon=ft.Icons.CLEANING_SERVICES,
-                            tooltip="대기 중인 초안과 원본 사진은 지키고 옛 임시·중복 파일만 바로 비웁니다",
-                            on_click=_on_cleanup_storage_click,
-                        ),
-                        ft.Container(
-                            padding=ft.padding.symmetric(horizontal=10, vertical=5),
-                            border_radius=20,
-                            bgcolor=ft.Colors.WHITE,
-                            content=ft.Text("무료 성우 + 6종 BGM 내장", size=11, weight=ft.FontWeight.BOLD, color=ft.Colors.TEAL_800),
-                        ),
-                    ],
-                ),
-            ],
-        ),
-    )
+    if run_bg_tasks:
+        try:
+            _start_studio_auto_refresh()
+        except Exception:
+            pass
 
     if isinstance(controller, dict):
         controller["refresh_drafts"] = _render_draft_queue
         controller["refresh_badges"] = _refresh_sns_status_badges
         controller["refresh_upload_history"] = _render_upload_history
+        controller["select_subtab"] = _select_subtab
 
-    return ft.ListView(
+    return ft.Column(
         expand=True,
-        spacing=12,
-        padding=16,
-        controls=[header_banner, step1_card, step2_card, step3_card, step4_card],
+        spacing=10,
+        controls=[top_header_and_nav, subtab_host],
     )
 
 
 def _standalone_main(page: ft.Page) -> None:
-    page.title = "라이온 숏츠 스튜디오 (v2.0)"
+    page.title = "라이온 숏츠·릴스 스튜디오 (v2.0)"
     page.window.width = 1040
     page.window.height = 880
     page.bgcolor = ft.Colors.BLUE_GREY_50

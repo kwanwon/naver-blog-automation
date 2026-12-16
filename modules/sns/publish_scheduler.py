@@ -174,11 +174,12 @@ def _sort_drafts_for_sequential_schedule(drafts: Sequence[Dict[str, Any]]) -> Li
 
 
 def _platform_group(platforms: Sequence[str], source_type: str = "") -> str:
-    """Separate Meta-only Reels ('meta') from YouTube Shorts ('youtube') for independent pacing."""
+    """Separate Field/Drive Reels & Meta-only Reels ('meta') from Blog/AI Shorts ('youtube') for independent pacing."""
+    st = str(source_type or "").strip().lower()
+    if st in ("field_reel", "drive_reel"):
+        return "meta"
     clean = {str(p).strip().lower() for p in (platforms or ()) if str(p).strip()}
     if clean and clean.issubset({"instagram", "facebook"}):
-        return "meta"
-    if not clean and str(source_type or "").strip().lower() in ("field_reel", "drive_reel"):
         return "meta"
     return "youtube"
 
@@ -222,6 +223,11 @@ def _compute_schedule_slots(
                 series_last_dt[sname] = dt_val
 
     seen_pub_keys: set[str] = set()
+    source_by_did: Dict[str, str] = {
+        str(it.get("draft_id") or "").strip(): str(it.get("source_type") or "")
+        for it in existing_queue
+        if str(it.get("draft_id") or "").strip()
+    }
     for item in existing_queue:
         did = str(item.get("draft_id") or "")
         if did in scheduling_ids:
@@ -248,7 +254,8 @@ def _compute_schedule_slots(
             continue
         dt_v = _parse_iso_dt(str(h.get("uploaded_at") or ""))
         if dt_v is not None:
-            h_grp = _platform_group(h.get("succeeded") or h.get("platforms") or [])
+            h_src = str(h.get("source_type") or source_by_did.get(hdid, ""))
+            h_grp = _platform_group(h.get("succeeded") or h.get("platforms") or [], h_src)
             _register_occupied(dt_v, h_grp)
 
     ordered = _sort_drafts_for_sequential_schedule(drafts_to_schedule)
@@ -334,12 +341,14 @@ def default_platforms_for_source_type(
     source_type: str,
     connected_status: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    """Return default SNS platforms by track (blog/band_daily->YouTube, field_reel/drive_reel->Instagram+Facebook)."""
+    """Return default SNS platforms by track (blog->YouTube only, news->isolated [], all other Shorts/Reels->YouTube+Instagram+Facebook)."""
     st = str(source_type or "").strip().lower()
-    if st in ("field_reel", "drive_reel"):
-        desired = ["instagram", "facebook"]
-    else:
+    if st == "news":
+        return []
+    if st in ("blog", ""):
         desired = ["youtube"]
+    else:
+        desired = ["youtube", "instagram", "facebook"]
 
     if isinstance(connected_status, dict) and connected_status:
         connected = [
@@ -398,6 +407,15 @@ def schedule_drafts_in_order(
         if not targets:
             return []
 
+        # Exclude isolated source types (e.g. 'news') BEFORE pulling later episodes of any series
+        if use_source_routing:
+            targets = [
+                t for t in targets
+                if default_platforms_for_source_type(str(t.get("source_type") or "blog"))
+            ]
+            if not targets:
+                return []
+
         # Pull any already-scheduled later episodes of the same series into targets so 1부->2부 never inverts
         target_ids = {str(t.get("draft_id") or "") for t in targets}
         series_min_ep: Dict[str, int] = {}
@@ -421,14 +439,21 @@ def schedule_drafts_in_order(
                 pulled_later_ids.add(did)
 
         # Pre-populate effective platforms on targets so _compute_schedule_slots routes by platform group
+        filtered_targets: List[Dict[str, Any]] = []
         for t in targets:
             tdid = str(t.get("draft_id") or "")
             if tdid not in pulled_later_ids:
-                t["scheduled_platforms"] = (
-                    default_platforms_for_source_type(str(t.get("source_type") or "blog"))
-                    if use_source_routing
-                    else list(clean_plats)
-                )
+                if use_source_routing:
+                    routed_p = default_platforms_for_source_type(str(t.get("source_type") or "blog"))
+                    if not routed_p:
+                        continue
+                    t["scheduled_platforms"] = routed_p
+                else:
+                    t["scheduled_platforms"] = list(clean_plats)
+            filtered_targets.append(t)
+        targets = filtered_targets
+        if not targets:
+            return []
 
         slots = _compute_schedule_slots(
             drafts_to_schedule=targets,
@@ -597,6 +622,11 @@ def _count_published_today_by_group(
 ) -> Dict[str, int]:
     counts: Dict[str, int] = {"youtube": 0, "meta": 0}
     seen_dids: set[str] = set()
+    source_by_did: Dict[str, str] = {
+        str(it.get("draft_id") or "").strip(): str(it.get("source_type") or "")
+        for it in items
+        if str(it.get("draft_id") or "").strip()
+    }
     for it in items:
         if it.get("status") != "published":
             continue
@@ -618,7 +648,8 @@ def _count_published_today_by_group(
             continue
         dt_v = _parse_iso_dt(str(h.get("uploaded_at") or ""))
         if dt_v is not None and dt_v.date() == today:
-            grp = _platform_group(h.get("succeeded") or h.get("platforms") or [])
+            h_src = str(h.get("source_type") or source_by_did.get(hdid, ""))
+            grp = _platform_group(h.get("succeeded") or h.get("platforms") or [], h_src)
             counts[grp] = counts.get(grp, 0) + 1
     return counts
 
@@ -631,12 +662,21 @@ def _latest_actual_publish_times_by_group(
     latest_by_grp: Dict[str, Optional[datetime]] = {"youtube": None, "meta": None}
     latest_series_by_grp: Dict[str, str] = {"youtube": "", "meta": ""}
     series_latest: Dict[str, datetime] = {}
+    seen_dids: set[str] = set()
+    source_by_did: Dict[str, str] = {
+        str(it.get("draft_id") or "").strip(): str(it.get("source_type") or "")
+        for it in items
+        if str(it.get("draft_id") or "").strip()
+    }
     for it in items:
         if it.get("status") != "published":
             continue
         dt_v = _parse_iso_dt(str(it.get("published_at") or ""))
         if dt_v is None or dt_v > cur_now:
             continue
+        did = str(it.get("draft_id") or "").strip()
+        if did:
+            seen_dids.add(did)
         grp = _platform_group(
             it.get("scheduled_platforms") or it.get("succeeded_platforms") or [],
             str(it.get("source_type") or ""),
@@ -652,10 +692,14 @@ def _latest_actual_publish_times_by_group(
     for h in history_entries:
         if not h.get("succeeded"):
             continue
+        hdid = str(h.get("draft_id") or "").strip()
+        if hdid and hdid in seen_dids:
+            continue
         dt_v = _parse_iso_dt(str(h.get("uploaded_at") or ""))
         if dt_v is None or dt_v > cur_now:
             continue
-        grp = _platform_group(h.get("succeeded") or h.get("platforms") or [])
+        h_src = str(h.get("source_type") or source_by_did.get(hdid, ""))
+        grp = _platform_group(h.get("succeeded") or h.get("platforms") or [], h_src)
         if latest_by_grp[grp] is None or dt_v > latest_by_grp[grp]:  # type: ignore[operator]
             latest_by_grp[grp] = dt_v
             latest_series_by_grp[grp] = ""

@@ -10,7 +10,8 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+import threading
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageOps
 
@@ -515,3 +516,197 @@ def expand_media_inputs(paths: List[str]) -> List[str]:
                 seen.add(abs_item)
                 collected.append(abs_item)
     return collected
+
+
+def _build_macos_applescript_types(allowed_extensions: Optional[Sequence[str]]) -> List[str]:
+    """Build deduplicated AppleScript `of type` list combining extensions and standard macOS UTIs."""
+    if not allowed_extensions:
+        return []
+    clean_exts: List[str] = []
+    for raw in allowed_extensions:
+        ext = str(raw or "").strip().lstrip(".").lower()
+        if ext and ext not in clean_exts:
+            clean_exts.append(ext)
+    if not clean_exts:
+        return []
+
+    ext_set = set(clean_exts)
+    video_ext_names = {e.lstrip(".").lower() for e in VIDEO_EXTS}
+    image_ext_names = {e.lstrip(".").lower() for e in IMAGE_EXTS} | {"heic", "heif"}
+
+    types: List[str] = []
+    if ext_set & video_ext_names:
+        for uti in ("public.movie", "public.mpeg-4", "com.apple.quicktime-movie"):
+            if uti not in types:
+                types.append(uti)
+    if ext_set & image_ext_names:
+        if "public.image" not in types:
+            types.append("public.image")
+    if "json" in ext_set:
+        if "public.json" not in types:
+            types.append("public.json")
+    for ext in clean_exts:
+        if ext not in types:
+            types.append(ext)
+    return types
+
+
+def pick_files_cross_platform(
+    picker: Any,
+    on_paths: Callable[[List[str]], None],
+    *,
+    prompt: str = "파일을 선택하세요",
+    allowed_extensions: Optional[Sequence[str]] = None,
+    allow_multiple: bool = True,
+    callback_slot: Optional[Dict[str, Any]] = None,
+    on_error: Optional[Callable[[str], None]] = None,
+) -> None:
+    """Open a native file picker on macOS via osascript, or delegate to Flet FilePicker on Windows/Linux."""
+    clean_exts = [
+        str(ext or "").strip().lstrip(".").lower()
+        for ext in (allowed_extensions or ())
+        if str(ext or "").strip().lstrip(".")
+    ]
+    if sys.platform == "darwin":
+        safe_prompt = str(prompt or "파일을 선택하세요").replace("\\", "\\\\").replace('"', '\\"')
+        as_types = _build_macos_applescript_types(clean_exts)
+        type_clause = (
+            " of type {" + ", ".join(f'"{t}"' for t in as_types) + "}"
+            if as_types
+            else ""
+        )
+        if allow_multiple:
+            script = (
+                f'set pickedItems to choose file with prompt "{safe_prompt}"'
+                f"{type_clause} with multiple selections allowed\n"
+                "set outLines to {}\n"
+                "repeat with f in pickedItems\n"
+                "    set end of outLines to POSIX path of f\n"
+                "end repeat\n"
+                "set AppleScript's text item delimiters to linefeed\n"
+                "return outLines as text"
+            )
+        else:
+            script = (
+                f'return POSIX path of (choose file with prompt "{safe_prompt}"{type_clause})'
+            )
+
+        def _mac_pick() -> None:
+            try:
+                res = subprocess.run(
+                    ["osascript", "-e", script],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if res.returncode == 0 and (res.stdout or "").strip():
+                    paths = [
+                        ln.strip()
+                        for ln in res.stdout.splitlines()
+                        if ln.strip() and os.path.isfile(ln.strip())
+                    ]
+                    if paths:
+                        on_paths(paths if allow_multiple else paths[:1])
+                elif res.returncode != 0:
+                    err_txt = (res.stderr or "").strip()
+                    if "-128" not in err_txt:
+                        msg = f"macOS 파일 선택 창 오류: {err_txt or f'exit {res.returncode}'}"
+                        print(f"[Step 2] [MediaUtils] {msg}")
+                        if callable(on_error):
+                            on_error(msg)
+            except Exception as ex:
+                msg = f"macOS 파일 선택 창 오류: {ex}"
+                print(f"[Step 2] [MediaUtils] {msg}")
+                if callable(on_error):
+                    on_error(msg)
+
+        threading.Thread(target=_mac_pick, daemon=True).start()
+        return
+
+    import flet as ft
+
+    def _win_cb(ev: Any) -> None:
+        files = getattr(ev, "files", None) or []
+        if not files:
+            return
+        paths = [
+            f.path
+            for f in files
+            if getattr(f, "path", None) and os.path.isfile(f.path)
+        ]
+        if paths:
+            on_paths(paths if allow_multiple else paths[:1])
+
+    if callback_slot is not None:
+        callback_slot["fn"] = _win_cb
+    try:
+        picker.pick_files(
+            dialog_title=prompt,
+            allow_multiple=allow_multiple,
+            file_type=ft.FilePickerFileType.CUSTOM if clean_exts else ft.FilePickerFileType.ANY,
+            allowed_extensions=clean_exts or None,
+        )
+    except Exception as ex:
+        msg = f"파일 선택 창 오류: {ex}"
+        print(f"[Step 2] [MediaUtils] {msg}")
+        if callable(on_error):
+            on_error(msg)
+
+
+def pick_folder_cross_platform(
+    picker: Any,
+    on_folder: Callable[[str], None],
+    *,
+    prompt: str = "폴더를 선택하세요",
+    callback_slot: Optional[Dict[str, Any]] = None,
+    on_error: Optional[Callable[[str], None]] = None,
+) -> None:
+    """Open a native folder picker on macOS via osascript, or delegate to Flet FilePicker on Windows/Linux."""
+    if sys.platform == "darwin":
+        safe_prompt = str(prompt or "폴더를 선택하세요").replace("\\", "\\\\").replace('"', '\\"')
+        script = f'POSIX path of (choose folder with prompt "{safe_prompt}")'
+
+        def _mac_folder() -> None:
+            try:
+                res = subprocess.run(
+                    ["osascript", "-e", script],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                raw_out = (res.stdout or "").strip()
+                folder_p = raw_out if raw_out == "/" else raw_out.rstrip("/")
+                if res.returncode == 0 and folder_p and os.path.isdir(folder_p):
+                    on_folder(folder_p)
+                elif res.returncode != 0:
+                    err_txt = (res.stderr or "").strip()
+                    if "-128" not in err_txt:
+                        msg = f"macOS 폴더 선택 창 오류: {err_txt or f'exit {res.returncode}'}"
+                        print(f"[Step 2] [MediaUtils] {msg}")
+                        if callable(on_error):
+                            on_error(msg)
+            except Exception as ex:
+                msg = f"macOS 폴더 선택 창 오류: {ex}"
+                print(f"[Step 2] [MediaUtils] {msg}")
+                if callable(on_error):
+                    on_error(msg)
+
+        threading.Thread(target=_mac_folder, daemon=True).start()
+        return
+
+    def _win_cb(ev: Any) -> None:
+        folder_p = getattr(ev, "path", None) or ""
+        if folder_p and os.path.isdir(folder_p):
+            on_folder(folder_p)
+
+    if callback_slot is not None:
+        callback_slot["fn"] = _win_cb
+    try:
+        picker.get_directory_path(dialog_title=prompt)
+    except Exception as ex:
+        msg = f"폴더 선택 창 오류: {ex}"
+        print(f"[Step 2] [MediaUtils] {msg}")
+        if callable(on_error):
+            on_error(msg)

@@ -4709,9 +4709,11 @@ class TestShortsEngine(unittest.TestCase):
         )
 
         self.assertEqual(default_platforms_for_source_type("blog"), ["youtube"])
-        self.assertEqual(default_platforms_for_source_type("band_daily"), ["youtube"])
-        self.assertEqual(default_platforms_for_source_type("field_reel"), ["instagram", "facebook"])
-        self.assertEqual(default_platforms_for_source_type("drive_reel"), ["instagram", "facebook"])
+        self.assertEqual(default_platforms_for_source_type("band_daily"), ["youtube", "instagram", "facebook"])
+        self.assertEqual(default_platforms_for_source_type("field_reel"), ["youtube", "instagram", "facebook"])
+        self.assertEqual(default_platforms_for_source_type("drive_reel"), ["youtube", "instagram", "facebook"])
+        self.assertEqual(default_platforms_for_source_type("studio"), ["youtube", "instagram", "facebook"])
+        self.assertEqual(default_platforms_for_source_type("news"), [])
 
         q_path = os.path.join(self.tmp_dir, "route_queue.json")
         s_path = os.path.join(self.tmp_dir, "route_settings.json")
@@ -4731,8 +4733,14 @@ class TestShortsEngine(unittest.TestCase):
             title="매트 위의 집중, 실전 한 수",
             scenes=[SceneItem(media_path=dummy_img, media_type="image", duration=3.0)],
         )
+        sb_news = ShortsStoryboard(
+            theme="news",
+            title="합기도 뉴스 브리핑",
+            scenes=[SceneItem(media_path=dummy_img, media_type="image", duration=3.0)],
+        )
         d_blog = enqueue_shorts_draft(sb_blog, source_type="blog", queue_path=q_path)
         d_reel = enqueue_shorts_draft(sb_reel, source_type="field_reel", queue_path=q_path)
+        d_news = enqueue_shorts_draft(sb_news, source_type="news", queue_path=q_path)
 
         scheduled = schedule_drafts_in_order(
             draft_ids=None,
@@ -4748,7 +4756,8 @@ class TestShortsEngine(unittest.TestCase):
         self.assertEqual(len(scheduled), 2)
         by_id = {d["draft_id"]: d for d in load_draft_queue(queue_path=q_path)}
         self.assertEqual(by_id[d_blog["draft_id"]]["scheduled_platforms"], ["youtube"])
-        self.assertEqual(by_id[d_reel["draft_id"]]["scheduled_platforms"], ["instagram", "facebook"])
+        self.assertEqual(by_id[d_reel["draft_id"]]["scheduled_platforms"], ["youtube", "instagram", "facebook"])
+        self.assertEqual(by_id[d_news["draft_id"]]["status"], "pending_approval")
 
         # Explicit platforms override still works identically for backward compatibility
         res_explicit = schedule_drafts_in_order(
@@ -4948,8 +4957,8 @@ class TestShortsEngine(unittest.TestCase):
         by_ep = {int(it["episode_number"]): it for it in queue_items}
         ep1, ep2 = by_ep[1], by_ep[2]
         self.assertEqual(ep1["source_type"], "drive_reel")
-        self.assertEqual(ep1["scheduled_platforms"], ["instagram", "facebook"])
-        self.assertEqual(ep2["scheduled_platforms"], ["instagram", "facebook"])
+        self.assertEqual(ep1["scheduled_platforms"], ["youtube", "instagram", "facebook"])
+        self.assertEqual(ep2["scheduled_platforms"], ["youtube", "instagram", "facebook"])
 
         # Verify 20-minute continuous series spacing (~21..24 min) between Part 1 and Part 2
         t1 = datetime.strptime(ep1["scheduled_publish_at"], "%Y-%m-%dT%H:%M:%S")
@@ -4990,18 +4999,33 @@ class TestShortsEngine(unittest.TestCase):
         by_ep = {int(it["episode_number"]): it for it in queue_items}
         ep1, ep2 = by_ep[1], by_ep[2]
 
-        # Verify maybe_run_scheduled_sns_publish releases Part 2 at t1 + 25 min (NOT blocked by 115m cross-series gap)
+        # Verify maybe_run_scheduled_sns_publish releases Part 2 at t1 + 26 min even when upload history records Part 1
         ep1["status"] = "published"
         ep1["published_at"] = t1.strftime("%Y-%m-%dT%H:%M:%S")
         save_draft_queue(queue_items, queue_path=q_path)
+        h_path = os.path.join(os.path.dirname(os.path.abspath(q_path)), "sns_upload_history.json")
+        with open(h_path, "w", encoding="utf-8") as hf:
+            json.dump(
+                [
+                    {
+                        "draft_id": ep1["draft_id"],
+                        "uploaded_at": t1.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "succeeded": ["youtube", "instagram", "facebook"],
+                        "platforms": ["youtube", "instagram", "facebook"],
+                    }
+                ],
+                hf,
+                ensure_ascii=False,
+            )
         with _patch(
             "modules.sns.publish_scheduler.approve_and_publish_draft",
-            return_value={"succeeded": ["instagram", "facebook"], "failed": []},
+            return_value={"succeeded": ["youtube", "instagram", "facebook"], "failed": []},
         ) as mock_pub2:
             pub_res2 = maybe_run_scheduled_sns_publish(
                 now=t1 + timedelta(minutes=26),
                 queue_path=q_path,
                 settings_path=s_path,
+                history_path=h_path,
             )
         self.assertIsNotNone(pub_res2)
         self.assertEqual(pub_res2["draft_id"], ep2["draft_id"])
@@ -5726,6 +5750,217 @@ class TestShortsEngine(unittest.TestCase):
             self.assertGreaterEqual(rep_sc.video_zoom, 2.20)
             self.assertEqual(rep_sc.score_popup_text, "")
             self.assertEqual(rep_sc.score_popups, [])
+
+    def test_cross_platform_file_and_folder_pickers(self) -> None:
+        import subprocess
+        import threading
+        import time
+        from unittest.mock import MagicMock, patch
+
+        from modules.sns.media_utils import (
+            _build_macos_applescript_types,
+            pick_files_cross_platform,
+            pick_folder_cross_platform,
+        )
+
+        # 1) macOS AppleScript type builder includes UTIs + deduplicated extensions
+        vid_types = _build_macos_applescript_types([".MP4", "mov", "mp4"])
+        self.assertIn("public.movie", vid_types)
+        self.assertIn("mp4", vid_types)
+        self.assertIn("mov", vid_types)
+        self.assertEqual(len(vid_types), len(set(vid_types)))
+
+        json_types = _build_macos_applescript_types(["json"])
+        self.assertIn("public.json", json_types)
+        self.assertIn("json", json_types)
+
+        with tempfile.TemporaryDirectory() as td:
+            f1 = os.path.join(td, "a.mp4")
+            f2 = os.path.join(td, "b.mp4")
+            with open(f1, "wb") as fp:
+                fp.write(b"123")
+            with open(f2, "wb") as fp:
+                fp.write(b"456")
+
+            # 2) macOS single-file, multi-file, cancel (-128), and folder via mocked osascript
+            got_multi: list = []
+            ev_multi = threading.Event()
+            with patch("modules.sns.media_utils.sys.platform", "darwin"), patch(
+                "modules.sns.media_utils.subprocess.run",
+                return_value=subprocess.CompletedProcess(["osascript"], 0, stdout=f"{f1}\n{f2}\n", stderr=""),
+            ) as mock_run:
+                pick_files_cross_platform(
+                    MagicMock(),
+                    lambda ps: (got_multi.extend(ps), ev_multi.set()),
+                    prompt="영상 선택",
+                    allowed_extensions=["mp4"],
+                    allow_multiple=True,
+                )
+                self.assertTrue(ev_multi.wait(2.0))
+                self.assertEqual(got_multi, [f1, f2])
+                self.assertIn("multiple selections allowed", mock_run.call_args[0][0][2])
+
+            got_single: list = []
+            ev_single = threading.Event()
+            with patch("modules.sns.media_utils.sys.platform", "darwin"), patch(
+                "modules.sns.media_utils.subprocess.run",
+                return_value=subprocess.CompletedProcess(["osascript"], 0, stdout=f"{f1}\n", stderr=""),
+            ) as mock_run_s:
+                pick_files_cross_platform(
+                    MagicMock(),
+                    lambda ps: (got_single.extend(ps), ev_single.set()),
+                    prompt="단일 선택",
+                    allowed_extensions=["mp4"],
+                    allow_multiple=False,
+                )
+                self.assertTrue(ev_single.wait(2.0))
+                self.assertEqual(got_single, [f1])
+                self.assertNotIn("multiple selections allowed", mock_run_s.call_args[0][0][2])
+
+            errs_cancel: list = []
+            with patch("modules.sns.media_utils.sys.platform", "darwin"), patch(
+                "modules.sns.media_utils.subprocess.run",
+                return_value=subprocess.CompletedProcess(["osascript"], 1, stdout="", stderr="User canceled. (-128)"),
+            ):
+                pick_files_cross_platform(
+                    MagicMock(),
+                    lambda _ps: None,
+                    prompt="취소 테스트",
+                    on_error=errs_cancel.append,
+                )
+                time.sleep(0.15)
+                self.assertEqual(errs_cancel, [])
+
+            got_dir: list = []
+            ev_dir = threading.Event()
+            with patch("modules.sns.media_utils.sys.platform", "darwin"), patch(
+                "modules.sns.media_utils.subprocess.run",
+                return_value=subprocess.CompletedProcess(["osascript"], 0, stdout=f"{td}/\n", stderr=""),
+            ):
+                pick_folder_cross_platform(
+                    MagicMock(),
+                    lambda p: (got_dir.append(p), ev_dir.set()),
+                    prompt="폴더 선택",
+                )
+                self.assertTrue(ev_dir.wait(2.0))
+                self.assertEqual(got_dir, [td])
+
+            # 3) Windows native ft.FilePicker delegation
+            win_picker = MagicMock()
+            win_slot: dict = {"fn": None}
+            win_got: list = []
+            with patch("modules.sns.media_utils.sys.platform", "win32"):
+                pick_files_cross_platform(
+                    win_picker,
+                    win_got.extend,
+                    prompt="윈도우 선택",
+                    allowed_extensions=["mp4"],
+                    allow_multiple=True,
+                    callback_slot=win_slot,
+                )
+            win_picker.pick_files.assert_called_once()
+            self.assertTrue(callable(win_slot["fn"]))
+            mock_ev = MagicMock()
+            mock_f = MagicMock()
+            mock_f.path = f1
+            mock_ev.files = [mock_f]
+            win_slot["fn"](mock_ev)
+            self.assertEqual(win_got, [f1])
+
+            win_dir_picker = MagicMock()
+            win_dir_slot: dict = {"fn": None}
+            win_dir_got: list = []
+            with patch("modules.sns.media_utils.sys.platform", "win32"):
+                pick_folder_cross_platform(
+                    win_dir_picker,
+                    win_dir_got.append,
+                    prompt="윈도우 폴더",
+                    callback_slot=win_dir_slot,
+                )
+            win_dir_picker.get_directory_path.assert_called_once()
+            mock_dir_ev = MagicMock()
+            mock_dir_ev.path = td
+            win_dir_slot["fn"](mock_dir_ev)
+            self.assertEqual(win_dir_got, [td])
+
+    def test_shorts_studio_subtabs_and_no_undefined_names(self) -> None:
+        import ast
+        import builtins
+        import flet as ft
+        from modules.sns.shorts_studio_ui import build_shorts_studio_tab
+
+        class _StubPage:
+            def __init__(self) -> None:
+                self.overlay: list = []
+                self.opened: list = []
+                self.closed: list = []
+                self.snack_bar = None
+                self.dialog = None
+                self.updated = False
+
+            def open(self, ctrl) -> None:
+                self.opened.append(ctrl)
+
+            def close(self, ctrl) -> None:
+                self.closed.append(ctrl)
+
+            def update(self) -> None:
+                self.updated = True
+
+            def set_clipboard(self, _txt: str) -> None:
+                pass
+
+        stub_page = _StubPage()
+        ctrl: dict = {}
+        root_ctrl = build_shorts_studio_tab(stub_page, controller=ctrl)  # type: ignore[arg-type]
+        self.assertIsInstance(root_ctrl, ft.Column)
+        self.assertGreaterEqual(len(stub_page.overlay), 2)
+        for hook in ("refresh_drafts", "refresh_badges", "refresh_upload_history", "select_subtab"):
+            self.assertIn(hook, ctrl)
+            self.assertTrue(callable(ctrl[hook]))
+
+        # Switch cleanly across all 5 dedicated sub-tabs (Dojang 0..2, Isolated News 3, Settings 4)
+        for idx in (0, 1, 2, 3, 4, 0):
+            ctrl["select_subtab"](idx)
+
+        # Static AST undefined-name scan on both UI modules (prevents NameError regressions)
+        for rel_path in ("modules/sns/shorts_studio_ui.py", "modules/sns/shorts_editor_window.py"):
+            with open(rel_path, "r", encoding="utf-8") as f:
+                src = f.read()
+            tree = ast.parse(src, filename=rel_path)
+            defined = set(dir(builtins)) | {"__file__", "__name__"}
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    defined.add(node.name)
+                    for a in node.args.args + node.args.kwonlyargs + node.args.posonlyargs:
+                        defined.add(a.arg)
+                    if node.args.vararg:
+                        defined.add(node.args.vararg.arg)
+                    if node.args.kwarg:
+                        defined.add(node.args.kwarg.arg)
+                elif isinstance(node, ast.ClassDef):
+                    defined.add(node.name)
+                elif isinstance(node, ast.Import):
+                    for al in node.names:
+                        defined.add(al.asname or al.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom):
+                    for al in node.names:
+                        defined.add(al.asname or al.name)
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    defined.add(node.id)
+                elif isinstance(node, ast.ExceptHandler) and node.name:
+                    defined.add(node.name)
+                elif isinstance(node, ast.Lambda):
+                    for a in node.args.args + node.args.kwonlyargs:
+                        defined.add(a.arg)
+            undef = [
+                (node.lineno, node.id)
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Load)
+                and node.id not in defined
+            ]
+            self.assertEqual(undef, [], f"Undefined names in {rel_path}: {undef}")
 
 
 if __name__ == "__main__":

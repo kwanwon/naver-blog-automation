@@ -28,7 +28,12 @@ from modules.sns.blog_to_shorts import (
     update_draft_storyboard,
 )
 from modules.sns.card_renderer import build_thumbnail_series_texts, render_thumbnail_card
-from modules.sns.media_utils import IMAGE_EXTS, VIDEO_EXTS, detect_media_type
+from modules.sns.media_utils import (
+    IMAGE_EXTS,
+    VIDEO_EXTS,
+    detect_media_type,
+    pick_files_cross_platform,
+)
 from modules.sns.models import SceneItem, ShortsStoryboard
 from modules.sns.privacy_blur import (
     get_original_photo_path,
@@ -449,13 +454,19 @@ def build_shorts_editor_view(
             raw_sbs = payload.get("storyboards") if isinstance(payload, dict) else []
             for raw_sb in (raw_sbs or []):
                 if isinstance(raw_sb, dict):
+                    loaded_sb = ShortsStoryboard.from_dict(raw_sb)
+                    inferred_src = (
+                        "news"
+                        if loaded_sb.theme == "news"
+                        else ("field_reel" if loaded_sb.theme == "reel" else "studio")
+                    )
                     session_items.append(
                         {
                             "draft_id": "",
-                            "source_type": "studio",
+                            "source_type": inferred_src,
                             "output_mp4": "",
                             "thumbnail_path": "",
-                            "sb": ShortsStoryboard.from_dict(raw_sb),
+                            "sb": loaded_sb,
                         }
                     )
             active_idx = max(0, min(int((payload or {}).get("active_index") or 0), max(0, len(session_items) - 1)))
@@ -977,9 +988,14 @@ def build_shorts_editor_view(
                     if state.get("busy"):
                         return
                     state["replace_scene_idx"] = scene_idx
-                    replace_media_picker.pick_files(
-                        allow_multiple=False,
+                    pick_files_cross_platform(
+                        replace_media_picker,
+                        _apply_replaced_media_paths,
+                        prompt="교체할 사진·영상을 선택하세요",
                         allowed_extensions=allowed_exts,
+                        allow_multiple=False,
+                        callback_slot=replace_picker_slot,
+                        on_error=lambda m: _notify(page, m, ft.Colors.RED_700),
                     )
 
                 def _delete(_e) -> None:
@@ -1221,7 +1237,10 @@ def build_shorts_editor_view(
             sp_val = str(getattr(sb.render, "speech_speed", "normal") or "normal")
             speed_dd.value = sp_val if sp_val in ("slow", "normal", "fast") else "normal"
             dynamic_cut_sw.value = bool(getattr(sb.render, "dynamic_cut_split", True))
-            item_src_type = str(item.get("source_type") or ("field_reel" if sb.theme == "reel" else "blog"))
+            item_src_type = str(
+                item.get("source_type")
+                or ("news" if sb.theme == "news" else ("field_reel" if sb.theme == "reel" else "studio"))
+            )
             routed_plats = default_platforms_for_source_type(item_src_type)
             cb_yt.value = "youtube" in routed_plats
             cb_ig.value = "instagram" in routed_plats
@@ -1246,16 +1265,23 @@ def build_shorts_editor_view(
 
     # --- File Pickers for Adding/Replacing Scene Media ---
     allowed_exts = sorted(ext.lstrip(".") for ext in (IMAGE_EXTS | VIDEO_EXTS))
+    add_picker_slot: Dict[str, Any] = {"fn": None}
+    replace_picker_slot: Dict[str, Any] = {"fn": None}
 
-    def _on_add_media_result(e: ft.FilePickerResultEvent) -> None:
-        if state.get("busy") or not e.files:
+    def _apply_added_media_paths(paths: List[str]) -> None:
+        if state.get("busy") or not paths:
             return
         sb = _sync_fields_to_sb()
-        for fobj in e.files:
-            fpath = getattr(fobj, "path", "") or ""
+        added_cnt = 0
+        skipped_names: List[str] = []
+        for fpath in paths:
             if not fpath or not os.path.isfile(fpath):
                 continue
-            mtype = detect_media_type(fpath)
+            try:
+                mtype = detect_media_type(fpath)
+            except ValueError:
+                skipped_names.append(os.path.basename(fpath))
+                continue
             sb.scenes.append(
                 SceneItem(
                     media_path=fpath,
@@ -1268,21 +1294,29 @@ def build_shorts_editor_view(
                     order=len(sb.scenes),
                 )
             )
-        _current_item()["dirty_since_render"] = True
-        _rebuild_scene_rows()
-        _refresh_cover_preview()
+            added_cnt += 1
+        if skipped_names:
+            _notify(page, f"지원하지 않는 파일 제외됨: {', '.join(skipped_names[:3])}", ft.Colors.ORANGE_700)
+        if added_cnt > 0:
+            _current_item()["dirty_since_render"] = True
+            _rebuild_scene_rows()
+            _refresh_cover_preview()
 
-    def _on_replace_media_result(e: ft.FilePickerResultEvent) -> None:
+    def _apply_replaced_media_paths(paths: List[str]) -> None:
         idx = int(state.get("replace_scene_idx", -1))
         state["replace_scene_idx"] = -1
-        if state.get("busy") or not e.files or idx < 0:
+        if state.get("busy") or not paths or idx < 0:
             return
-        fpath = getattr(e.files[0], "path", "") or ""
+        fpath = paths[0]
         if not fpath or not os.path.isfile(fpath):
             return
         sb = _current_sb()
         if 0 <= idx < len(sb.scenes):
-            mtype = detect_media_type(fpath)
+            try:
+                mtype = detect_media_type(fpath)
+            except ValueError:
+                _notify(page, f"지원하지 않는 미디어 형식입니다: {os.path.basename(fpath)}", ft.Colors.ORANGE_700)
+                return
             sb.scenes[idx].media_path = fpath
             sb.scenes[idx].media_type = mtype
             if mtype == "video":
@@ -1292,6 +1326,24 @@ def build_shorts_editor_view(
             _current_item()["dirty_since_render"] = True
             _rebuild_scene_rows()
             _refresh_cover_preview()
+
+    def _on_add_media_result(e: ft.FilePickerResultEvent) -> None:
+        cb = add_picker_slot.get("fn")
+        if callable(cb):
+            cb(e)
+            return
+        if not e.files:
+            return
+        _apply_added_media_paths([f.path for f in e.files if getattr(f, "path", None)])
+
+    def _on_replace_media_result(e: ft.FilePickerResultEvent) -> None:
+        cb = replace_picker_slot.get("fn")
+        if callable(cb):
+            cb(e)
+            return
+        if not e.files:
+            return
+        _apply_replaced_media_paths([f.path for f in e.files if getattr(f, "path", None)])
 
     add_media_picker = ft.FilePicker(on_result=_on_add_media_result)
     replace_media_picker = ft.FilePicker(on_result=_on_replace_media_result)
@@ -1848,9 +1900,14 @@ def build_shorts_editor_view(
                                             icon=ft.Icons.ADD_PHOTO_ALTERNATE,
                                             bgcolor=ft.Colors.TEAL_600,
                                             color=ft.Colors.WHITE,
-                                            on_click=lambda _: add_media_picker.pick_files(
-                                                allow_multiple=True,
+                                            on_click=lambda _: pick_files_cross_platform(
+                                                add_media_picker,
+                                                _apply_added_media_paths,
+                                                prompt="추가할 사진·영상을 선택하세요",
                                                 allowed_extensions=allowed_exts,
+                                                allow_multiple=True,
+                                                callback_slot=add_picker_slot,
+                                                on_error=lambda m: _notify(page, m, ft.Colors.RED_700),
                                             ),
                                         ),
                                     ],

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Google Drive dedicated Field Reel folder auto-watcher (multi-part 1~3부, 20m Meta series schedule, auto-delete on completion)."""
+"""Google Drive dedicated Field Reel folder auto-watcher (multi-part 1~2부, 20m YT+IG+FB series schedule, auto-delete on completion)."""
 
 from __future__ import annotations
 
@@ -228,7 +228,7 @@ def maybe_process_reel_drive_folder(
     now: Optional[datetime] = None,
     start_daemon: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """Poll the dedicated Google Drive reel folder; auto-split 1~3부 Reels and schedule 2h apart on IG+FB."""
+    """Poll the dedicated Google Drive reel folder; auto-split 1~2부 Reels and schedule 20m apart on YT+IG+FB."""
     if not _WATCHER_LOCK.acquire(blocking=False):
         return None
     try:
@@ -375,7 +375,7 @@ def maybe_process_reel_drive_folder(
 
         print(
             f"[Step 3] [ReelDrive] 구글 드라이브 릴스 {len(created_drafts)}부작 생성 완료 "
-            f"(인스타·페북 시리즈 20분 간격 예약 {len(scheduled_res)}건) (상태: 성공)"
+            f"(유튜브·인스타·페북 시리즈 20분 간격 예약 {len(scheduled_res)}건) (상태: 성공)"
         )
         return {
             "source_files": list(ready_paths),
