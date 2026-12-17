@@ -4875,10 +4875,10 @@ class TestShortsEngine(unittest.TestCase):
         self.assertEqual(determine_reel_part_count(45.0), 2)
         self.assertEqual(determine_reel_part_count(95.0), 3)
 
-        # 2) Generate a 44s synthetic sparring video inside mock Google Drive '릴스자동업로드'
+        # 2) Generate a 44s synthetic sparring video with explicit 2부작 + focus inside mock Google Drive '릴스자동업로드'
         drive_dir = os.path.join(self.tmp_dir, "릴스자동업로드")
         os.makedirs(drive_dir, exist_ok=True)
-        drive_vid = os.path.join(drive_dir, "초등부_대련_실전.mp4")
+        drive_vid = os.path.join(drive_dir, "초등부_대련_청_김민수_2부작.mp4")
         ff = find_ffmpeg()
         p_gen = run_subprocess_safe(
             [
@@ -6759,6 +6759,309 @@ class TestShortsEngine(unittest.TestCase):
             self.assertIn("🎬 유튜브: 연결됨 (라이온체육관)", texts_l)
             self.assertNotIn("📺 뉴스 유튜브: 연결됨 (스포츠 팩트TV)", texts_l)
             self.assertNotIn("📺 뉴스 유튜브 연결", btns_l)
+
+    def test_reel_drive_default_hold_for_review_and_preview_render(self) -> None:
+        import subprocess
+        from modules.sns.blog_to_shorts import load_draft_queue
+        from modules.sns.media_utils import find_ffmpeg
+        from modules.sns.reel_drive_watcher import (
+            get_reel_drive_settings,
+            maybe_process_reel_drive_folder,
+            save_reel_drive_settings,
+        )
+
+        drive_dir = os.path.join(self.tmp_dir, "drive_hold_src")
+        out_dir = os.path.join(self.tmp_dir, "drive_hold_out")
+        os.makedirs(drive_dir, exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
+
+        s_path = os.path.join(self.tmp_dir, "drive_hold_settings.json")
+        q_path = os.path.join(self.tmp_dir, "drive_hold_queue.json")
+        st_path = os.path.join(self.tmp_dir, "drive_hold_state.json")
+
+        # 1) Safe defaults: auto_schedule=False, auto_delete=False, max_parts=1
+        defaults = get_reel_drive_settings(settings_path=s_path)
+        self.assertFalse(defaults["auto_schedule"])
+        self.assertFalse(defaults["auto_delete"])
+        self.assertEqual(defaults["max_parts"], 1)
+
+        # 2) Generate tiny 5s synthetic clip with smart custom filename in Drive folder
+        clip_path = os.path.join(drive_dir, "여자대학일반부_밴텀금_홍_이예린선수_하이라이트.mp4")
+        ffmpeg = find_ffmpeg()
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=navy:s=360x640:d=5:r=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                clip_path,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        save_reel_drive_settings(folder=drive_dir, enabled=True, stability_sec=0, settings_path=s_path)
+        res = maybe_process_reel_drive_folder(
+            settings_path=s_path,
+            queue_path=q_path,
+            state_path=st_path,
+            stability_sec_override=0,
+            use_ai=False,
+            use_vision=False,
+            start_daemon=False,
+            output_dir=out_dir,
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["scheduled"], [])
+        self.assertGreaterEqual(res["parts_count"], 1)
+
+        items = load_draft_queue(queue_path=q_path)
+        self.assertEqual(len(items), res["parts_count"])
+        for it in items:
+            self.assertEqual(it["status"], "pending_approval")
+            self.assertFalse(it.get("scheduled_publish_at"))
+            mp4_p = str(it.get("output_mp4") or "")
+            self.assertTrue(mp4_p and os.path.isfile(mp4_p), f"Preview MP4 missing: {mp4_p}")
+            self.assertGreater(os.path.getsize(mp4_p), 10_000)
+
+        # Original Drive file must NOT be deleted when auto_delete=False
+        self.assertTrue(os.path.isfile(clip_path))
+
+    def test_parse_reel_filename_metadata_and_needs_setup_flow(self) -> None:
+        import subprocess
+        from modules.sns.blog_to_shorts import approve_and_publish_draft, load_draft_queue
+        from modules.sns.media_utils import find_ffmpeg
+        from modules.sns.publish_scheduler import schedule_drafts_in_order
+        from modules.sns.reel_drive_watcher import (
+            maybe_process_reel_drive_folder,
+            parse_reel_filename_metadata,
+            save_reel_drive_settings,
+        )
+
+        # 1) Smart filename with typo ('밴텀금' -> '밴텀급'), side '청', athlete name '이예린선수'
+        m1 = parse_reel_filename_metadata(["/tmp/여자대학일반부 밴텀금 청 이예린선수 하이라이트.mp4"])
+        self.assertTrue(m1["has_custom_metadata"])
+        self.assertFalse(m1["needs_custom_setup"])
+        self.assertEqual(m1["focus_athlete"], "blue")
+        self.assertEqual(m1["athlete_name"], "이예린")
+        self.assertIn("밴텀급", m1["division"])
+        self.assertIn("청(이예린)", m1["title_hint"])
+        self.assertIsNone(m1["explicit_max_parts"])
+
+        # 2) Place name '청양' must NOT fool 청/홍 parser, explicit 2부작 parsed cleanly
+        m2 = parse_reel_filename_metadata(["/tmp/청양 전국체전 청(이서율) 2부작.mp4"])
+        self.assertTrue(m2["has_custom_metadata"])
+        self.assertEqual(m2["focus_athlete"], "blue")
+        self.assertEqual(m2["athlete_name"], "이서율")
+        self.assertEqual(m2["explicit_max_parts"], 2)
+
+        # 3) Match/final filename WITHOUT 청/홍 focus -> MUST request custom setup!
+        m3 = parse_reel_filename_metadata(["/tmp/국무총리결승(옐).mp4"])
+        self.assertFalse(m3["has_custom_metadata"])
+        self.assertTrue(m3["needs_custom_setup"])
+        self.assertEqual(m3["focus_athlete"], "")
+
+        # 4) Generic camera filename -> MUST request custom setup!
+        m4 = parse_reel_filename_metadata(["/tmp/IMG_4821.MOV"])
+        self.assertFalse(m4["has_custom_metadata"])
+        self.assertTrue(m4["needs_custom_setup"])
+
+        # 5) Non-match dojo activity -> auto-ready without 청/홍
+        m5 = parse_reel_filename_metadata(["/tmp/유치부 놀이체육 캠프.mp4"])
+        self.assertTrue(m5["has_custom_metadata"])
+        self.assertFalse(m5["needs_custom_setup"])
+        self.assertEqual(m5["preset"], "kids_play")
+
+        # 6) End-to-end Drive watcher on vague file -> status='needs_setup', NEVER auto-scheduled or uploaded!
+        drive_dir = os.path.join(self.tmp_dir, "drive_needs_setup_src")
+        os.makedirs(drive_dir, exist_ok=True)
+        vague_clip = os.path.join(drive_dir, "IMG_9999.mp4")
+        ffmpeg = find_ffmpeg()
+        subprocess.run(
+            [
+                ffmpeg, "-y",
+                "-f", "lavfi", "-i", "color=c=navy:s=640x360:d=4:r=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+                vague_clip,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        s_path = os.path.join(self.tmp_dir, "ns_settings.json")
+        q_path = os.path.join(self.tmp_dir, "ns_queue.json")
+        st_path = os.path.join(self.tmp_dir, "ns_state.json")
+        save_reel_drive_settings(
+            folder=drive_dir,
+            enabled=True,
+            auto_schedule=True,
+            auto_delete=True,
+            stability_sec=0,
+            settings_path=s_path,
+        )
+        res = maybe_process_reel_drive_folder(
+            settings_path=s_path,
+            queue_path=q_path,
+            state_path=st_path,
+            stability_sec_override=0,
+            use_ai=False,
+            use_vision=False,
+            start_daemon=False,
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["parts_count"], 0)
+        self.assertEqual(res["scheduled"], [])
+        self.assertEqual(len(res["needs_setup_draft_ids"]), 1)
+        setup_did = res["needs_setup_draft_ids"][0]
+
+        q_items = load_draft_queue(queue_path=q_path)
+        self.assertEqual(len(q_items), 1)
+        self.assertEqual(q_items[0]["status"], "needs_setup")
+        self.assertTrue(q_items[0].get("needs_custom_setup"))
+
+        # Scheduler must skip needs_setup drafts completely
+        sched = schedule_drafts_in_order(
+            draft_ids=[setup_did],
+            platforms=["youtube"],
+            queue_path=q_path,
+            settings_path=s_path,
+            start_daemon=False,
+        )
+        self.assertEqual(sched, [])
+
+        # Direct publish must be blocked while status=='needs_setup'
+        with self.assertRaises(RuntimeError):
+            approve_and_publish_draft(setup_did, platforms=["youtube"], queue_path=q_path)
+
+    def test_reel_editor_custom_rebuild_and_smart_zoom(self) -> None:
+        import subprocess
+        import flet as ft
+        from modules.sns.blog_to_shorts import enqueue_shorts_draft
+        from modules.sns.media_utils import find_ffmpeg
+        from modules.sns.models import SceneItem, ShortsStoryboard
+        from modules.sns.reel_editor import build_field_reel_storyboard
+        from modules.sns.shorts_editor_window import build_shorts_editor_view
+
+        # 1) Landscape sparring video gets smart zoom even when focus_athlete=="" & replay has no English badges
+        land_vid = os.path.join(self.tmp_dir, "land_sparring.mp4")
+        ffmpeg = find_ffmpeg()
+        subprocess.run(
+            [
+                ffmpeg, "-y",
+                "-f", "lavfi", "-i", "color=c=blue:s=640x360:d=8:r=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+                land_vid,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        sb_auto = build_field_reel_storyboard(
+            media_paths=[land_vid],
+            memo="합기도 대회 대련",
+            preset="action_match",
+            use_ai=False,
+            use_vision=False,
+            include_finish_snapshot=False,
+            focus_athlete="",
+            show_score_popups=False,
+            title_override="국무총리배 결승 홍(이예린) 하이라이트",
+            preselected_cuts=[
+                {
+                    "media_path": land_vid,
+                    "media_type": "video",
+                    "start_sec": 1.0,
+                    "duration": 3.0,
+                    "speed_factor": 1.0,
+                    "action_tag": "head_kick",
+                    "points": 2,
+                    "impact_sec": 2.8,
+                    "needs_replay": True,
+                }
+            ],
+        )
+        self.assertEqual(sb_auto.title, "국무총리배 결승 홍(이예린) 하이라이트")
+        self.assertGreater(sb_auto.scenes[0].video_zoom, 1.2)
+        self.assertEqual(sb_auto.scenes[0].score_popup_text, "")
+        # Replay cuts anchored on impact_sec (2.8 - 0.5 = 2.3) and ZERO English 'SLOW ZOOM' badges
+        self.assertEqual(len(sb_auto.scenes), 4)
+        self.assertAlmostEqual(sb_auto.scenes[1].start_sec, 2.3, delta=0.05)
+        for rep_sc in sb_auto.scenes[1:]:
+            self.assertEqual(rep_sc.replay_badge, "")
+
+        # 2) Reel Editor builds cleanly for a needs_setup draft and shows custom setup panel
+        q_path = os.path.join(self.tmp_dir, "ed_ns_queue.json")
+        sb_ns = ShortsStoryboard(
+            mode="semi",
+            theme="reel",
+            voice_style="none",
+            title="국무총리결승(옐)",
+            scenes=[SceneItem(media_path=land_vid, media_type="video", duration=4.0, start_sec=0.0)],
+        )
+        entry = enqueue_shorts_draft(
+            sb_ns,
+            source_type="drive_reel",
+            status="needs_setup",
+            queue_path=q_path,
+            extra_fields={"needs_custom_setup": True, "source_media_paths": [land_vid]},
+        )
+
+        class _EdStubPage:
+            def __init__(self) -> None:
+                self.overlay: list = []
+                self.title = ""
+                self.dialog = None
+                self.snack_bar = None
+
+            def open(self, _c) -> None:
+                pass
+
+            def close(self, _c) -> None:
+                pass
+
+            def update(self) -> None:
+                pass
+
+        root = build_shorts_editor_view(
+            _EdStubPage(),  # type: ignore[arg-type]
+            draft_id=entry["draft_id"],
+            queue_path=q_path,
+            editor_mode="reel",
+        )
+        found_texts: list[str] = []
+
+        def _walk(ctrl: object) -> None:
+            if ctrl is None or getattr(ctrl, "visible", True) is False:
+                return
+            if isinstance(ctrl, ft.Text) and ctrl.value:
+                found_texts.append(str(ctrl.value))
+            if isinstance(ctrl, ft.ElevatedButton) and getattr(ctrl, "text", None):
+                found_texts.append(str(ctrl.text))
+            c = getattr(ctrl, "content", None)
+            if c is not None:
+                _walk(c)
+            for ch in (getattr(ctrl, "controls", None) or []):
+                _walk(ch)
+
+        _walk(root)
+        self.assertTrue(any("AI 하이라이트 자동 구성 & 영상 만들기" in t for t in found_texts))
+        self.assertTrue(any("드라이브에 새 영상이 들어왔습니다" in t for t in found_texts))
 
 
 if __name__ == "__main__":

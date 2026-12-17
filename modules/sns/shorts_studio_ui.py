@@ -304,6 +304,7 @@ def build_shorts_studio_tab(
         "draft_badge_count": 0,
         "tip_count": 0,
         "must_see_count": 0,
+        "seen_needs_setup_ids": set(),
     }
 
     def _safe_update() -> None:
@@ -1259,6 +1260,17 @@ def build_shorts_studio_tab(
             ft.dropdown.Option("red", "🔴 홍선수 집중"),
         ],
     )
+    inline_reel_parts_dd = ft.Dropdown(
+        label="제작 편수",
+        value="1",
+        width=160,
+        dense=True,
+        text_size=12,
+        options=[
+            ft.dropdown.Option("1", "🎬 1편 단편 (추천)"),
+            ft.dropdown.Option("2", "🎞️ 1~2부 분할"),
+        ],
+    )
     cb_reel_yt = ft.Checkbox(label="🎬 유튜브 숏츠", value=True)
     cb_reel_ig = ft.Checkbox(label="📸 인스타 릴스", value=True)
     cb_reel_fb = ft.Checkbox(label="📘 페이스북 릴스", value=True)
@@ -1323,6 +1335,10 @@ def build_shorts_studio_tab(
         preset_val = str(inline_reel_preset_dd.value or "auto")
         dur_val = float(inline_reel_dur_dd.value or 28.0)
         focus_val = str(inline_reel_focus_dd.value or "")
+        try:
+            parts_val = max(1, min(2, int(inline_reel_parts_dd.value or "1")))
+        except (TypeError, ValueError):
+            parts_val = 1
 
         def _bg() -> None:
             try:
@@ -1334,9 +1350,10 @@ def build_shorts_studio_tab(
                     bgm_path="auto",
                     use_ai=True,
                     use_vision=bool(use_vision_checkbox.value),
-                    max_parts=2,
+                    max_parts=parts_val,
                     include_finish_snapshot=True,
                     focus_athlete=focus_val,
+                    show_score_popups=False,
                 )
                 sb = sbs[0]
                 inline_reel_status_txt.value = (
@@ -3048,11 +3065,11 @@ def build_shorts_studio_tab(
         nav_buttons[4].text = f"⚙️ 설정 · 계정 · 댓글 🔔({m_cnt})" if m_cnt > 0 else "⚙️ 설정 · 계정 · 댓글"
 
     def _render_draft_queue() -> None:
-        status_rank = {"publishing": 0, "scheduled": 1, "pending_approval": 2, "partial_failed": 3, "failed": 4}
+        status_rank = {"needs_setup": 0, "publishing": 1, "scheduled": 2, "pending_approval": 3, "partial_failed": 4, "failed": 5}
         drafts = [
             d
             for d in load_draft_queue()
-            if d.get("status") in ("pending_approval", "scheduled", "publishing", "partial_failed", "failed")
+            if d.get("status") in ("needs_setup", "pending_approval", "scheduled", "publishing", "partial_failed", "failed")
         ]
         state["draft_badge_count"] = len(drafts)
         _refresh_subtab_labels()
@@ -3104,7 +3121,10 @@ def build_shorts_studio_tab(
                 if int(d.get("total_episodes") or 0) > 1
                 else ""
             )
-            if d_status == "scheduled":
+            if d_status == "needs_setup":
+                st_lbl = "⚙️ 커스텀 설정 필요 (파일명에 선수·주제 정보 없음 — 편집창에서 설정 후 제작)"
+                card_bg = ft.Colors.AMBER_50
+            elif d_status == "scheduled":
                 slot_txt = str(d.get("scheduled_publish_at") or "")[5:16].replace("T", " ")
                 p_list = "·".join(plat_ko.get(str(p), str(p)) for p in (d.get("scheduled_platforms") or ["youtube"]))
                 st_lbl = f"🗓️ 예약됨: {slot_txt} ({p_list})"
@@ -3231,61 +3251,77 @@ def build_shorts_studio_tab(
                 pref_plats,
             )
             action_btns: List[ft.Control] = []
-            if d_mp4 and os.path.isfile(d_mp4):
+            if d_status == "needs_setup":
                 action_btns.append(
-                    ft.OutlinedButton(
-                        "▶️ 재생",
-                        on_click=lambda _, p=d_mp4: _open_path_or_notify(p, "초안 영상"),
+                    ft.ElevatedButton(
+                        "🎨 커스텀 설정 & 영상 만들기",
+                        on_click=lambda _, edit_id=did: launch_shorts_editor_window(
+                            draft_id=edit_id,
+                            page=page,
+                            editor_mode="reel",
+                        ),
+                        bgcolor=ft.Colors.PINK_700,
+                        color=ft.Colors.WHITE,
                         height=34,
                     )
                 )
-            row_editor_mode = (
-                "reel"
-                if d_src in ("field_reel", "drive_reel")
-                else ("news" if d_src == "news" else "shorts")
-            )
-            row_editor_lbl = (
-                "🎬 릴스 편집"
-                if row_editor_mode == "reel"
-                else ("📰 뉴스 편집" if row_editor_mode == "news" else "✏️ 숏츠 편집")
-            )
-            action_btns.append(
-                ft.OutlinedButton(
-                    row_editor_lbl,
-                    on_click=lambda _, edit_id=did, em=row_editor_mode: launch_shorts_editor_window(
-                        draft_id=edit_id,
-                        page=page,
-                        editor_mode=em,
-                    ),
-                    height=34,
-                )
-            )
-            if d_status == "scheduled":
-                action_btns.append(ft.OutlinedButton("⏸️ 예약취소", on_click=cancel_sched_fn, height=34))
-            elif d_status != "publishing":
-                action_btns.append(ft.OutlinedButton("🗓️ 순서 예약", on_click=sched_one_fn, height=34))
-            if d_status != "publishing":
-                if d_status == "partial_failed":
-                    action_btns.append(
-                        ft.ElevatedButton(
-                            "🔄 실패 채널만 재시도",
-                            on_click=approve_fn,
-                            bgcolor=ft.Colors.ORANGE_700,
-                            color=ft.Colors.WHITE,
-                            height=34,
-                        )
-                    )
-                else:
-                    action_btns.append(
-                        ft.ElevatedButton(
-                            "🚀 지금 업로드",
-                            on_click=approve_fn,
-                            bgcolor=ft.Colors.TEAL_700,
-                            color=ft.Colors.WHITE,
-                            height=34,
-                        )
-                    )
                 action_btns.append(ft.TextButton("삭제", on_click=dismiss_fn))
+            else:
+                if d_mp4 and os.path.isfile(d_mp4):
+                    action_btns.append(
+                        ft.OutlinedButton(
+                            "▶️ 재생",
+                            on_click=lambda _, p=d_mp4: _open_path_or_notify(p, "초안 영상"),
+                            height=34,
+                        )
+                    )
+                row_editor_mode = (
+                    "reel"
+                    if d_src in ("field_reel", "drive_reel")
+                    else ("news" if d_src == "news" else "shorts")
+                )
+                row_editor_lbl = (
+                    "🎬 릴스 편집"
+                    if row_editor_mode == "reel"
+                    else ("📰 뉴스 편집" if row_editor_mode == "news" else "✏️ 숏츠 편집")
+                )
+                action_btns.append(
+                    ft.OutlinedButton(
+                        row_editor_lbl,
+                        on_click=lambda _, edit_id=did, em=row_editor_mode: launch_shorts_editor_window(
+                            draft_id=edit_id,
+                            page=page,
+                            editor_mode=em,
+                        ),
+                        height=34,
+                    )
+                )
+                if d_status == "scheduled":
+                    action_btns.append(ft.OutlinedButton("⏸️ 예약취소", on_click=cancel_sched_fn, height=34))
+                elif d_status != "publishing":
+                    action_btns.append(ft.OutlinedButton("🗓️ 순서 예약", on_click=sched_one_fn, height=34))
+                if d_status != "publishing":
+                    if d_status == "partial_failed":
+                        action_btns.append(
+                            ft.ElevatedButton(
+                                "🔄 실패 채널만 재시도",
+                                on_click=approve_fn,
+                                bgcolor=ft.Colors.ORANGE_700,
+                                color=ft.Colors.WHITE,
+                                height=34,
+                            )
+                        )
+                    else:
+                        action_btns.append(
+                            ft.ElevatedButton(
+                                "🚀 지금 업로드",
+                                on_click=approve_fn,
+                                bgcolor=ft.Colors.TEAL_700,
+                                color=ft.Colors.WHITE,
+                                height=34,
+                            )
+                        )
+                    action_btns.append(ft.TextButton("삭제", on_click=dismiss_fn))
 
             rows.append(
                 ft.Container(
@@ -3379,7 +3415,9 @@ def build_shorts_studio_tab(
             return
         saved = save_reel_drive_settings(
             enabled=bool(reel_drive_sw.value),
+            auto_schedule=bool(reel_autosched_sw.value),
             auto_delete=bool(reel_autodel_sw.value),
+            max_parts=max(1, min(2, int(reel_drive_parts_dd.value or "1"))),
             platforms=sel_plats,
         )
         if saved.get("enabled") and saved.get("folder"):
@@ -3390,7 +3428,8 @@ def build_shorts_studio_tab(
         p_lbl = "·".join(p_ko.get(p, p) for p in saved.get("platforms", sel_plats))
         _notify(
             f"구글 드라이브 릴스 감시: {'켜짐' if saved['enabled'] else '꺼짐'} · "
-            f"채널 [{p_lbl}] · 완료 시 자동 삭제 {'ON' if saved['auto_delete'] else 'OFF'}",
+            f"자동 업로드 {'ON' if saved.get('auto_schedule') else 'OFF(대기함 확인)'} · "
+            f"채널 [{p_lbl}] · 원본 자동 삭제 {'ON' if saved['auto_delete'] else 'OFF'}",
             ft.Colors.PINK_700,
         )
 
@@ -3417,11 +3456,27 @@ def build_shorts_studio_tab(
             try:
                 res = maybe_process_reel_drive_folder(stability_sec_override=0)
                 _render_draft_queue()
-                if res and res.get("parts_count"):
-                    _notify(
-                        f"📸 구글 드라이브 영상 감지 -> {res['parts_count']}부작 생성 & 유튜브·인스타·페북 시리즈 20분 간격 예약 완료!",
-                        ft.Colors.PINK_700,
-                    )
+                if res and res.get("needs_setup_draft_ids"):
+                    setup_id = str(res["needs_setup_draft_ids"][0] or "")
+                    if setup_id:
+                        state["seen_needs_setup_ids"].add(setup_id)
+                        _notify(
+                            "⚙️ 파일명에 선수·주제 정보가 없어 커스텀 편집창을 엽니다. 선수(청/홍)·줌 설정 후 영상을 만드세요!",
+                            ft.Colors.PINK_700,
+                        )
+                        if run_bg_tasks:
+                            launch_shorts_editor_window(draft_id=setup_id, page=page, editor_mode="reel")
+                elif res and res.get("parts_count"):
+                    if res.get("scheduled"):
+                        _notify(
+                            f"📸 구글 드라이브 영상 감지 -> {res['parts_count']}부작 생성 & 유튜브·인스타·페북 시리즈 20분 간격 예약 완료!",
+                            ft.Colors.PINK_700,
+                        )
+                    else:
+                        _notify(
+                            f"📸 드라이브 영상 편집·미리보기 완료 ({res['parts_count']}부작) — [대기함]에서 ▶️ 재생으로 확인 후 업로드하세요!",
+                            ft.Colors.PINK_700,
+                        )
                 else:
                     _notify("릴스 전용 폴더에 새로 처리할 동영상이 없습니다.", ft.Colors.BLUE_GREY_700)
             except Exception as ex:
@@ -3432,13 +3487,30 @@ def build_shorts_studio_tab(
         threading.Thread(target=_bg, daemon=True).start()
 
     reel_drive_sw = ft.Switch(
-        label="📁 구글 드라이브 릴스 자동 감시 ON (60초마다 확인 · 1~2부 · 20분 간격)",
+        label="📁 구글 드라이브 릴스 자동 감시 ON (60초마다 감지)",
         value=bool(reel_drive_cfg.get("enabled", False)),
         on_change=_on_reel_drive_cfg_change,
     )
+    reel_drive_parts_dd = ft.Dropdown(
+        label="드라이브 기본 편수",
+        value=str(reel_drive_cfg.get("max_parts", 1)) if str(reel_drive_cfg.get("max_parts", 1)) in ("1", "2") else "1",
+        width=175,
+        dense=True,
+        text_size=12,
+        options=[
+            ft.dropdown.Option("1", "🎬 1편 단편 (추천)"),
+            ft.dropdown.Option("2", "🎞️ 1~2부 분할"),
+        ],
+        on_change=_on_reel_drive_cfg_change,
+    )
+    reel_autosched_sw = ft.Switch(
+        label="🚀 편집 후 자동 업로드 예약 (끄면 대기함에서 직접 재생·확인 후 수동 업로드)",
+        value=bool(reel_drive_cfg.get("auto_schedule", False)),
+        on_change=_on_reel_drive_cfg_change,
+    )
     reel_autodel_sw = ft.Switch(
-        label="🗑️ 1·2부 모두 업로드 완료 시 드라이브 원본 자동 삭제",
-        value=bool(reel_drive_cfg.get("auto_delete", True)),
+        label="🗑️ 업로드 완료 시 드라이브 원본 자동 삭제",
+        value=bool(reel_drive_cfg.get("auto_delete", False)),
         on_change=_on_reel_drive_cfg_change,
     )
 
@@ -4067,14 +4139,14 @@ def build_shorts_studio_tab(
                             content=ft.Column(
                                 spacing=4,
                                 controls=[
-                                    ft.Text("📱 사용 방법 (3단계)", size=13, weight=ft.FontWeight.BOLD, color=ft.Colors.PINK_900),
-                                    ft.Text("1. 폰 구글 드라이브 앱 → [내 드라이브 > 릴스자동업로드] 폴더에 영상 업로드", size=12, color=ft.Colors.BLUE_GREY_900),
-                                    ft.Text("2. 프로그램이 60초마다 자동 감지 → 1~2부 릴스 자동 편집 + 유튜브·인스타·페북 20분 간격 자동 예약", size=12, color=ft.Colors.BLUE_GREY_900),
-                                    ft.Text("3. 1·2부 모두 게시 완료되면 구글 드라이브 원본 영상은 자동 삭제 (용량 걱정 0)", size=12, color=ft.Colors.BLUE_GREY_900),
+                                    ft.Text("📱 스마트 파일명 자동 커스텀 & 편집창 자동 열기", size=13, weight=ft.FontWeight.BOLD, color=ft.Colors.PINK_900),
+                                    ft.Text("1. 파일명에 선수·주제를 적으면 자동 맞춤 편집 (예: 여자대학일반부 밴텀급 홍 이예린선수 하이라이트.mp4)", size=12, color=ft.Colors.BLUE_GREY_900),
+                                    ft.Text("2. 파일명에 특정 정보가 없으면(IMG_1234.mp4, 결승.mp4 등) 봇이 추측하지 않고 자동으로 [커스텀 편집창]이 열립니다.", size=12, color=ft.Colors.BLUE_GREY_900),
+                                    ft.Text("3. 기본 1편 단편 제작 · 자동 업로드 OFF(대기함에서 직접 재생·확인 후 수동 업로드)", size=12, color=ft.Colors.BLUE_GREY_900),
                                 ],
                             ),
                         ),
-                        ft.Row(spacing=10, wrap=True, controls=[reel_drive_sw, reel_autodel_sw]),
+                        ft.Row(spacing=10, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[reel_drive_sw, reel_drive_parts_dd, reel_autosched_sw, reel_autodel_sw]),
                         ft.Row(
                             spacing=10,
                             wrap=True,
@@ -4149,7 +4221,7 @@ def build_shorts_studio_tab(
                         ft.Row(
                             spacing=8,
                             wrap=True,
-                            controls=[inline_reel_preset_dd, inline_reel_dur_dd, inline_reel_focus_dd],
+                            controls=[inline_reel_preset_dd, inline_reel_dur_dd, inline_reel_focus_dd, inline_reel_parts_dd],
                         ),
                         ft.Row(
                             spacing=10,
@@ -4718,6 +4790,16 @@ def build_shorts_studio_tab(
         ),
     )
 
+    # Record pre-existing needs_setup IDs at startup so restarting never spams popups
+    try:
+        state["seen_needs_setup_ids"] = {
+            str(d.get("draft_id") or "")
+            for d in load_draft_queue()
+            if d.get("status") == "needs_setup" and d.get("draft_id")
+        }
+    except Exception:
+        state["seen_needs_setup_ids"] = set()
+
     # Initial population
     _refresh_sns_status_badges()
     _refresh_queue_pacing_summary()
@@ -4768,6 +4850,28 @@ def build_shorts_studio_tab(
                     if cur_sigs["queue"] != prev_sigs["queue"]:
                         prev_sigs["queue"] = cur_sigs["queue"]
                         _render_draft_queue()
+                        try:
+                            new_setup = [
+                                str(d.get("draft_id") or "")
+                                for d in load_draft_queue()
+                                if d.get("status") == "needs_setup"
+                                and d.get("draft_id")
+                                and str(d.get("draft_id") or "") not in state["seen_needs_setup_ids"]
+                            ]
+                            if new_setup:
+                                for sid in new_setup:
+                                    state["seen_needs_setup_ids"].add(sid)
+                                _notify(
+                                    "⚙️ 구글 드라이브에 커스텀 설정이 필요한 새 영상이 감지되어 편집창을 엽니다!",
+                                    ft.Colors.PINK_700,
+                                )
+                                launch_shorts_editor_window(
+                                    draft_id=new_setup[0],
+                                    page=pg,
+                                    editor_mode="reel",
+                                )
+                        except Exception:
+                            pass
                     if cur_sigs["history"] != prev_sigs["history"]:
                         prev_sigs["history"] = cur_sigs["history"]
                         _render_upload_history()

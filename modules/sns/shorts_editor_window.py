@@ -192,9 +192,11 @@ _SPEED_FACTOR_OPTIONS = [
 
 _VIDEO_ZOOM_OPTIONS = [
     ("1.0", "1.0x 원본"),
-    ("1.2", "1.2x 약간 확대"),
-    ("1.4", "1.4x 클로즈업"),
-    ("1.6", "1.6x 강확대"),
+    ("1.3", "1.3x 살짝 확대"),
+    ("1.6", "1.6x 클로즈업"),
+    ("1.8", "1.8x 대회 추천"),
+    ("2.0", "2.0x 강확대"),
+    ("2.3", "2.3x 근접"),
 ]
 
 _MOTION_OPTIONS = [
@@ -658,7 +660,12 @@ def build_shorts_editor_view(
                 session_items.append(
                     {
                         "draft_id": str(d.get("draft_id") or ""),
+                        "status": str(d.get("status") or "pending_approval"),
+                        "needs_custom_setup": bool(d.get("needs_custom_setup", False) or d.get("status") == "needs_setup"),
                         "source_type": str(d.get("source_type") or "blog"),
+                        "source_media_paths": list(d.get("source_media_paths") or []),
+                        "custom_focus_athlete": str(d.get("custom_focus_athlete") or ""),
+                        "parsed_filename_meta": dict(d.get("parsed_filename_meta") or {}),
                         "preferred_platforms": list(d.get("preferred_platforms") or []),
                         "scheduled_platforms": list(d.get("scheduled_platforms") or []),
                         "output_mp4": str(d.get("output_mp4") or ""),
@@ -705,7 +712,7 @@ def build_shorts_editor_view(
         raw_pending = [
             d
             for d in load_draft_queue(queue_path=queue_path)
-            if d.get("status") in ("pending_approval", "scheduled", "failed", "partial_failed")
+            if d.get("status") in ("needs_setup", "pending_approval", "scheduled", "failed", "partial_failed")
         ]
         if forced_mode == "reel":
             pending = [d for d in raw_pending if str(d.get("source_type") or "").strip().lower() in ("field_reel", "drive_reel")]
@@ -726,7 +733,12 @@ def build_shorts_editor_view(
                 session_items.append(
                     {
                         "draft_id": str(d.get("draft_id") or ""),
+                        "status": str(d.get("status") or "pending_approval"),
+                        "needs_custom_setup": bool(d.get("needs_custom_setup", False) or d.get("status") == "needs_setup"),
                         "source_type": str(d.get("source_type") or "blog"),
+                        "source_media_paths": list(d.get("source_media_paths") or []),
+                        "custom_focus_athlete": str(d.get("custom_focus_athlete") or ""),
+                        "parsed_filename_meta": dict(d.get("parsed_filename_meta") or {}),
                         "preferred_platforms": list(d.get("preferred_platforms") or []),
                         "scheduled_platforms": list(d.get("scheduled_platforms") or []),
                         "output_mp4": str(d.get("output_mp4") or ""),
@@ -852,6 +864,82 @@ def build_shorts_editor_view(
         bgcolor=ft.Colors.RED_50,
         border=ft.border.all(1, ft.Colors.RED_200),
         content=news_fact_banner_text,
+    )
+
+    reel_custom_banner_text = ft.Text(
+        "🎯 선수(청/홍)·제목·줌을 지정하고 [✨ AI 자동 구성 & 영상 만들기]를 누르면 맞춤 하이라이트가 완성됩니다.",
+        size=12,
+        weight=ft.FontWeight.W_600,
+        color=ft.Colors.PINK_900,
+    )
+    reel_custom_memo_field = ft.TextField(
+        label="제목 / 선수·부별 메모 (예: 여자대학일반부 밴텀급 홍 이예린 하이라이트)",
+        text_size=12,
+        dense=True,
+    )
+    reel_custom_focus_dd = ft.Dropdown(
+        label="주인공 선수",
+        value="",
+        width=165,
+        dense=True,
+        text_size=12,
+        options=[
+            ft.dropdown.Option("", "🎯 자동 (균형)"),
+            ft.dropdown.Option("blue", "🔵 청선수 집중"),
+            ft.dropdown.Option("red", "🔴 홍선수 집중"),
+        ],
+    )
+    reel_custom_zoom_dd = ft.Dropdown(
+        label="화면 확대(줌)",
+        value="0",
+        width=175,
+        dense=True,
+        text_size=12,
+        options=[
+            ft.dropdown.Option("0", "🔍 자동 스마트 줌 (추천)"),
+            ft.dropdown.Option("1.6", "1.6x 클로즈업"),
+            ft.dropdown.Option("1.8", "1.8x 대회 추천"),
+            ft.dropdown.Option("2.0", "2.0x 강확대"),
+            ft.dropdown.Option("1.0", "1.0x 원본 그대로"),
+        ],
+    )
+    reel_custom_parts_dd = ft.Dropdown(
+        label="제작 편수",
+        value="1",
+        width=155,
+        dense=True,
+        text_size=12,
+        options=[
+            ft.dropdown.Option("1", "🎬 1편 단편 (추천)"),
+            ft.dropdown.Option("2", "🎞️ 1~2부 분할"),
+        ],
+    )
+    btn_reel_ai_rebuild = ft.ElevatedButton(
+        text="✨ 이 설정으로 AI 하이라이트 자동 구성 & 영상 만들기",
+        icon=ft.Icons.AUTO_AWESOME,
+        bgcolor=ft.Colors.PINK_700,
+        color=ft.Colors.WHITE,
+        height=40,
+    )
+    reel_custom_setup_panel = ft.Container(
+        visible=False,
+        padding=12,
+        border_radius=10,
+        bgcolor=ft.Colors.AMBER_50,
+        border=ft.border.all(1.5, ft.Colors.PINK_300),
+        content=ft.Column(
+            spacing=8,
+            controls=[
+                reel_custom_banner_text,
+                reel_custom_memo_field,
+                ft.Row(
+                    spacing=8,
+                    wrap=True,
+                    controls=[reel_custom_focus_dd, reel_custom_zoom_dd, reel_custom_parts_dd],
+                ),
+                btn_reel_ai_rebuild,
+            ],
+        ),
     )
 
     hook_field = ft.TextField(label="상단 고정 훅 문구", text_size=13, expand=True)
@@ -1156,6 +1244,17 @@ def build_shorts_editor_view(
             sample_t = float(first_vid_scene.start_sec or 0.0) + min(0.5, float(first_vid_scene.duration or 2.0) * 0.3)
             vid_pil = _extract_video_frame_pil(first_vid_scene.media_path, sec=sample_t)
             if vid_pil is not None:
+                z_prev = float(getattr(first_vid_scene, "video_zoom", 1.0) or 1.0)
+                if mode == "reel" and z_prev > 1.02:
+                    vw, vh = vid_pil.size
+                    if vw >= 120 and vh >= 120:
+                        fx_p = max(0.05, min(0.95, float(getattr(first_vid_scene, "video_focus_x", 0.5) or 0.5)))
+                        fy_p = max(0.05, min(0.95, float(getattr(first_vid_scene, "video_focus_y", 0.5) or 0.5)))
+                        ch_p = max(64, int(round(vh / z_prev)))
+                        cw_p = max(64, min(vw, int(round(ch_p * (1.02 if z_prev >= 1.60 else 1.16)))))
+                        cx0_p = max(0, min(vw - cw_p, int(round(fx_p * vw - cw_p * 0.5))))
+                        cy0_p = max(0, min(vh - ch_p, int(round(fy_p * vh - ch_p * 0.5))))
+                        vid_pil = vid_pil.crop((cx0_p, cy0_p, cx0_p + cw_p, cy0_p + ch_p))
                 tmp_frame_path = os.path.join(_get_temp_dir(), "editor_video_cover_frame.jpg")
                 try:
                     vid_pil.convert("RGB").save(tmp_frame_path, format="JPEG", quality=88)
@@ -1228,6 +1327,7 @@ def build_shorts_editor_view(
         btn_schedule_top.disabled = is_busy
         btn_schedule_draft.disabled = is_busy
         btn_compress.disabled = is_busy
+        btn_reel_ai_rebuild.disabled = is_busy
         target_dur_dd.disabled = is_busy
         btn_open_dir.disabled = False
         for sw_btn in ep_switcher_row.controls:
@@ -1403,7 +1503,7 @@ def build_shorts_editor_view(
 
                 def _zoom_ch(e) -> None:
                     try:
-                        sc_obj.video_zoom = max(1.0, min(2.0, float(e.control.value)))
+                        sc_obj.video_zoom = max(1.0, min(2.5, float(e.control.value)))
                         _current_item()["dirty_since_render"] = True
                         _refresh_script_preview()
                         _safe_page_update(page)
@@ -1856,6 +1956,18 @@ def build_shorts_editor_view(
                 voice_dd.visible = False
                 reel_preset_dd.visible = True
                 color_grade_dd.visible = True
+                reel_custom_setup_panel.visible = True
+                is_needs_setup = bool(item.get("needs_custom_setup") or item.get("status") == "needs_setup")
+                reel_custom_setup_panel.bgcolor = ft.Colors.AMBER_50 if is_needs_setup else ft.Colors.PINK_50
+                reel_custom_banner_text.value = (
+                    "⚙️ 드라이브에 새 영상이 들어왔습니다! 선수(청/홍)·제목·줌 설정 후 [✨ AI 자동 구성 & 영상 만들기]를 눌러주세요."
+                    if is_needs_setup
+                    else "🎯 선수(청/홍)·제목·줌·편수를 바꿔 [✨ AI 하이라이트 다시 구성 & 영상 만들기]를 실행할 수 있습니다."
+                )
+                p_meta = item.get("parsed_filename_meta") if isinstance(item.get("parsed_filename_meta"), dict) else {}
+                reel_custom_memo_field.value = str(p_meta.get("raw_hint") or sb.title or "").strip()
+                saved_f = str(item.get("custom_focus_athlete") or p_meta.get("focus_athlete") or "").strip().lower()
+                reel_custom_focus_dd.value = saved_f if saved_f in ("blue", "red") else ""
                 cta_field.visible = False
                 pacing_compress_row.visible = False
                 ticker_row.visible = False
@@ -1883,6 +1995,7 @@ def build_shorts_editor_view(
                 voice_dd.visible = True
                 reel_preset_dd.visible = False
                 color_grade_dd.visible = False
+                reel_custom_setup_panel.visible = False
                 cta_field.visible = False
                 pacing_compress_row.visible = True
                 ticker_row.visible = True
@@ -1924,6 +2037,7 @@ def build_shorts_editor_view(
                 voice_dd.visible = True
                 reel_preset_dd.visible = False
                 color_grade_dd.visible = False
+                reel_custom_setup_panel.visible = False
                 cta_field.visible = True
                 pacing_compress_row.visible = True
                 ticker_row.visible = True
@@ -2546,6 +2660,178 @@ def build_shorts_editor_view(
         raw_t = float(target_dur_dd.value or 0.0)
         _run_compress(raw_t, save_as_new_if_missing=False, reason_prefix="")
 
+    def _on_reel_custom_rebuild(_e=None) -> None:
+        if state.get("busy"):
+            return
+        item = _current_item()
+        sb = _sync_fields_to_sb()
+        src_vids: List[str] = []
+        for p in list(item.get("source_media_paths") or []):
+            if p and os.path.isfile(str(p)) and str(p) not in src_vids:
+                src_vids.append(str(p))
+        if not src_vids:
+            for sc in sb.ordered_scenes():
+                if sc.media_type == "video" and sc.media_path and os.path.isfile(sc.media_path) and sc.media_path not in src_vids:
+                    src_vids.append(sc.media_path)
+        if not src_vids:
+            _notify(page, "먼저 [➕ 영상 컷 추가]로 원본 동영상을 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
+            return
+
+        memo_val = (reel_custom_memo_field.value or "").strip() or (title_field.value or "").strip()
+        focus_val = str(reel_custom_focus_dd.value or "").strip().lower()
+        try:
+            zoom_ovr = float(reel_custom_zoom_dd.value or "0")
+        except (TypeError, ValueError):
+            zoom_ovr = 0.0
+        try:
+            parts_val = max(1, min(2, int(reel_custom_parts_dd.value or "1")))
+        except (TypeError, ValueError):
+            parts_val = 1
+        preset_val = str(reel_preset_dd.value or "auto")
+        sel_plats: List[str] = []
+        if cb_yt.value:
+            sel_plats.append("youtube")
+        if cb_ig.value:
+            sel_plats.append("instagram")
+        if cb_fb.value:
+            sel_plats.append("facebook")
+        if not sel_plats:
+            sel_plats = ["youtube", "instagram", "facebook"]
+
+        state["busy"] = True
+        target_idx = state["active_idx"]
+        _refresh_output_buttons()
+        progress_bar.visible = True
+        progress_bar.value = None
+        status_text.value = "✨ 커스텀 설정으로 AI 하이라이트 분석 & 영상 렌더링 중..."
+        status_text.color = ft.Colors.PINK_800
+        _safe_page_update(page)
+
+        def _bg_rebuild() -> None:
+            try:
+                from modules.sns.reel_editor import plan_field_reel_series
+
+                sbs = plan_field_reel_series(
+                    media_paths=src_vids,
+                    memo=memo_val,
+                    preset=preset_val,
+                    target_duration_sec=28.0,
+                    bgm_path=str(sb.bgm_path or "auto") or "auto",
+                    use_ai=True,
+                    use_vision=True,
+                    max_parts=parts_val,
+                    include_finish_snapshot=True,
+                    focus_athlete=focus_val,
+                    show_score_popups=False,
+                    default_zoom_override=zoom_ovr,
+                    title_override=memo_val[:48] if memo_val else "",
+                )
+                first_sb = sbs[0]
+                item["sb"] = first_sb
+                item["needs_custom_setup"] = False
+                item["status"] = "pending_approval"
+                item["custom_focus_athlete"] = focus_val
+                item["preferred_platforms"] = list(sel_plats)
+                item["source_media_paths"] = list(src_vids)
+
+                did = str(item.get("draft_id") or "").strip()
+                outputs_dir = _get_outputs_dir()
+                out_path = os.path.join(
+                    outputs_dir,
+                    build_readable_output_filename(first_sb, draft_id=did) if did else build_readable_output_filename(first_sb),
+                )
+
+                def _cb_rb(step: int, total: int, msg: str) -> None:
+                    progress_bar.value = step / float(max(1, total))
+                    status_text.value = f"[{step}/{total}] {msg}"
+                    _safe_page_update(page)
+
+                render_sb = ShortsStoryboard.from_dict(first_sb.to_dict())
+                rendered = render_storyboard(render_sb, out_path, on_progress=_cb_rb)
+                thumb_cand = f"{os.path.splitext(rendered)[0]}_thumb.jpg"
+                thumb_p = thumb_cand if os.path.isfile(thumb_cand) else ""
+                item["output_mp4"] = rendered
+                item["thumbnail_path"] = thumb_p
+                item["rendered_bgm_path"] = str(render_sb.bgm_path or "").strip()
+                item["dirty_since_render"] = False
+
+                if did:
+                    update_draft_storyboard(
+                        did,
+                        first_sb,
+                        output_mp4=rendered,
+                        thumbnail_path=thumb_p,
+                        clear_stale_mp4=False,
+                        queue_path=queue_path,
+                        rendered_bgm_path=item["rendered_bgm_path"],
+                        status="pending_approval",
+                        extra_updates={
+                            "needs_custom_setup": False,
+                            "custom_focus_athlete": focus_val,
+                            "preferred_platforms": list(sel_plats),
+                            "source_media_paths": list(src_vids),
+                        },
+                    )
+                else:
+                    saved = enqueue_shorts_draft(
+                        first_sb,
+                        source_type="field_reel",
+                        output_mp4=rendered,
+                        thumbnail_path=thumb_p,
+                        queue_path=queue_path,
+                        extra_fields={
+                            "preferred_platforms": list(sel_plats),
+                            "source_media_paths": list(src_vids),
+                            "custom_focus_athlete": focus_val,
+                        },
+                    )
+                    item["draft_id"] = str(saved.get("draft_id") or "")
+
+                # Append Part 2 if user chose 2-part split
+                for extra_sb in sbs[1:]:
+                    extra_entry = enqueue_shorts_draft(
+                        extra_sb,
+                        source_type=str(item.get("source_type") or "field_reel"),
+                        queue_path=queue_path,
+                        extra_fields={
+                            "preferred_platforms": list(sel_plats),
+                            "source_media_paths": list(src_vids),
+                            "custom_focus_athlete": focus_val,
+                        },
+                    )
+                    state["items"].append(
+                        {
+                            "draft_id": str(extra_entry.get("draft_id") or ""),
+                            "status": "pending_approval",
+                            "needs_custom_setup": False,
+                            "source_type": str(extra_entry.get("source_type") or "field_reel"),
+                            "source_media_paths": list(src_vids),
+                            "custom_focus_athlete": focus_val,
+                            "preferred_platforms": list(sel_plats),
+                            "scheduled_platforms": [],
+                            "output_mp4": "",
+                            "thumbnail_path": "",
+                            "sb": extra_sb,
+                        }
+                    )
+
+                if state["active_idx"] == target_idx:
+                    _load_active_episode_into_ui()
+                status_text.value = f"✅ 커스텀 하이라이트 완성 ({len(sbs)}편) — [완성 영상 바로 재생]으로 확인하세요!"
+                status_text.color = ft.Colors.GREEN_800
+                _notify(page, f"📸 커스텀 릴스 완성! ({os.path.basename(rendered)})", ft.Colors.GREEN_700)
+            except Exception as ex:
+                status_text.value = f"❌ 커스텀 구성 실패: {ex}"
+                status_text.color = ft.Colors.RED_700
+                _notify(page, f"커스텀 구성 오류: {ex}", ft.Colors.RED_700)
+            finally:
+                state["busy"] = False
+                progress_bar.visible = False
+                _refresh_output_buttons()
+                _safe_page_update(page)
+
+        threading.Thread(target=_bg_rebuild, daemon=True).start()
+
     theme_dd.on_change = _on_theme_change
     reel_preset_dd.on_change = _on_pacing_option_change
     color_grade_dd.on_change = _on_pacing_option_change
@@ -2553,6 +2839,7 @@ def build_shorts_editor_view(
     speed_dd.on_change = _on_pacing_option_change
     dynamic_cut_sw.on_change = _on_pacing_option_change
     btn_compress.on_click = _on_compress_click
+    btn_reel_ai_rebuild.on_click = _on_reel_custom_rebuild
 
     btn_save.on_click = _on_save_click
     btn_render.on_click = _on_render_click
@@ -2681,6 +2968,7 @@ def build_shorts_editor_view(
                     spacing=8,
                     controls=[
                         settings_title_text,
+                        reel_custom_setup_panel,
                         news_fact_banner,
                         ft.Row([hook_field, title_field], spacing=8),
                         ft.Row([thumb_field, cta_field], spacing=8),

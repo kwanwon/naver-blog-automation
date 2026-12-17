@@ -478,52 +478,123 @@ def estimate_athlete_focus_box(
             if w < 120 or h < 120:
                 return default_out
 
-            # Central mat ROI avoids upper-left scoreboard and top banners
-            y0, y1 = int(h * 0.38), int(h * 0.82)
-            x0, x1 = int(w * 0.20), int(w * 0.88)
-            hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+            # Mat torso/headgear ROI avoids top bleachers, LED banners, and lower floor edges
+            y0, y1 = int(h * 0.44), int(h * 0.76)
+            x0, x1 = int(w * 0.18), int(w * 0.82)
+            roi = frame[y0:y1, x0:x1]
+            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
 
-            b_mask = cv2.inRange(hsv, (108, 125, 40), (132, 255, 195))
-            r_mask = cv2.bitwise_or(
-                cv2.inRange(hsv, (0, 140, 80), (10, 255, 255)),
-                cv2.inRange(hsv, (170, 140, 80), (180, 255, 255)),
+            # Build human-sized white dobok mask (explicitly stripping huge white LED walls)
+            w_raw = cv2.inRange(hsv, (0, 0, 165), (180, 58, 255))
+            num_w, lbl_w, stats_w, _ = cv2.connectedComponentsWithStats(w_raw, connectivity=8)
+            dobok_mask = np.zeros_like(w_raw)
+            for wi in range(1, num_w):
+                wbw = int(stats_w[wi, cv2.CC_STAT_WIDTH])
+                wbh = int(stats_w[wi, cv2.CC_STAT_HEIGHT])
+                warea = int(stats_w[wi, cv2.CC_STAT_AREA])
+                if wbw > int(w * 0.24) or warea < max(40, int((w * h) * 0.00012)):
+                    continue
+                if wbh < max(12, int(h * 0.025)) or wbh > int(h * 0.45):
+                    continue
+                dobok_mask[lbl_w == wi] = 255
+
+            # Deep royal blue & pure vivid red protector masks (reject pastel blue mat & orange mat)
+            b_strict = cv2.inRange(hsv, (108, 135, 35), (134, 255, 225))
+            r_strict = cv2.bitwise_or(
+                cv2.inRange(hsv, (0, 155, 75), (6, 255, 255)),
+                cv2.inRange(hsv, (170, 155, 75), (180, 255, 255)),
             )
 
-            def _largest_cluster(mask: Any) -> Optional[Tuple[float, float, float]]:
-                num_lbl, _, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
-                best_area = 0
-                best_idx = -1
-                max_blob_w = int((x1 - x0) * 0.55)
-                for li in range(1, num_lbl):
-                    if int(stats[li, cv2.CC_STAT_WIDTH]) > max_blob_w:
+            def _dobok_anchored_fighter(pmask: Any) -> Optional[Tuple[float, float, float]]:
+                m = cv2.morphologyEx(pmask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+                m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 17)))
+                num_l, _, stats_l, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+                best_pt: Optional[Tuple[float, float, float]] = None
+                best_sc = 0.0
+                for li in range(1, num_l):
+                    lx = int(stats_l[li, cv2.CC_STAT_LEFT])
+                    ty = int(stats_l[li, cv2.CC_STAT_TOP])
+                    bw = int(stats_l[li, cv2.CC_STAT_WIDTH])
+                    bh = int(stats_l[li, cv2.CC_STAT_HEIGHT])
+                    if bw > int(w * 0.14) or bh > int(h * 0.28) or (bw / float(max(1, bh))) > 2.0:
                         continue
-                    area = int(stats[li, cv2.CC_STAT_AREA])
-                    if area > best_area:
-                        best_area = area
-                        best_idx = li
-                if best_idx < 0 or best_area < max(40, int((w * h) * 0.00015)):
-                    return None
-                cx = (float(cents[best_idx][0]) + x0) / float(w)
-                top_y = (float(stats[best_idx, cv2.CC_STAT_TOP]) + y0) / float(h)
-                cy = (float(cents[best_idx][1]) + y0) / float(h)
-                return cx, top_y, cy
+                    pix = int(np.count_nonzero(pmask[ty : ty + bh, lx : lx + bw]))
+                    if pix < max(30, int((w * h) * 0.00002)):
+                        continue
+                    wy0 = max(0, ty)
+                    wy1 = min(dobok_mask.shape[0], ty + int(bh * 2.2))
+                    wx0 = max(0, lx - int(bw * 0.5))
+                    wx1 = min(dobok_mask.shape[1], lx + int(bw * 1.5))
+                    wpix = int(np.count_nonzero(dobok_mask[wy0:wy1, wx0:wx1]))
+                    if wpix < max(80, int((w * h) * 0.00005)):
+                        continue
+                    cx_n = (lx + bw * 0.5 + x0) / float(w)
+                    top_n = (ty + y0) / float(h)
+                    cy_n = (ty + bh * 0.80 + y0) / float(h)
+                    cbias = max(0.35, 1.0 - abs(cx_n - 0.48) * 1.0)
+                    sc = (pix + 0.25 * wpix) * cbias
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_pt = (cx_n, top_n, cy_n)
+                return best_pt
 
-            b_pt = _largest_cluster(b_mask)
-            r_pt = _largest_cluster(r_mask)
+            b_pt = _dobok_anchored_fighter(b_strict)
+            r_pt = _dobok_anchored_fighter(r_strict)
+
+            # Fallback to simple HSV clustering for low-res / synthetic frames without dobok detail
             if not b_pt and not r_pt:
-                return default_out
+                fb_y0, fb_y1 = int(h * 0.38), int(h * 0.82)
+                fb_x0, fb_x1 = int(w * 0.20), int(w * 0.88)
+                fb_hsv = cv2.cvtColor(frame[fb_y0:fb_y1, fb_x0:fb_x1], cv2.COLOR_BGR2HSV)
+                b_mask = cv2.inRange(fb_hsv, (108, 125, 40), (132, 255, 195))
+                r_mask = cv2.bitwise_or(
+                    cv2.inRange(fb_hsv, (0, 140, 80), (10, 255, 255)),
+                    cv2.inRange(fb_hsv, (170, 140, 80), (180, 255, 255)),
+                )
+
+                def _largest_cluster(mask: Any) -> Optional[Tuple[float, float, float]]:
+                    num_lbl, _, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
+                    best_area = 0
+                    best_idx = -1
+                    max_blob_w = int((fb_x1 - fb_x0) * 0.55)
+                    for li in range(1, num_lbl):
+                        if int(stats[li, cv2.CC_STAT_WIDTH]) > max_blob_w:
+                            continue
+                        area = int(stats[li, cv2.CC_STAT_AREA])
+                        if area > best_area:
+                            best_area = area
+                            best_idx = li
+                    if best_idx < 0 or best_area < max(40, int((w * h) * 0.00015)):
+                        return None
+                    cx = (float(cents[best_idx][0]) + fb_x0) / float(w)
+                    top_y = (float(stats[best_idx, cv2.CC_STAT_TOP]) + fb_y0) / float(h)
+                    cy = (float(cents[best_idx][1]) + fb_y0) / float(h)
+                    return cx, top_y, cy
+
+                b_pt = _largest_cluster(b_mask)
+                r_pt = _largest_cluster(r_mask)
+                if not b_pt and not r_pt:
+                    return default_out
+
+            # Quality-safe adaptive zoom ceiling by source height (1080p up to 2.05x, 720p up to 1.65x)
+            if h >= 1000:
+                z_close, z_mid, z_wide, z_single = 1.98, 1.82, 1.65, 1.85
+            elif h >= 680:
+                z_close, z_mid, z_wide, z_single = 1.65, 1.55, 1.42, 1.58
+            else:
+                z_close, z_mid, z_wide, z_single = 1.62, 1.46, 1.28, 1.50
 
             if b_pt and r_pt:
                 mid_x = max(0.22, min(0.78, (b_pt[0] + r_pt[0]) * 0.5))
-                mid_y = max(0.38, min(0.68, (b_pt[2] + r_pt[2]) * 0.5))
+                mid_y = max(0.42, min(0.68, (b_pt[2] + r_pt[2]) * 0.5))
                 dist_x = abs(b_pt[0] - r_pt[0])
-                zoom = 1.62 if dist_x < 0.16 else (1.46 if dist_x < 0.28 else 1.28)
+                zoom = z_close if dist_x < 0.16 else (z_mid if dist_x < 0.28 else z_wide)
             else:
                 only = b_pt or r_pt
                 assert only is not None
                 mid_x = max(0.22, min(0.78, only[0]))
-                mid_y = max(0.38, min(0.68, only[2]))
-                zoom = 1.50
+                mid_y = max(0.42, min(0.68, only[2]))
+                zoom = z_single
 
             side_norm = str(focus_athlete or "blue").strip().lower()
             target_pt = b_pt if (side_norm != "red" and b_pt) else (r_pt or b_pt)
@@ -2082,6 +2153,9 @@ def build_field_reel_storyboard(
     finish_time_hint: Optional[float] = None,
     event_category: str = "",
     focus_athlete: str = "",
+    show_score_popups: bool = True,
+    default_zoom_override: float = 0.0,
+    title_override: str = "",
 ) -> ShortsStoryboard:
     """Build a pro-grade Instagram/Facebook Field Reel storyboard with Native Video Director & finish snapshot."""
     detected_category = event_category if event_category in REEL_EVENT_CATEGORIES else ""
@@ -2278,13 +2352,22 @@ def build_field_reel_storyboard(
         if is_opponent_cut and pts_val == 1 and pop_txt.strip() == "+1점":
             pop_txt = ""
 
-        if (
+        # Auto-compute smart zoom on wide tournament shots (even when focus_athlete is auto) & optional score popup
+        zoom_ovr = float(default_zoom_override or 0.0)
+        is_landscape_vid = False
+        if cut["media_type"] == "video" and os.path.isfile(str(cut["media_path"])):
+            try:
+                is_landscape_vid = not bool(probe_media(str(cut["media_path"])).get("is_portrait"))
+            except Exception:
+                is_landscape_vid = False
+        should_auto_track = (
             cut["media_type"] == "video"
             and is_tournament_blur
-            and norm_focus_ath in ("blue", "red")
             and v_zoom <= 1.01
             and not eff_reverse
-        ):
+            and (norm_focus_ath in ("blue", "red") or is_landscape_vid or zoom_ovr > 1.02)
+        )
+        if should_auto_track:
             cut_st_f = float(cut.get("start_sec") or 0.0)
             cut_dur_f = float(cut.get("duration") or 2.0)
             mid_t = cut_st_f + cut_dur_f * 0.45
@@ -2297,12 +2380,20 @@ def build_field_reel_storyboard(
                         sample_t = imp_t_val
                 except (TypeError, ValueError):
                     pass
-            eff_side = scorer_val if scorer_val in ("blue", "red") else norm_focus_ath
+            eff_side = scorer_val if scorer_val in ("blue", "red") else (norm_focus_ath if norm_focus_ath in ("blue", "red") else "blue")
             fbox = estimate_athlete_focus_box(str(cut["media_path"]), sample_t, focus_athlete=eff_side)
-            v_zoom = fbox["zoom"]
+            if zoom_ovr >= 1.0:
+                v_zoom = round(max(1.0, min(2.45, zoom_ovr)), 2)
+            else:
+                v_zoom = fbox["zoom"]
             v_fx = fbox["focus_x"]
             v_fy = fbox["focus_y"]
-            allow_auto_popup = (pts_val in (1, 2)) and (not is_opponent_cut or pts_val >= 2)
+            allow_auto_popup = (
+                bool(show_score_popups)
+                and norm_focus_ath in ("blue", "red")
+                and (pts_val in (1, 2))
+                and (not is_opponent_cut or pts_val >= 2)
+            )
             if not pop_txt and allow_auto_popup:
                 pop_txt = f"+{pts_val}점"
                 pop_x = fbox["popup_x"]
@@ -2324,6 +2415,8 @@ def build_field_reel_storyboard(
                     else round(min(0.85, max(0.25, cut_dur * 0.30)), 2)
                 )
                 pop_side = eff_side
+        elif cut["media_type"] == "video" and zoom_ovr >= 1.0 and v_zoom <= 1.01:
+            v_zoom = round(max(1.0, min(2.45, zoom_ovr)), 2)
 
         scenes.append(
             SceneItem(
@@ -2351,7 +2444,7 @@ def build_field_reel_storyboard(
             )
         )
 
-        # Auto-insert zoomed Slow Impact -> Slow Rewind -> Re-Impact ONLY for our focus athlete (never opponent, never duplicate popup on rewind/replay)
+        # Auto-insert zoomed Slow Impact -> Slow Rewind -> Re-Impact ONLY for our focus athlete (anchored on impact_sec, no clutter badges)
         is_hero_cut = not is_opponent_cut
         if (
             not inserted_replay
@@ -2363,15 +2456,25 @@ def build_field_reel_storyboard(
             and float(cut.get("duration") or 0.0) >= 1.6
         ):
             inserted_replay = True
-            rep_start = float(cut.get("start_sec") or 0.0) + 0.25
-            zoom_close = round(min(3.20, max(2.20, v_zoom + 0.70)), 2)
+            cut_st_r = float(cut.get("start_sec") or 0.0)
+            cut_dur_r = float(cut.get("duration") or 2.0)
+            rep_start = cut_st_r + min(1.0, cut_dur_r * 0.30)
+            raw_imp_r = cut.get("impact_sec")
+            if raw_imp_r is not None and raw_imp_r != "":
+                try:
+                    imp_r_val = float(raw_imp_r)
+                    if cut_st_r <= imp_r_val <= cut_st_r + cut_dur_r:
+                        rep_start = round(max(cut_st_r, imp_r_val - 0.50), 2)
+                except (TypeError, ValueError):
+                    pass
+            zoom_close = round(min(2.45, max(2.20, v_zoom + 0.35)), 2)
             scenes.append(
                 SceneItem(
                     media_path=str(cut["media_path"]),
                     media_type="video",
                     duration=1.70,
                     start_sec=rep_start,
-                    caption=cap_txt or "결정적 상단 타격 확대 슬로우",
+                    caption=cap_txt or "결정적 상단 타격",
                     narration="",
                     motion="none",
                     keep_original_audio=True,
@@ -2381,7 +2484,7 @@ def build_field_reel_storyboard(
                     video_zoom=zoom_close,
                     video_focus_x=v_fx,
                     video_focus_y=v_fy,
-                    replay_badge="SLOW ZOOM · 0.38x",
+                    replay_badge="",
                 )
             )
             scenes.append(
@@ -2397,10 +2500,10 @@ def build_field_reel_storyboard(
                     order=len(scenes),
                     speed_factor=0.48,
                     reverse=True,
-                    video_zoom=min(3.30, round(zoom_close + 0.05, 2)),
+                    video_zoom=min(2.48, round(zoom_close + 0.03, 2)),
                     video_focus_x=v_fx,
                     video_focus_y=v_fy,
-                    replay_badge="SLOW REWIND · 느리게 되감기",
+                    replay_badge="",
                 )
             )
             scenes.append(
@@ -2409,7 +2512,7 @@ def build_field_reel_storyboard(
                     media_type="video",
                     duration=2.50,
                     start_sec=rep_start,
-                    caption=cap_txt or "결정적 상단 타격 확대 재확인",
+                    caption="",
                     narration="",
                     motion="none",
                     keep_original_audio=True,
@@ -2419,7 +2522,7 @@ def build_field_reel_storyboard(
                     video_zoom=zoom_close,
                     video_focus_x=v_fx,
                     video_focus_y=v_fy,
-                    replay_badge="RE-IMPACT · 0.40x",
+                    replay_badge="",
                 )
             )
 
@@ -2435,6 +2538,15 @@ def build_field_reel_storyboard(
             lc_dur = max(1.0, float(last_video_cut.get("duration") or 2.2))
             snap_w_st = lc_st
             snap_w_en = lc_st + lc_dur
+        snap_zoom = 1.0
+        snap_fx = 0.5
+        snap_fy = 0.5
+        for prev_sc in reversed(scenes):
+            if prev_sc.media_type == "video" and float(prev_sc.video_zoom or 1.0) > 1.05:
+                snap_zoom = min(1.85, float(prev_sc.video_zoom))
+                snap_fx = float(prev_sc.video_focus_x or 0.5)
+                snap_fy = float(prev_sc.video_focus_y or 0.5)
+                break
         snap_scene = _build_finish_snapshot_scene(
             source_video_path=last_video_path,
             closing_text=str(copy_info["ending_text"]),
@@ -2444,6 +2556,9 @@ def build_field_reel_storyboard(
             window_end=snap_w_en,
             order=len(scenes),
             blur_referee_faces=is_tournament_blur,
+            crop_zoom=snap_zoom,
+            crop_focus_x=snap_fx,
+            crop_focus_y=snap_fy,
         )
         if snap_scene is not None:
             scenes.append(snap_scene)
@@ -2464,7 +2579,8 @@ def build_field_reel_storyboard(
     )
 
     clean_series = sanitize_reel_copy(series_name, strip_emoji=True)
-    base_title = str(copy_info["title"])
+    clean_title_ovr = sanitize_reel_copy(title_override, strip_emoji=True)
+    base_title = clean_title_ovr or str(copy_info["title"])
     if total_episodes > 1 and episode_number > 0:
         eff_series = clean_series or base_title
         eff_title = f"{eff_series} {episode_number}부"
@@ -2506,6 +2622,9 @@ def plan_field_reel_series(
     max_parts: int = 2,
     include_finish_snapshot: bool = True,
     focus_athlete: str = "",
+    show_score_popups: bool = True,
+    default_zoom_override: float = 0.0,
+    title_override: str = "",
 ) -> List[ShortsStoryboard]:
     """Automatically split long video drops into 1 or 2 punchy (<30s) chronological Reel episodes."""
     resolved = expand_media_inputs(list(media_paths or []))
@@ -2538,6 +2657,9 @@ def plan_field_reel_series(
                 use_vision=use_vision,
                 include_finish_snapshot=include_finish_snapshot,
                 focus_athlete=focus_athlete,
+                show_score_popups=show_score_popups,
+                default_zoom_override=default_zoom_override,
+                title_override=title_override,
             )
         ]
 
@@ -2759,6 +2881,9 @@ def plan_field_reel_series(
                 finish_time_hint=finish_hint,
                 event_category=shared_category,
                 focus_athlete=focus_athlete,
+                show_score_popups=show_score_popups,
+                default_zoom_override=default_zoom_override,
+                title_override=title_override,
             )
             if not shared_series_name:
                 shared_series_name = sb.series_name or sb.title
@@ -2788,6 +2913,9 @@ def plan_field_reel_series(
                 episode_number=ep_num,
                 total_episodes=eff_parts,
                 focus_athlete=focus_athlete,
+                show_score_popups=show_score_popups,
+                default_zoom_override=default_zoom_override,
+                title_override=title_override,
             )
             if not shared_series_name:
                 shared_series_name = sb.series_name or sb.title

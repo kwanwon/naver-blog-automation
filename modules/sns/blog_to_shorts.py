@@ -821,12 +821,13 @@ def enqueue_shorts_draft(
     thumbnail_path: str = "",
     queue_path: Optional[str] = None,
     extra_fields: Optional[Dict[str, Any]] = None,
+    status: str = "pending_approval",
 ) -> Dict[str, Any]:
     """Save a generated Shorts draft into the approval queue waiting for user confirmation."""
     draft_id = f"draft_{int(time.time())}_{secrets.token_hex(3)}"
     entry: Dict[str, Any] = {
         "draft_id": draft_id,
-        "status": "pending_approval",
+        "status": str(status or "pending_approval").strip() or "pending_approval",
         "source_type": str(source_type or "blog").strip(),
         "title": storyboard.title or storyboard.hook_text or "라이온 쇼츠 초안 #Shorts",
         "series_name": storyboard.series_name,
@@ -879,6 +880,8 @@ def approve_and_publish_draft(
             raise ValueError(f"승인 대기 초안을 찾을 수 없습니다: {draft_id}")
         cur_status = str(target_live.get("status") or "")
         if not already_claimed:
+            if cur_status == "needs_setup":
+                raise RuntimeError("먼저 [🎨 커스텀 설정]에서 선수·주제를 설정하고 영상을 만들어 주세요.")
             if cur_status == "publishing":
                 raise RuntimeError("이미 업로드가 진행 중인 초안입니다. 중복 방지를 위해 잠시 기다려 주세요.")
             if cur_status == "published":
@@ -1021,6 +1024,8 @@ def update_draft_storyboard(
     clear_stale_mp4: bool = True,
     queue_path: Optional[str] = None,
     rendered_bgm_path: str = "",
+    status: Optional[str] = None,
+    extra_updates: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Persist edits made in the custom editor back to a queued draft entry."""
     eff_qpath = os.path.abspath(queue_path) if queue_path else _get_draft_queue_path()
@@ -1035,6 +1040,12 @@ def update_draft_storyboard(
         target["series_name"] = storyboard.series_name
         target["episode_number"] = storyboard.episode_number
         target["total_episodes"] = storyboard.total_episodes
+        if status is not None and str(status).strip():
+            target["status"] = str(status).strip()
+        if isinstance(extra_updates, dict):
+            for uk, uv in extra_updates.items():
+                if uk != "draft_id":
+                    target[uk] = uv
 
         prev_mp4 = str(target.get("output_mp4") or "").strip()
         prev_thumb = str(target.get("thumbnail_path") or "").strip()

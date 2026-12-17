@@ -839,11 +839,15 @@ class ShortsMaker:
                 cx = max(0, min(src_w - cw, int(round(v_fx * src_w - cw * 0.5))))
                 cy = max(0, min(src_h - ch, int(round(v_fy * src_h - ch * 0.5))))
                 zoom_crop_p = f"crop={cw}:{ch}:{cx}:{cy},"
+                sharp_p = ",unsharp=5:5:0.42:3:3:0.0" if v_zoom >= 1.35 else ""
+                scale_flags_p = ":flags=lanczos"
             else:
                 zoom_crop_p = ""
+                sharp_p = ""
+                scale_flags_p = ""
             base_v = (
-                f"[0:v]{zoom_crop_p}scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase,"
-                f"crop={cfg.width}:{cfg.height}{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
+                f"[0:v]{zoom_crop_p}scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase{scale_flags_p},"
+                f"crop={cfg.width}:{cfg.height}{sharp_p}{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
             )
         elif storyboard.theme == "reel":
             if v_zoom > 1.02 and src_w >= 120 and src_h >= 120:
@@ -862,12 +866,13 @@ class ShortsMaker:
                 crop_w -= crop_w % 2
                 crop_x = max(0, min(src_w - crop_w, int(round(v_fx * src_w - crop_w * 0.5))))
                 crop_y = max(0, min(src_h - crop_h, int(round(v_fy * src_h - crop_h * 0.5))))
+                sharp_expr = ",unsharp=5:5:0.42:3:3:0.0" if v_zoom >= 1.35 else ""
                 base_v = (
                     f"[0:v]split[bg_raw][fg_raw];"
                     f"[bg_raw]scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase,"
                     f"crop={cfg.width}:{cfg.height},boxblur=24:4,eq=brightness=-0.18[bg2];"
                     f"[fg_raw]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
-                    f"scale={cfg.width}:{fg_max_h}:force_original_aspect_ratio=decrease[fg2];"
+                    f"scale={cfg.width}:{fg_max_h}:force_original_aspect_ratio=decrease:flags=lanczos{sharp_expr}[fg2];"
                     f"[bg2][fg2]overlay=(W-w)/2:(H-h)/2-40{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
                 )
             else:
