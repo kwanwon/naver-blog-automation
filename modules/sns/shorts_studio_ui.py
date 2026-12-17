@@ -285,6 +285,10 @@ def build_shorts_studio_tab(
         "last_output_mp4": "",
         "last_thumb_jpg": "",
         "last_rendered_sb_key": None,
+        "reel_storyboards": [],
+        "reel_draft_ids": [],
+        "reel_output_mp4": "",
+        "reel_thumb_jpg": "",
         "news_media_paths": [],
         "news_storyboard": None,
         "news_series_storyboards": [],
@@ -1090,6 +1094,12 @@ def build_shorts_studio_tab(
         color=ft.Colors.WHITE,
         disabled=True,
     )
+    btn_reel_open_editor = ft.ElevatedButton(
+        text="🎬 릴스 전용 편집·확인창",
+        icon=ft.Icons.VIDEO_SETTINGS,
+        bgcolor=ft.Colors.PINK_600,
+        color=ft.Colors.WHITE,
+    )
     btn_reel_open_folder = ft.OutlinedButton(
         text="📂 완성 폴더 열기",
         icon=ft.Icons.FOLDER_OPEN,
@@ -1118,7 +1128,6 @@ def build_shorts_studio_tab(
         state["last_thumb_jpg"] = valid_thumb
         has_mp4 = bool(valid_mp4)
         btn_play_result.disabled = not has_mp4
-        btn_reel_play.disabled = not has_mp4
         btn_view_thumb.disabled = not bool(valid_thumb)
         btn_copy_meta.disabled = state.get("storyboard") is None
         if has_mp4:
@@ -1127,6 +1136,27 @@ def build_shorts_studio_tab(
             if not (upload_title_field.value or "").strip():
                 base_stem = os.path.splitext(os.path.basename(valid_mp4))[0].replace("_", " ").strip()
                 upload_title_field.value = title or (f"{base_stem} #Shorts" if base_stem else "라이온 합기도 숏츠 #Shorts")
+        _safe_update()
+
+    def _set_reel_output_ready(
+        mp4_path: str,
+        thumb_path: str = "",
+        draft_ids: Optional[List[str]] = None,
+        storyboards: Optional[List[ShortsStoryboard]] = None,
+    ) -> None:
+        valid_mp4 = mp4_path if (mp4_path and os.path.isfile(mp4_path)) else ""
+        if not thumb_path and valid_mp4:
+            cand = f"{os.path.splitext(valid_mp4)[0]}_thumb.jpg"
+            if os.path.isfile(cand):
+                thumb_path = cand
+        valid_thumb = thumb_path if (thumb_path and os.path.isfile(thumb_path)) else ""
+        state["reel_output_mp4"] = valid_mp4
+        state["reel_thumb_jpg"] = valid_thumb
+        if draft_ids is not None:
+            state["reel_draft_ids"] = list(draft_ids)
+        if storyboards is not None:
+            state["reel_storyboards"] = list(storyboards)
+        btn_reel_play.disabled = not bool(valid_mp4)
         _safe_update()
 
     def _apply_picked_mp4(paths: List[str]) -> None:
@@ -1299,14 +1329,12 @@ def build_shorts_studio_tab(
                         )
                     )
                 draft_entry = created_entries[0]
-                state["storyboard"] = sb
-                state["series_storyboards"] = sbs
-                state["active_series_idx"] = 0
-                cb_pub_yt.value = "youtube" in picked_reel_plats
-                cb_pub_ig.value = "instagram" in picked_reel_plats
-                cb_pub_fb.value = "facebook" in picked_reel_plats
-                _rebuild_scene_rows()
-                _set_output_ready(rendered_mp4, thumb_path, title=sb.title)
+                _set_reel_output_ready(
+                    rendered_mp4,
+                    thumb_path,
+                    draft_ids=[str(e.get("draft_id") or "") for e in created_entries if e.get("draft_id")],
+                    storyboards=sbs,
+                )
                 _render_draft_queue()
                 preset_lbl = REEL_PRESET_SPECS.get(sb.render.reel_preset, {}).get("label", "현장 릴스")
                 plat_ko_map = {"youtube": "유튜브", "instagram": "인스타", "facebook": "페북"}
@@ -1561,11 +1589,49 @@ def build_shorts_studio_tab(
                 d
                 for d in load_draft_queue()
                 if d.get("status") in ("pending_approval", "scheduled", "failed", "partial_failed")
+                and str(d.get("source_type") or "").strip().lower() not in ("news", "field_reel", "drive_reel")
             ]
             if pending:
-                launch_shorts_editor_window(draft_id=str(pending[0].get("draft_id") or ""), page=page)
+                launch_shorts_editor_window(
+                    draft_id=str(pending[0].get("draft_id") or ""),
+                    page=page,
+                    editor_mode="shorts",
+                )
                 return
-        launch_shorts_editor_window(storyboard=sb, series_storyboards=series_sbs or None, page=page)
+        launch_shorts_editor_window(
+            storyboard=sb,
+            series_storyboards=series_sbs or None,
+            page=page,
+            editor_mode="shorts",
+        )
+
+    def _on_open_reel_editor_window(_e=None) -> None:
+        live_queue = load_draft_queue()
+        live_by_id = {str(d.get("draft_id") or ""): d for d in live_queue if d.get("draft_id")}
+        for rid in list(state.get("reel_draft_ids") or []):
+            if rid in live_by_id:
+                launch_shorts_editor_window(draft_id=rid, page=page, editor_mode="reel")
+                return
+        reel_pending = [
+            d
+            for d in live_queue
+            if d.get("status") in ("pending_approval", "scheduled", "failed", "partial_failed")
+            and str(d.get("source_type") or "").strip().lower() in ("field_reel", "drive_reel")
+        ]
+        if reel_pending:
+            launch_shorts_editor_window(
+                draft_id=str(reel_pending[0].get("draft_id") or ""),
+                page=page,
+                editor_mode="reel",
+            )
+            return
+        reel_sbs = list(state.get("reel_storyboards") or [])
+        launch_shorts_editor_window(
+            storyboard=reel_sbs[0] if reel_sbs else None,
+            series_storyboards=reel_sbs or None,
+            page=page,
+            editor_mode="reel",
+        )
 
     def _clear_media(_e) -> None:
         state["media_paths"] = []
@@ -1886,10 +1952,15 @@ def build_shorts_studio_tab(
         _notify("제목 · 본문 · 해시태그를 클립보드에 복사했습니다!")
 
     btn_play_result.on_click = _on_play_result
-    btn_reel_play.on_click = _on_play_result
+    btn_reel_play.on_click = lambda _: _open_path_or_notify(str(state.get("reel_output_mp4") or ""), "현장 릴스 영상")
+    btn_reel_open_editor.on_click = _on_open_reel_editor_window
     btn_view_thumb.on_click = _on_view_thumb
     btn_open_folder.on_click = _on_open_result_folder
-    btn_reel_open_folder.on_click = _on_open_result_folder
+    btn_reel_open_folder.on_click = lambda _: (
+        _open_containing_folder(str(state.get("reel_output_mp4") or ""))
+        if os.path.isfile(str(state.get("reel_output_mp4") or ""))
+        else _open_path_or_notify(_get_sns_outputs_dir(), "완성 영상 폴더")
+    )
     btn_copy_meta.on_click = _on_copy_meta
 
     def _set_busy(busy: bool, msg: str = "") -> None:
@@ -2242,7 +2313,12 @@ def build_shorts_studio_tab(
         if nsb is None and not nsbs:
             _notify("먼저 뉴스 기획서를 만들어주세요.", ft.Colors.ORANGE_700)
             return
-        launch_shorts_editor_window(storyboard=nsb, series_storyboards=nsbs or None, page=page)
+        launch_shorts_editor_window(
+            storyboard=nsb,
+            series_storyboards=nsbs or None,
+            page=page,
+            editor_mode="news",
+        )
 
     def _on_news_copy_meta(_e=None) -> None:
         nsb = _sync_news_fields_to_sb()
@@ -2715,7 +2791,6 @@ def build_shorts_studio_tab(
                             selected_mp4_text.value = "✅ 업로드 완료 (임시 완성 영상 자동 정리됨)"
                             selected_mp4_text.color = ft.Colors.GREEN_700
                             btn_play_result.disabled = True
-                            btn_reel_play.disabled = True
                             btn_view_thumb.disabled = True
                     except Exception:
                         pass
@@ -3122,10 +3197,24 @@ def build_shorts_studio_tab(
                         height=34,
                     )
                 )
+            row_editor_mode = (
+                "reel"
+                if d_src in ("field_reel", "drive_reel")
+                else ("news" if d_src == "news" else "shorts")
+            )
+            row_editor_lbl = (
+                "🎬 릴스 편집"
+                if row_editor_mode == "reel"
+                else ("📰 뉴스 편집" if row_editor_mode == "news" else "✏️ 숏츠 편집")
+            )
             action_btns.append(
                 ft.OutlinedButton(
-                    "✏️ 새 창 편집",
-                    on_click=lambda _, edit_id=did: launch_shorts_editor_window(draft_id=edit_id, page=page),
+                    row_editor_lbl,
+                    on_click=lambda _, edit_id=did, em=row_editor_mode: launch_shorts_editor_window(
+                        draft_id=edit_id,
+                        page=page,
+                        editor_mode=em,
+                    ),
                     height=34,
                 )
             )
@@ -4035,6 +4124,7 @@ def build_shorts_studio_tab(
                             controls=[
                                 btn_reel_build,
                                 btn_reel_play,
+                                btn_reel_open_editor,
                                 btn_reel_open_folder,
                                 ft.OutlinedButton(
                                     text="📥 대기함에서 확인",

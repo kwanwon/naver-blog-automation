@@ -61,6 +61,7 @@ from modules.sns.youtube_uploader import upload_youtube_short
 from utils.path_utils import get_app_data_dir
 
 _VALID_SNS_PLATFORMS = ("youtube", "instagram", "facebook")
+VALID_EDITOR_MODES = ("shorts", "reel", "news")
 
 
 def is_news_editor_item(item: Optional[Dict[str, Any]], sb: Optional[ShortsStoryboard] = None) -> bool:
@@ -70,6 +71,65 @@ def is_news_editor_item(item: Optional[Dict[str, Any]], sb: Optional[ShortsStory
         return True
     target_sb = sb if sb is not None else (item or {}).get("sb")
     return bool(target_sb is not None and str(getattr(target_sb, "theme", "") or "").strip().lower() == "news")
+
+
+def is_reel_editor_item(item: Optional[Dict[str, Any]], sb: Optional[ShortsStoryboard] = None) -> bool:
+    """Return True if an editor session item belongs to Field/Drive Reel video mode."""
+    st = str((item or {}).get("source_type") or "").strip().lower()
+    if st in ("field_reel", "drive_reel"):
+        return True
+    target_sb = sb if sb is not None else (item or {}).get("sb")
+    return bool(target_sb is not None and str(getattr(target_sb, "theme", "") or "").strip().lower() == "reel")
+
+
+def resolve_editor_mode(
+    item: Optional[Dict[str, Any]] = None,
+    sb: Optional[ShortsStoryboard] = None,
+    forced_mode: str = "",
+) -> str:
+    """Classify an editor session into one of 3 dedicated modes: 'news', 'reel', or 'shorts'."""
+    if is_news_editor_item(item, sb):
+        return "news"
+    if is_reel_editor_item(item, sb):
+        return "reel"
+    fm = str(forced_mode or "").strip().lower()
+    if fm in VALID_EDITOR_MODES:
+        return fm
+    return "shorts"
+
+
+EDITOR_MODE_META: Dict[str, Dict[str, Any]] = {
+    "shorts": {
+        "window_title": "✏️ 도장 AI 숏츠 에디터",
+        "header": "✏️ 도장 AI 숏츠 에디터 (사진 · AI 성우)",
+        "color": ft.Colors.INDIGO_900,
+        "settings_title": "1) 제목 · 훅 · 성우 · BGM 설정",
+        "scenes_title": "2) 장면별 사진·영상 · 자막 · 성우 대본 편집",
+        "preview_title": "9:16 숏츠 커버 미리보기",
+        "summary_title": "📄 전체 성우 대본 미리보기",
+        "upload_title": "바로 SNS 업로드",
+    },
+    "reel": {
+        "window_title": "📸 현장 릴스 영상 에디터",
+        "header": "📸 현장 릴스 영상 에디터 (동영상 하이라이트 · 현장음+BGM)",
+        "color": ft.Colors.PINK_900,
+        "settings_title": "1) 릴스 제목 · 프리셋 · 색감 · BGM 설정",
+        "scenes_title": "2) 하이라이트 영상 컷 · 구간 · 슬로우 · 줌 편집",
+        "preview_title": "9:16 릴스 프레임 미리보기",
+        "summary_title": "🎞️ 릴스 타임라인 요약 (성우 OFF)",
+        "upload_title": "릴스 업로드 채널 선택",
+    },
+    "news": {
+        "window_title": "📰 뉴스 · 제보 브리핑 에디터",
+        "header": "📰 뉴스 · 제보 브리핑 에디터 (뉴스 전용 유튜브 · 도장 분리)",
+        "color": ft.Colors.RED_900,
+        "settings_title": "1) 뉴스 제목 · 팩트체크 · 보도 성우 설정",
+        "scenes_title": "2) 뉴스 컷 · 자료 출처 · 보도 대본 편집",
+        "preview_title": "9:16 뉴스 커버 미리보기",
+        "summary_title": "📄 뉴스 보도 대본 미리보기",
+        "upload_title": "📺 뉴스 전용 유튜브 업로드",
+    },
+}
 
 
 def resolve_editor_initial_platforms(
@@ -94,12 +154,47 @@ def resolve_editor_initial_platforms(
     src_type = str((item or {}).get("source_type") or ("field_reel" if sb_theme == "reel" else "studio"))
     return default_platforms_for_source_type(src_type)
 
+
+_SHORTS_THEME_OPTIONS = [
+    ("action", "⚡ 파워 액션"),
+    ("kids", "🎉 키즈·활기"),
+    ("series", "📚 시리즈·티칭"),
+]
+
 _THEME_OPTIONS = [
     ("action", "⚡ 파워 액션"),
     ("news", "🔥 이슈·뉴스"),
     ("kids", "🎉 키즈·활기"),
     ("series", "📚 시리즈·티칭"),
     ("reel", "📸 현장 릴스 (인스타·페북)"),
+]
+
+_REEL_PRESET_OPTIONS = [
+    ("auto", "🤖 자동 감지"),
+    ("action_match", "🔥 대련·대회·파워 액션"),
+    ("kids_play", "🎉 키즈·활기 수련"),
+    ("growth_warm", "💛 성장·감동·심사"),
+]
+
+_COLOR_GRADE_OPTIONS = [
+    ("", "원본 색감"),
+    ("cinema_punch", "🎬 시네마 펀치 (대련 추천)"),
+    ("warm_bright", "☀️ 웜 브라이트 (유치부/수련)"),
+    ("clean_film", "🎞️ 클린 필름 (심사/기록)"),
+]
+
+_SPEED_FACTOR_OPTIONS = [
+    ("1.0", "1.0x 정상"),
+    ("0.6", "0.6x 슬로우"),
+    ("0.45", "0.45x 극슬로우"),
+    ("1.25", "1.25x 빠르게"),
+]
+
+_VIDEO_ZOOM_OPTIONS = [
+    ("1.0", "1.0x 원본"),
+    ("1.2", "1.2x 약간 확대"),
+    ("1.4", "1.4x 클로즈업"),
+    ("1.6", "1.6x 강확대"),
 ]
 
 _MOTION_OPTIONS = [
@@ -362,14 +457,67 @@ def _file_to_base64_jpeg(path: str, max_size: tuple[int, int] = (144, 204), qual
         return ""
 
 
+def _extract_video_frame_pil(video_path: str, sec: float = 0.0) -> Optional[Image.Image]:
+    """Extract a single RGB PIL frame from a video file at timestamp sec (cross-platform, handle-safe)."""
+    if not video_path or not os.path.isfile(video_path):
+        return None
+    cap = None
+    try:
+        import cv2
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            return None
+        ok = False
+        frame = None
+        if sec > 0.0:
+            cap.set(cv2.CAP_PROP_POS_MSEC, float(sec) * 1000.0)
+            ok, frame = cap.read()
+        if not ok or frame is None:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ok, frame = cap.read()
+        if not ok or frame is None:
+            return None
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        return Image.fromarray(rgb)
+    except Exception:
+        return None
+    finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+
+def _video_frame_to_base64_jpeg(
+    video_path: str,
+    sec: float = 0.0,
+    max_size: tuple[int, int] = (144, 204),
+    quality: int = 80,
+) -> str:
+    """Extract a video frame at sec and return a compact JPEG base64 string for Flet thumbnails."""
+    pil_img = _extract_video_frame_pil(video_path, sec=sec)
+    if pil_img is None:
+        return ""
+    try:
+        return _pil_to_base64_jpeg(pil_img, max_size=max_size, quality=quality)
+    except Exception:
+        return ""
+
+
 def launch_shorts_editor_window(
     draft_id: str = "",
     storyboard: Optional[ShortsStoryboard] = None,
     series_storyboards: Optional[List[ShortsStoryboard]] = None,
     page: Any = None,
+    editor_mode: str = "",
 ) -> bool:
-    """Launch the dedicated Shorts custom editor in a detached native OS window (or wide modal in frozen mode)."""
+    """Launch the dedicated 3-mode editor (shorts / reel / news) in a detached window or wide modal."""
     clean_did = str(draft_id or "").strip()
+    norm_mode = str(editor_mode or "").strip().lower()
+    if norm_mode not in VALID_EDITOR_MODES:
+        norm_mode = ""
     session_path = ""
 
     if not clean_did:
@@ -378,10 +526,34 @@ def launch_shorts_editor_window(
             items = [sb for sb in series_storyboards if isinstance(sb, ShortsStoryboard)]
         elif storyboard is not None:
             items = [storyboard]
+        if items and not norm_mode:
+            norm_mode = resolve_editor_mode(None, items[0])
         if items:
             session_path = os.path.join(_get_temp_dir(), f"shorts_editor_session_{int(time.time())}.json")
             with open(session_path, "w", encoding="utf-8") as f:
-                json.dump({"storyboards": [sb.to_dict() for sb in items], "active_index": 0}, f, ensure_ascii=False, indent=2)
+                json.dump(
+                    {
+                        "editor_mode": norm_mode or resolve_editor_mode(None, items[0]),
+                        "storyboards": [sb.to_dict() for sb in items],
+                        "active_index": 0,
+                    },
+                    f,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+    elif not norm_mode:
+        try:
+            q_match = next((d for d in load_draft_queue() if d.get("draft_id") == clean_did), None)
+            if q_match is not None:
+                sb_dict = q_match.get("storyboard") if isinstance(q_match.get("storyboard"), dict) else {}
+                norm_mode = resolve_editor_mode(
+                    q_match,
+                    ShortsStoryboard.from_dict(sb_dict) if sb_dict else None,
+                )
+        except Exception:
+            pass
+
+    eff_mode = norm_mode if norm_mode in VALID_EDITOR_MODES else "shorts"
 
     if not getattr(sys, "frozen", False):
         project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -390,6 +562,8 @@ def launch_shorts_editor_window(
             cmd.extend(["--draft-id", clean_did])
         elif session_path:
             cmd.extend(["--session-file", session_path])
+        if eff_mode:
+            cmd.extend(["--mode", eff_mode])
 
         sub_env = os.environ.copy()
         sub_env["LION_EDITOR_SUBPROCESS"] = "1"
@@ -400,11 +574,16 @@ def launch_shorts_editor_window(
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen(cmd, **popen_kwargs)
-        print(f"[Step 2] [ShortsEditor] 독립 커스텀 에디터 새 창 실행 완료 (draft_id={clean_did or '-'})")
+        print(f"[Step 2] [ShortsEditor] 독립 커스텀 에디터 새 창 실행 완료 (mode={eff_mode}, draft_id={clean_did or '-'})")
         return True
 
     if page is not None:
-        editor_ctrl = build_shorts_editor_view(page, draft_id=clean_did, session_file=session_path)
+        editor_ctrl = build_shorts_editor_view(
+            page,
+            draft_id=clean_did,
+            session_file=session_path,
+            editor_mode=eff_mode,
+        )
 
         def _close_modal(_e=None) -> None:
             cleanup_fn = getattr(editor_ctrl, "data", None)
@@ -415,9 +594,10 @@ def launch_shorts_editor_window(
                     pass
             _close_dialog(page, dlg)
 
+        modal_meta = EDITOR_MODE_META.get(eff_mode, EDITOR_MODE_META["shorts"])
         dlg = ft.AlertDialog(
             modal=True,
-            title=ft.Text("✏️ 라이온 숏츠 커스텀 에디터", weight=ft.FontWeight.BOLD),
+            title=ft.Text(modal_meta["window_title"], weight=ft.FontWeight.BOLD, color=modal_meta["color"]),
             content=ft.Container(width=1060, height=680, content=editor_ctrl),
             actions=[ft.TextButton("닫기", on_click=_close_modal)],
         )
@@ -433,8 +613,9 @@ def build_shorts_editor_view(
     session_file: str = "",
     queue_path: Optional[str] = None,
     config_path: Optional[str] = None,
+    editor_mode: str = "",
 ) -> ft.Control:
-    """Build the 2-column custom Shorts editor view with scene thumbnails, live 9:16 preview, render, and upload."""
+    """Build the 2-column 3-mode editor view (shorts / reel / news) with live previews, render, and upload."""
     try:
         ensure_default_bgms()
     except Exception as bgm_init_err:
@@ -444,9 +625,13 @@ def build_shorts_editor_view(
     # Session items: [{"draft_id": str, "source_type": str, "output_mp4": str, "thumbnail_path": str, "sb": ShortsStoryboard}]
     session_items: List[Dict[str, Any]] = []
     active_idx = 0
+    session_mode = ""
 
     clean_did = str(draft_id or "").strip()
     clean_sfile = str(session_file or "").strip()
+    req_mode = str(editor_mode or "").strip().lower()
+    if req_mode not in VALID_EDITOR_MODES:
+        req_mode = ""
 
     if clean_did:
         queue = load_draft_queue(queue_path=queue_path)
@@ -488,6 +673,10 @@ def build_shorts_editor_view(
         try:
             with open(clean_sfile, "r", encoding="utf-8") as f:
                 payload = json.load(f)
+            if isinstance(payload, dict):
+                sm = str(payload.get("editor_mode") or "").strip().lower()
+                if sm in VALID_EDITOR_MODES:
+                    session_mode = sm
             raw_sbs = payload.get("storyboards") if isinstance(payload, dict) else []
             for raw_sb in (raw_sbs or []):
                 if isinstance(raw_sb, dict):
@@ -510,12 +699,22 @@ def build_shorts_editor_view(
         except Exception:
             pass
 
-    if not session_items and not clean_did and not clean_sfile:
-        pending = [
+    forced_mode = req_mode or session_mode
+
+    if not session_items and not clean_did and not clean_sfile and forced_mode != "news":
+        raw_pending = [
             d
             for d in load_draft_queue(queue_path=queue_path)
             if d.get("status") in ("pending_approval", "scheduled", "failed", "partial_failed")
         ]
+        if forced_mode == "reel":
+            pending = [d for d in raw_pending if str(d.get("source_type") or "").strip().lower() in ("field_reel", "drive_reel")]
+        else:
+            pending = [
+                d
+                for d in raw_pending
+                if str(d.get("source_type") or "").strip().lower() not in ("news", "field_reel", "drive_reel")
+            ]
         if pending:
             first_series = str(pending[0].get("series_name") or "").strip()
             if first_series:
@@ -537,25 +736,69 @@ def build_shorts_editor_view(
                 )
 
     if not session_items:
-        session_items.append(
-            {
-                "draft_id": "",
-                "source_type": "manual",
-                "output_mp4": "",
-                "thumbnail_path": "",
-                "sb": ShortsStoryboard(
-                    mode="semi",
-                    theme="action",
-                    voice_style="female_bright",
-                    title="새 라이온 숏츠 #Shorts",
-                    hook_text="여기에 상단 훅 문구 입력",
-                    thumbnail_title="커버 *핵심* 문구",
-                    ending_cta="궁금한 점은 댓글로 남겨주세요!",
-                    hashtags=["합기도", "라이온체육관", "쇼츠"],
-                    scenes=[],
-                ),
-            }
-        )
+        if forced_mode == "reel":
+            session_items.append(
+                {
+                    "draft_id": "",
+                    "source_type": "field_reel",
+                    "preferred_platforms": ["youtube", "instagram", "facebook"],
+                    "output_mp4": "",
+                    "thumbnail_path": "",
+                    "sb": ShortsStoryboard(
+                        mode="auto",
+                        theme="reel",
+                        voice_style="none",
+                        bgm_path="auto",
+                        title="새 현장 릴스 #Reels",
+                        hook_text="",
+                        thumbnail_title="",
+                        ending_cta="",
+                        hashtags=["합기도", "라이온체육관", "릴스"],
+                        scenes=[],
+                    ),
+                }
+            )
+        elif forced_mode == "news":
+            session_items.append(
+                {
+                    "draft_id": "",
+                    "source_type": "news",
+                    "output_mp4": "",
+                    "thumbnail_path": "",
+                    "sb": ShortsStoryboard(
+                        mode="semi",
+                        theme="news",
+                        voice_style="hyunsu_news" if "hyunsu_news" in VOICE_PROFILES else "female_bright",
+                        bgm_path="auto",
+                        title="새 합기도 뉴스 #Shorts",
+                        hook_text="뉴스 핵심 훅 문구",
+                        thumbnail_title="뉴스 *핵심* 제목",
+                        ending_cta="",
+                        hashtags=["합기도", "뉴스", "Shorts"],
+                        scenes=[],
+                    ),
+                }
+            )
+        else:
+            session_items.append(
+                {
+                    "draft_id": "",
+                    "source_type": "manual",
+                    "output_mp4": "",
+                    "thumbnail_path": "",
+                    "sb": ShortsStoryboard(
+                        mode="semi",
+                        theme="action",
+                        voice_style="female_bright",
+                        title="새 라이온 숏츠 #Shorts",
+                        hook_text="여기에 상단 훅 문구 입력",
+                        thumbnail_title="커버 *핵심* 문구",
+                        ending_cta="궁금한 점은 댓글로 남겨주세요!",
+                        hashtags=["합기도", "라이온체육관", "쇼츠"],
+                        scenes=[],
+                    ),
+                }
+            )
 
     state: Dict[str, Any] = {
         "items": session_items,
@@ -572,9 +815,44 @@ def build_shorts_editor_view(
     def _current_sb() -> ShortsStoryboard:
         return _current_item()["sb"]
 
+    def _current_mode() -> str:
+        return resolve_editor_mode(_current_item(), _current_sb(), forced_mode=forced_mode)
+
+    video_frame_cache: Dict[tuple, str] = {}
+
+    def _get_video_thumb_b64(path: str, sec: float = 0.0, max_size: tuple[int, int] = (144, 204)) -> str:
+        key = (str(path or ""), round(max(0.0, float(sec or 0.0)), 1), max_size)
+        if key in video_frame_cache:
+            return video_frame_cache[key]
+        b64 = _video_frame_to_base64_jpeg(path, sec=sec, max_size=max_size, quality=80)
+        if b64:
+            video_frame_cache[key] = b64
+        return b64
+
     # --- Controls ---
     ep_switcher_row = ft.Row([], spacing=6, wrap=True)
+    header_title_text = ft.Text(
+        "✏️ 도장 AI 숏츠 에디터 (사진 · AI 성우)",
+        size=17,
+        weight=ft.FontWeight.BOLD,
+        color=ft.Colors.INDIGO_900,
+    )
     header_sub_text = ft.Text("", size=12, color=ft.Colors.TEAL_800)
+    settings_title_text = ft.Text("1) 제목 · 훅 · 성우 · BGM 설정", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_GREY_900)
+    scenes_title_text = ft.Text("2) 장면별 사진·영상 · 자막 · 성우 대본 편집", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_GREY_900)
+    preview_title_text = ft.Text("9:16 숏츠 커버 미리보기", size=14, weight=ft.FontWeight.BOLD)
+    summary_title_text = ft.Text("📄 전체 성우 대본 미리보기", size=13, weight=ft.FontWeight.BOLD)
+    upload_title_text = ft.Text("바로 SNS 업로드", size=13, weight=ft.FontWeight.BOLD)
+
+    news_fact_banner_text = ft.Text("", size=11, color=ft.Colors.RED_900, selectable=True)
+    news_fact_banner = ft.Container(
+        visible=False,
+        padding=10,
+        border_radius=8,
+        bgcolor=ft.Colors.RED_50,
+        border=ft.border.all(1, ft.Colors.RED_200),
+        content=news_fact_banner_text,
+    )
 
     hook_field = ft.TextField(label="상단 고정 훅 문구", text_size=13, expand=True)
     title_field = ft.TextField(label="SNS 제목 (#Shorts)", text_size=13, expand=True)
@@ -588,7 +866,7 @@ def build_shorts_editor_view(
         width=170,
         dense=True,
         text_size=12,
-        options=[ft.dropdown.Option(k, lbl) for k, lbl in _THEME_OPTIONS],
+        options=[ft.dropdown.Option(k, lbl) for k, lbl in _SHORTS_THEME_OPTIONS],
     )
     voice_dd = ft.Dropdown(
         label="AI 성우",
@@ -597,6 +875,24 @@ def build_shorts_editor_view(
         dense=True,
         text_size=12,
         options=[ft.dropdown.Option(k, v["label"]) for k, v in VOICE_PROFILES.items()],
+    )
+    reel_preset_dd = ft.Dropdown(
+        label="릴스 프리셋",
+        value="auto",
+        width=210,
+        dense=True,
+        text_size=12,
+        visible=False,
+        options=[ft.dropdown.Option(k, lbl) for k, lbl in _REEL_PRESET_OPTIONS],
+    )
+    color_grade_dd = ft.Dropdown(
+        label="색감 보정",
+        value="cinema_punch",
+        width=210,
+        dense=True,
+        text_size=12,
+        visible=False,
+        options=[ft.dropdown.Option(k, lbl) for k, lbl in _COLOR_GRADE_OPTIONS],
     )
     bgm_options = [ft.dropdown.Option("auto", "🎵 자동 추천 BGM")]
     for bgm_item in bgm_catalog:
@@ -738,16 +1034,12 @@ def build_shorts_editor_view(
 
     def _sync_fields_to_sb() -> ShortsStoryboard:
         sb = _current_sb()
+        mode = _current_mode()
         sb.hook_text = (hook_field.value or "").strip()
         sb.title = (title_field.value or "").strip()
         sb.thumbnail_title = (thumb_field.value or "").strip()
-        sb.ending_cta = (cta_field.value or "").strip()
         raw_tags = (tags_field.value or "").replace(",", " ").split()
         sb.hashtags = [t.strip().lstrip("#") for t in raw_tags if t.strip()]
-        if theme_dd.value:
-            sb.theme = str(theme_dd.value)
-        if voice_dd.value:
-            sb.voice_style = str(voice_dd.value)
         bgm_val = str(bgm_dd.value or "auto")
         if bgm_val == "none":
             sb.bgm_path = ""
@@ -755,32 +1047,88 @@ def build_shorts_editor_view(
             sb.bgm_path = "auto"
         else:
             sb.bgm_path = bgm_val
-        sb.outro.enabled = bool(outro_sw.value)
-        sb.render.show_top_ticker = bool(ticker_sw.value)
-        sb.render.top_ticker_text = (ticker_field.value or "").strip()
-        try:
-            sb.render.target_duration_sec = float(target_dur_dd.value or 0.0)
-        except Exception:
-            sb.render.target_duration_sec = 0.0
-        sb.render.speech_speed = str(speed_dd.value or "normal")
-        sb.render.dynamic_cut_split = bool(dynamic_cut_sw.value)
+
+        if mode == "reel":
+            sb.theme = "reel"
+            sb.voice_style = "none"
+            sb.ending_cta = ""
+            sb.outro.enabled = False
+            sb.render.show_top_ticker = False
+            sb.render.reel_preset = str(reel_preset_dd.value or "auto")
+            sb.render.color_grade = str(color_grade_dd.value or "")
+        elif mode == "news":
+            sb.theme = "news"
+            sb.ending_cta = ""
+            sb.outro.enabled = False
+            if voice_dd.value:
+                sb.voice_style = str(voice_dd.value)
+            sb.render.show_top_ticker = bool(ticker_sw.value)
+            sb.render.top_ticker_text = (ticker_field.value or "").strip()
+            try:
+                sb.render.target_duration_sec = float(target_dur_dd.value or 0.0)
+            except Exception:
+                sb.render.target_duration_sec = 0.0
+            sb.render.speech_speed = str(speed_dd.value or "normal")
+            sb.render.dynamic_cut_split = bool(dynamic_cut_sw.value)
+        else:
+            sb.ending_cta = (cta_field.value or "").strip()
+            if theme_dd.value:
+                sb.theme = str(theme_dd.value)
+            if voice_dd.value:
+                sb.voice_style = str(voice_dd.value)
+            sb.outro.enabled = bool(outro_sw.value)
+            sb.render.show_top_ticker = bool(ticker_sw.value)
+            sb.render.top_ticker_text = (ticker_field.value or "").strip()
+            try:
+                sb.render.target_duration_sec = float(target_dur_dd.value or 0.0)
+            except Exception:
+                sb.render.target_duration_sec = 0.0
+            sb.render.speech_speed = str(speed_dd.value or "normal")
+            sb.render.dynamic_cut_split = bool(dynamic_cut_sw.value)
         return sb
 
     def _refresh_script_preview() -> None:
         sb = _current_sb()
+        mode = _current_mode()
         ordered = sb.ordered_scenes()
         if not ordered:
-            script_preview_text.value = "장면이 추가되면 전체 성우 대본이 여기에 표시됩니다."
+            script_preview_text.value = (
+                "동영상 컷이 추가되면 릴스 타임라인 요약이 여기에 표시됩니다."
+                if mode == "reel"
+                else "장면이 추가되면 전체 성우 대본이 여기에 표시됩니다."
+            )
+            return
+        if mode == "reel":
+            total_play = sum(
+                float(sc.duration or 3.0) / max(0.25, float(getattr(sc, "speed_factor", 1.0) or 1.0))
+                for sc in ordered
+            )
+            lines = [f"[총 {len(ordered)}컷 · 예상 재생 약 {total_play:.1f}초 · 현장음+BGM]"]
+            for i, sc in enumerate(ordered, start=1):
+                sf = float(getattr(sc, "speed_factor", 1.0) or 1.0)
+                zm = float(getattr(sc, "video_zoom", 1.0) or 1.0)
+                tags: List[str] = [f"{sc.start_sec:.1f}s부터 {sc.duration:.1f}s"]
+                if abs(sf - 1.0) > 0.05:
+                    tags.append(f"{sf:.2g}x")
+                if zm > 1.05:
+                    tags.append(f"줌 {zm:.1f}x")
+                if getattr(sc, "reverse", False):
+                    tags.append("역재생")
+                cap = str(sc.caption or "").strip()
+                cap_part = f' — "{cap}"' if cap else ""
+                kind = "🎬" if sc.media_type == "video" else "🖼️"
+                lines.append(f"{i}컷 {kind} [{', '.join(tags)}]{cap_part}")
+            script_preview_text.value = "\n".join(lines)
             return
         est_chars, est_sec = estimate_storyboard_duration(sb)
         target_part = f" (목표 {int(sb.render.target_duration_sec)}초)" if sb.render.target_duration_sec > 0 else ""
-        lines: List[str] = [f"[총 {len(ordered)}컷 · {est_chars}자 · 예상 약 {est_sec:.1f}초{target_part}]"]
+        lines = [f"[총 {len(ordered)}컷 · {est_chars}자 · 예상 약 {est_sec:.1f}초{target_part}]"]
         for i, sc in enumerate(ordered, start=1):
             narr = str(sc.narration or "").strip() or "(대본 없음)"
             cap = str(sc.caption or "").strip()
             cap_part = f" ({cap})" if cap else ""
             lines.append(f"{i}컷{cap_part}: {narr}")
-        if sb.ending_cta:
+        if sb.ending_cta and mode == "shorts":
             lines.append(f"마무리: {sb.ending_cta}")
         script_preview_text.value = "\n".join(lines)
 
@@ -790,15 +1138,39 @@ def build_shorts_editor_view(
             _current_item()["dirty_since_render"] = True
         else:
             sb = _current_sb()
+        mode = _current_mode()
         _refresh_script_preview()
+
         first_img = ""
+        first_vid_scene: Optional[SceneItem] = None
         for sc in sb.ordered_scenes():
-            if sc.media_path and os.path.isfile(sc.media_path) and sc.media_type == "image":
+            if not sc.media_path or not os.path.isfile(sc.media_path):
+                continue
+            if sc.media_type == "image" and not first_img:
                 first_img = sc.media_path
-                break
+            elif sc.media_type == "video" and first_vid_scene is None:
+                first_vid_scene = sc
+
+        use_video_frame = (mode == "reel" and first_vid_scene is not None) or (not first_img and first_vid_scene is not None)
+        if use_video_frame and first_vid_scene is not None:
+            sample_t = float(first_vid_scene.start_sec or 0.0) + min(0.5, float(first_vid_scene.duration or 2.0) * 0.3)
+            vid_pil = _extract_video_frame_pil(first_vid_scene.media_path, sec=sample_t)
+            if vid_pil is not None:
+                tmp_frame_path = os.path.join(_get_temp_dir(), "editor_video_cover_frame.jpg")
+                try:
+                    vid_pil.convert("RGB").save(tmp_frame_path, format="JPEG", quality=88)
+                    first_img = tmp_frame_path
+                except Exception:
+                    pass
+
         if not first_img:
+            empty_msg = (
+                "동영상 컷이 추가되면\n9:16 릴스 프레임 미리보기가 표시됩니다."
+                if mode == "reel"
+                else "사진·영상 자료가 추가되면\n9:16 커버 미리보기가 표시됩니다."
+            )
             preview_frame.content = ft.Text(
-                "사진 장면이 추가되면\n9:16 커버 미리보기가 표시됩니다.",
+                empty_msg,
                 color=ft.Colors.WHITE70,
                 size=12,
                 text_align=ft.TextAlign.CENTER,
@@ -1010,6 +1382,40 @@ def build_shorts_editor_view(
                     sc_obj.keep_original_audio = bool(e.control.value)
                     _current_item()["dirty_since_render"] = True
 
+                def _start_ch(e) -> None:
+                    try:
+                        val = max(0.0, float(str(e.control.value or "0").strip()))
+                        sc_obj.start_sec = val
+                        _current_item()["dirty_since_render"] = True
+                        _refresh_script_preview()
+                        _safe_page_update(page)
+                    except Exception:
+                        pass
+
+                def _speed_ch(e) -> None:
+                    try:
+                        sc_obj.speed_factor = max(0.25, min(2.0, float(e.control.value)))
+                        _current_item()["dirty_since_render"] = True
+                        _refresh_script_preview()
+                        _safe_page_update(page)
+                    except Exception:
+                        pass
+
+                def _zoom_ch(e) -> None:
+                    try:
+                        sc_obj.video_zoom = max(1.0, min(2.0, float(e.control.value)))
+                        _current_item()["dirty_since_render"] = True
+                        _refresh_script_preview()
+                        _safe_page_update(page)
+                    except Exception:
+                        pass
+
+                def _rev_ch(e) -> None:
+                    sc_obj.reverse = bool(e.control.value)
+                    _current_item()["dirty_since_render"] = True
+                    _refresh_script_preview()
+                    _safe_page_update(page)
+
                 def _move(delta: int) -> None:
                     if state.get("busy"):
                         return
@@ -1110,25 +1516,78 @@ def build_shorts_editor_view(
                     status_text.value = f"↩️ 장면 #{scene_idx + 1} 원본 사진으로 복구 완료"
                     _notify(page, f"장면 #{scene_idx + 1} 모자이크 없는 원본 사진으로 복구했습니다!", ft.Colors.TEAL_700)
 
-                return _cap_ch, _nar_ch, _dur_ch, _mot_ch, _aud_ch, _move, _pick_replace, _delete, _blur_scene, _restore_orig
+                return (
+                    _cap_ch,
+                    _nar_ch,
+                    _dur_ch,
+                    _mot_ch,
+                    _aud_ch,
+                    _start_ch,
+                    _speed_ch,
+                    _zoom_ch,
+                    _rev_ch,
+                    _move,
+                    _pick_replace,
+                    _delete,
+                    _blur_scene,
+                    _restore_orig,
+                )
 
-            cap_ch, nar_ch, dur_ch, mot_ch, aud_ch, move_fn, rep_fn, del_fn, blur_fn, restore_fn = _mk_handlers(idx, scene)
+            (
+                cap_ch,
+                nar_ch,
+                dur_ch,
+                mot_ch,
+                aud_ch,
+                start_ch,
+                speed_ch,
+                zoom_ch,
+                rev_ch,
+                move_fn,
+                rep_fn,
+                del_fn,
+                blur_fn,
+                restore_fn,
+            ) = _mk_handlers(idx, scene)
 
+            cur_mode = _current_mode()
             dur_str = f"{scene.duration:.1f}"
             dur_opts = list(_DURATION_OPTIONS)
             if dur_str not in dur_opts:
                 dur_opts.append(dur_str)
                 dur_opts.sort(key=float)
 
-            thumb_b64 = _file_to_base64_jpeg(scene.media_path, max_size=(144, 204), quality=80) if scene.media_type == "image" else ""
+            if scene.media_type == "image":
+                thumb_b64 = _file_to_base64_jpeg(scene.media_path, max_size=(144, 204), quality=80)
+            else:
+                thumb_b64 = _get_video_thumb_b64(scene.media_path, sec=float(scene.start_sec or 0.0), max_size=(144, 204))
+
             if thumb_b64:
-                thumb_box: ft.Control = ft.Image(
+                thumb_img_ctrl = ft.Image(
                     src_base64=thumb_b64,
                     width=72,
                     height=102,
                     fit=ft.ImageFit.COVER,
                     border_radius=8,
                 )
+                if scene.media_type == "video":
+                    thumb_box: ft.Control = ft.Stack(
+                        width=72,
+                        height=102,
+                        controls=[
+                            thumb_img_ctrl,
+                            ft.Container(
+                                left=2,
+                                bottom=2,
+                                padding=ft.padding.symmetric(horizontal=4, vertical=1),
+                                border_radius=4,
+                                bgcolor=ft.Colors.BLACK87,
+                                content=ft.Text(f"🎬 {scene.start_sec:.0f}s", size=9, color=ft.Colors.WHITE),
+                            ),
+                        ],
+                    )
+                else:
+                    thumb_box = thumb_img_ctrl
             else:
                 thumb_box = ft.Container(
                     width=72,
@@ -1158,6 +1617,152 @@ def build_shorts_editor_view(
                 )
 
             bn = os.path.basename(scene.media_path or "") or "(파일 없음)"
+            show_blur_btn = scene.media_type == "image" and not is_visual_card_path(scene.media_path)
+            header_actions: List[ft.Control] = [
+                ft.IconButton(icon=ft.Icons.ARROW_UPWARD, icon_size=16, tooltip="위로", on_click=lambda _, m=move_fn: m(-1)),
+                ft.IconButton(icon=ft.Icons.ARROW_DOWNWARD, icon_size=16, tooltip="아래로", on_click=lambda _, m=move_fn: m(1)),
+            ]
+            if show_blur_btn:
+                header_actions.append(ft.TextButton("🛡️ 블러", tooltip="이 장면 제3자/얼굴 모자이크", on_click=blur_fn))
+            if scene.media_type == "image" and get_original_photo_path(scene.media_path):
+                header_actions.append(ft.TextButton("↩️ 원본", tooltip="모자이크 전 원본으로 되돌리기", on_click=restore_fn))
+            header_actions.extend(
+                [
+                    ft.TextButton("🎬 교체" if cur_mode == "reel" else "📷 교체", on_click=rep_fn),
+                    ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=16, icon_color=ft.Colors.RED_600, tooltip="삭제", on_click=del_fn),
+                ]
+            )
+
+            scene_body_controls: List[ft.Control] = [
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.Text(f"장면 #{idx + 1} · {bn}", size=12, weight=ft.FontWeight.BOLD, expand=True),
+                        ft.Row(spacing=2, controls=header_actions),
+                    ],
+                )
+            ]
+
+            if cur_mode == "news" and str(getattr(scene, "fact_source", "") or "").strip():
+                scene_body_controls.append(
+                    ft.Text(
+                        f"📎 자료 출처: {str(scene.fact_source).strip()}",
+                        size=11,
+                        color=ft.Colors.RED_800,
+                        weight=ft.FontWeight.W_600,
+                    )
+                )
+
+            if cur_mode == "reel" and scene.media_type == "video":
+                sf_val = f"{float(getattr(scene, 'speed_factor', 1.0) or 1.0):.2g}"
+                sf_opts = list(_SPEED_FACTOR_OPTIONS)
+                if not any(k == sf_val for k, _ in sf_opts):
+                    sf_opts.append((sf_val, f"{sf_val}x"))
+                zm_val = f"{float(getattr(scene, 'video_zoom', 1.0) or 1.0):.1f}"
+                zm_opts = list(_VIDEO_ZOOM_OPTIONS)
+                if not any(k == zm_val for k, _ in zm_opts):
+                    zm_opts.append((zm_val, f"{zm_val}x"))
+                scene_body_controls.append(
+                    ft.Row(
+                        spacing=8,
+                        wrap=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.TextField(
+                                label="시작(초)",
+                                value=f"{float(scene.start_sec or 0.0):.1f}",
+                                width=82,
+                                dense=True,
+                                text_size=12,
+                                on_change=start_ch,
+                            ),
+                            ft.Dropdown(
+                                label="길이(초)",
+                                value=dur_str,
+                                width=92,
+                                dense=True,
+                                text_size=12,
+                                options=[ft.dropdown.Option(d, f"{d}초") for d in dur_opts],
+                                on_change=dur_ch,
+                            ),
+                            ft.Dropdown(
+                                label="배속",
+                                value=sf_val,
+                                width=116,
+                                dense=True,
+                                text_size=12,
+                                options=[ft.dropdown.Option(k, lbl) for k, lbl in sf_opts],
+                                on_change=speed_ch,
+                            ),
+                            ft.Dropdown(
+                                label="줌 확대",
+                                value=zm_val,
+                                width=116,
+                                dense=True,
+                                text_size=12,
+                                options=[ft.dropdown.Option(k, lbl) for k, lbl in zm_opts],
+                                on_change=zoom_ch,
+                            ),
+                            ft.Checkbox(label="역재생", value=bool(getattr(scene, "reverse", False)), on_change=rev_ch),
+                            ft.Checkbox(label="현장음", value=bool(scene.keep_original_audio), on_change=aud_ch),
+                        ],
+                    )
+                )
+                scene_body_controls.append(
+                    ft.Row(
+                        spacing=8,
+                        controls=[
+                            ft.TextField(
+                                label="짧은 화면 자막 (비워도 됨)",
+                                value=scene.caption,
+                                expand=True,
+                                dense=True,
+                                text_size=12,
+                                on_change=cap_ch,
+                            ),
+                        ],
+                    )
+                )
+            else:
+                scene_body_controls.append(
+                    ft.Row(
+                        spacing=8,
+                        controls=[
+                            ft.TextField(
+                                label="보도 자막 (*강조*)" if cur_mode == "news" else "화면 자막 (*강조*)",
+                                value=scene.caption,
+                                expand=True,
+                                dense=True,
+                                text_size=12,
+                                on_change=cap_ch,
+                            ),
+                            ft.Dropdown(
+                                label="길이(초)",
+                                value=dur_str,
+                                width=98,
+                                dense=True,
+                                text_size=12,
+                                options=[ft.dropdown.Option(d, f"{d}초") for d in dur_opts],
+                                on_change=dur_ch,
+                            ),
+                            opt_ctrl,
+                        ],
+                    )
+                )
+                if cur_mode != "reel":
+                    scene_body_controls.append(
+                        ft.TextField(
+                            label="뉴스 보도 내레이션 대본" if cur_mode == "news" else "AI 성우 내레이션 대본",
+                            value=scene.narration,
+                            multiline=True,
+                            min_lines=2,
+                            max_lines=3,
+                            text_size=12,
+                            dense=True,
+                            on_change=nar_ch,
+                        )
+                    )
+
             rows.append(
                 ft.Container(
                     padding=10,
@@ -1172,55 +1777,7 @@ def build_shorts_editor_view(
                             ft.Column(
                                 expand=True,
                                 spacing=6,
-                                controls=[
-                                    ft.Row(
-                                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                                        controls=[
-                                            ft.Text(f"장면 #{idx + 1} · {bn}", size=12, weight=ft.FontWeight.BOLD, expand=True),
-                                            ft.Row(
-                                                spacing=2,
-                                                controls=[
-                                                    ft.IconButton(icon=ft.Icons.ARROW_UPWARD, icon_size=16, tooltip="위로", on_click=lambda _, m=move_fn: m(-1)),
-                                                    ft.IconButton(icon=ft.Icons.ARROW_DOWNWARD, icon_size=16, tooltip="아래로", on_click=lambda _, m=move_fn: m(1)),
-                                                    ft.TextButton("🛡️ 블러", tooltip="이 장면 제3자/얼굴 모자이크", on_click=blur_fn),
-                                                    *(
-                                                        [ft.TextButton("↩️ 원본", tooltip="모자이크 전 원본으로 되돌리기", on_click=restore_fn)]
-                                                        if (scene.media_type == "image" and get_original_photo_path(scene.media_path))
-                                                        else []
-                                                    ),
-                                                    ft.TextButton("📷 교체", on_click=rep_fn),
-                                                    ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=16, icon_color=ft.Colors.RED_600, tooltip="삭제", on_click=del_fn),
-                                                ],
-                                            ),
-                                        ],
-                                    ),
-                                    ft.Row(
-                                        spacing=8,
-                                        controls=[
-                                            ft.TextField(label="화면 자막 (*강조*)", value=scene.caption, expand=True, dense=True, text_size=12, on_change=cap_ch),
-                                            ft.Dropdown(
-                                                label="길이(초)",
-                                                value=dur_str,
-                                                width=98,
-                                                dense=True,
-                                                text_size=12,
-                                                options=[ft.dropdown.Option(d, f"{d}초") for d in dur_opts],
-                                                on_change=dur_ch,
-                                            ),
-                                            opt_ctrl,
-                                        ],
-                                    ),
-                                    ft.TextField(
-                                        label="AI 성우 내레이션 대본",
-                                        value=scene.narration,
-                                        multiline=True,
-                                        min_lines=2,
-                                        max_lines=3,
-                                        text_size=12,
-                                        dense=True,
-                                        on_change=nar_ch,
-                                    ),
-                                ],
+                                controls=scene_body_controls,
                             ),
                         ],
                     ),
@@ -1234,17 +1791,34 @@ def build_shorts_editor_view(
         try:
             item = _current_item()
             sb: ShortsStoryboard = item["sb"]
+            mode = _current_mode()
+            meta = EDITOR_MODE_META.get(mode, EDITOR_MODE_META["shorts"])
             did = str(item.get("draft_id") or "")
             ep_part = f" · {sb.episode_number}/{sb.total_episodes}부" if sb.total_episodes > 1 else ""
+            header_title_text.value = meta["header"]
+            header_title_text.color = meta["color"]
             header_sub_text.value = f"{'초안 ID: ' + did if did else '세션 편집 중'}{ep_part}"
+            settings_title_text.value = meta["settings_title"]
+            scenes_title_text.value = meta["scenes_title"]
+            preview_title_text.value = meta["preview_title"]
+            summary_title_text.value = meta["summary_title"]
+            upload_title_text.value = meta["upload_title"]
+            try:
+                page.title = meta["window_title"]
+            except Exception:
+                pass
 
             hook_field.value = sb.hook_text
             title_field.value = sb.title
             thumb_field.value = sb.thumbnail_title
             cta_field.value = sb.ending_cta
             tags_field.value = " ".join(f"#{t}" for t in sb.hashtags)
-            theme_dd.value = sb.theme if any(k == sb.theme for k, _ in _THEME_OPTIONS) else "action"
-            voice_dd.value = sb.voice_style if sb.voice_style in VOICE_PROFILES else "female_bright"
+            theme_dd.value = sb.theme if any(k == sb.theme for k, _ in _SHORTS_THEME_OPTIONS) else "action"
+            voice_dd.value = sb.voice_style if sb.voice_style in VOICE_PROFILES else ("hyunsu_news" if mode == "news" and "hyunsu_news" in VOICE_PROFILES else "female_bright")
+            rp_val = str(getattr(sb.render, "reel_preset", "auto") or "auto")
+            reel_preset_dd.value = rp_val if any(k == rp_val for k, _ in _REEL_PRESET_OPTIONS) else "auto"
+            cg_val = str(getattr(sb.render, "color_grade", "") or "")
+            color_grade_dd.value = cg_val if any(k == cg_val for k, _ in _COLOR_GRADE_OPTIONS) else ""
             if not str(sb.bgm_path or "").strip():
                 bgm_dd.value = "none"
             elif str(sb.bgm_path).strip().lower() == "auto":
@@ -1265,8 +1839,8 @@ def build_shorts_editor_view(
                     bgm_dd.options = bgm_options
                     matched_opt_key = custom_bgm_key
                 bgm_dd.value = matched_opt_key or "auto"
-            outro_sw.value = bool(sb.outro.enabled)
-            ticker_sw.value = bool(getattr(sb.render, "show_top_ticker", True))
+            outro_sw.value = False if mode in ("reel", "news") else bool(sb.outro.enabled)
+            ticker_sw.value = False if mode == "reel" else bool(getattr(sb.render, "show_top_ticker", True))
             ticker_field.value = str(getattr(sb.render, "top_ticker_text", "") or "")
             t_dur_val = float(getattr(sb.render, "target_duration_sec", 0.0) or 0.0)
             t_key = str(int(round(t_dur_val))) if t_dur_val > 0 else "0"
@@ -1276,14 +1850,67 @@ def build_shorts_editor_view(
             sp_val = str(getattr(sb.render, "speech_speed", "normal") or "normal")
             speed_dd.value = sp_val if sp_val in ("slow", "normal", "fast") else "normal"
             dynamic_cut_sw.value = bool(getattr(sb.render, "dynamic_cut_split", True))
-            is_news = is_news_editor_item(item, sb)
-            if is_news:
+
+            if mode == "reel":
+                theme_dd.visible = False
+                voice_dd.visible = False
+                reel_preset_dd.visible = True
+                color_grade_dd.visible = True
+                cta_field.visible = False
+                pacing_compress_row.visible = False
+                ticker_row.visible = False
+                switches_row.visible = False
+                news_fact_banner.visible = False
+                btn_auto_blur.visible = False
+                btn_add_media.text = "➕ 영상 컷 추가"
+                btn_add_media.bgcolor = ft.Colors.PINK_600
+                cb_yt.label = "🎬 유튜브"
+                cb_ig.visible = True
+                cb_ig.disabled = False
+                cb_fb.visible = True
+                cb_fb.disabled = False
+                btn_upload.text = "🚀 릴스 업로드"
+                btn_upload.bgcolor = ft.Colors.PINK_700
+                btn_save.text = "💾 릴스 초안 저장"
+                btn_schedule_top.visible = True
+                btn_schedule_draft.visible = True
+                routed_plats = resolve_editor_initial_platforms(item, sb)
+                cb_yt.value = "youtube" in routed_plats
+                cb_ig.value = "instagram" in routed_plats
+                cb_fb.value = "facebook" in routed_plats
+            elif mode == "news":
+                theme_dd.visible = False
+                voice_dd.visible = True
+                reel_preset_dd.visible = False
+                color_grade_dd.visible = False
+                cta_field.visible = False
+                pacing_compress_row.visible = True
+                ticker_row.visible = True
+                switches_row.visible = True
+                outro_sw.visible = False
+                dynamic_cut_sw.visible = True
+                btn_auto_blur.visible = True
+                btn_add_media.text = "➕ 뉴스 자료 추가"
+                btn_add_media.bgcolor = ft.Colors.RED_700
+                notes = list(getattr(sb, "fact_check_notes", None) or [])
+                srcs = sorted({sc.fact_source for sc in sb.scenes if getattr(sc, "fact_source", "")})
+                fact_lines: List[str] = []
+                if notes:
+                    fact_lines.append("🔍 팩트체크 메모: " + " | ".join(notes[:3]))
+                if srcs:
+                    fact_lines.append("📎 근거 출처: " + ", ".join(srcs[:5]))
+                if not fact_lines:
+                    fact_lines.append("📰 뉴스 전용 모드: 도장 아웃트로·도장 대기함·인스타/페북 업로드가 완전 차단됩니다.")
+                news_fact_banner_text.value = "\n".join(fact_lines)
+                news_fact_banner.visible = True
                 news_yt_ok = bool(get_connection_status(config_path=config_path).get("youtube_news", {}).get("connected"))
                 cb_yt.label = "📺 뉴스 전용 유튜브"
                 cb_yt.value = news_yt_ok
                 cb_yt.disabled = False
+                cb_ig.visible = False
                 cb_ig.value = False
                 cb_ig.disabled = True
+                cb_fb.visible = False
                 cb_fb.value = False
                 cb_fb.disabled = True
                 yt_priv_dd.value = "unlisted"
@@ -1293,8 +1920,24 @@ def build_shorts_editor_view(
                 btn_schedule_top.visible = False
                 btn_schedule_draft.visible = False
             else:
+                theme_dd.visible = True
+                voice_dd.visible = True
+                reel_preset_dd.visible = False
+                color_grade_dd.visible = False
+                cta_field.visible = True
+                pacing_compress_row.visible = True
+                ticker_row.visible = True
+                switches_row.visible = True
+                outro_sw.visible = True
+                dynamic_cut_sw.visible = True
+                news_fact_banner.visible = False
+                btn_auto_blur.visible = True
+                btn_add_media.text = "➕ 사진·영상 장면 추가"
+                btn_add_media.bgcolor = ft.Colors.TEAL_600
                 cb_yt.label = "🎬 유튜브"
+                cb_ig.visible = True
                 cb_ig.disabled = False
+                cb_fb.visible = True
                 cb_fb.disabled = False
                 btn_upload.text = "🚀 SNS 업로드"
                 btn_upload.bgcolor = ft.Colors.BLUE_700
@@ -1310,7 +1953,7 @@ def build_shorts_editor_view(
             _rebuild_scene_rows()
             _refresh_cover_preview(sync=False)
             _refresh_output_buttons()
-            if _needs_duration_compression(sb, t_dur_val, margin_sec=5.0):
+            if mode != "reel" and _needs_duration_compression(sb, t_dur_val, margin_sec=5.0):
                 _, est_sec = estimate_storyboard_duration(sb)
                 status_text.value = (
                     f"⚠️ 현재 대본은 약 {est_sec:.1f}초(목표 {int(round(t_dur_val))}초 초과)입니다. "
@@ -1826,7 +2469,12 @@ def build_shorts_editor_view(
                 )
             finally:
                 state["busy"] = False
-                btn_upload.text = "📺 뉴스 유튜브 업로드" if is_news else "🚀 SNS 업로드"
+                cur_m = _current_mode()
+                btn_upload.text = (
+                    "📺 뉴스 유튜브 업로드"
+                    if cur_m == "news"
+                    else ("🚀 릴스 업로드" if cur_m == "reel" else "🚀 SNS 업로드")
+                )
                 progress_bar.visible = False
                 _refresh_output_buttons()
                 _safe_page_update(page)
@@ -1899,6 +2547,8 @@ def build_shorts_editor_view(
         _run_compress(raw_t, save_as_new_if_missing=False, reason_prefix="")
 
     theme_dd.on_change = _on_theme_change
+    reel_preset_dd.on_change = _on_pacing_option_change
+    color_grade_dd.on_change = _on_pacing_option_change
     target_dur_dd.on_change = _on_target_dur_change
     speed_dd.on_change = _on_pacing_option_change
     dynamic_cut_sw.on_change = _on_pacing_option_change
@@ -1920,7 +2570,7 @@ def build_shorts_editor_view(
                 ft.Column(
                     spacing=2,
                     controls=[
-                        ft.Text("✏️ 라이온 숏츠 커스텀 에디터 (독립 새 창)", size=17, weight=ft.FontWeight.BOLD, color=ft.Colors.INDIGO_900),
+                        header_title_text,
                         header_sub_text,
                     ],
                 ),
@@ -1993,6 +2643,30 @@ def build_shorts_editor_view(
 
         threading.Thread(target=_bg_all, daemon=True).start()
 
+    pacing_compress_row = ft.Row([target_dur_dd, speed_dd, btn_compress], spacing=8, wrap=True)
+    ticker_row = ft.Row([ticker_sw, ticker_field], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+    switches_row = ft.Row([outro_sw, dynamic_cut_sw], spacing=14, wrap=True)
+    btn_auto_blur = ft.OutlinedButton(
+        text="🛡️ 초상권 자동 모자이크",
+        on_click=_on_auto_privacy_blur_click,
+    )
+    video_only_exts = sorted(ext.lstrip(".") for ext in VIDEO_EXTS)
+    btn_add_media = ft.ElevatedButton(
+        text="➕ 사진·영상 장면 추가",
+        icon=ft.Icons.ADD_PHOTO_ALTERNATE,
+        bgcolor=ft.Colors.TEAL_600,
+        color=ft.Colors.WHITE,
+        on_click=lambda _: pick_files_cross_platform(
+            add_media_picker,
+            _apply_added_media_paths,
+            prompt="추가할 동영상을 선택하세요" if _current_mode() == "reel" else "추가할 사진·영상을 선택하세요",
+            allowed_extensions=video_only_exts if _current_mode() == "reel" else allowed_exts,
+            allow_multiple=True,
+            callback_slot=add_picker_slot,
+            on_error=lambda m: _notify(page, m, ft.Colors.RED_700),
+        ),
+    )
+
     left_col = ft.ListView(
         expand=3,
         spacing=10,
@@ -2006,14 +2680,15 @@ def build_shorts_editor_view(
                 content=ft.Column(
                     spacing=8,
                     controls=[
-                        ft.Text("1) 제목 · 훅 · 성우 · BGM 설정", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_GREY_900),
+                        settings_title_text,
+                        news_fact_banner,
                         ft.Row([hook_field, title_field], spacing=8),
                         ft.Row([thumb_field, cta_field], spacing=8),
                         tags_field,
-                        ft.Row([theme_dd, voice_dd, bgm_dd], spacing=8, wrap=True),
-                        ft.Row([target_dur_dd, speed_dd, btn_compress], spacing=8, wrap=True),
-                        ft.Row([ticker_sw, ticker_field], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                        ft.Row([outro_sw, dynamic_cut_sw], spacing=14, wrap=True),
+                        ft.Row([theme_dd, voice_dd, reel_preset_dd, color_grade_dd, bgm_dd], spacing=8, wrap=True),
+                        pacing_compress_row,
+                        ticker_row,
+                        switches_row,
                     ],
                 ),
             ),
@@ -2028,30 +2703,13 @@ def build_shorts_editor_view(
                         ft.Row(
                             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                             controls=[
-                                ft.Text("2) 장면별 사진·영상 · 자막 · 성우 대본 편집", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_GREY_900),
+                                scenes_title_text,
                                 ft.Row(
                                     spacing=6,
                                     wrap=True,
                                     controls=[
-                                        ft.OutlinedButton(
-                                            text="🛡️ 초상권 자동 모자이크",
-                                            on_click=_on_auto_privacy_blur_click,
-                                        ),
-                                        ft.ElevatedButton(
-                                            text="➕ 사진·영상 장면 추가",
-                                            icon=ft.Icons.ADD_PHOTO_ALTERNATE,
-                                            bgcolor=ft.Colors.TEAL_600,
-                                            color=ft.Colors.WHITE,
-                                            on_click=lambda _: pick_files_cross_platform(
-                                                add_media_picker,
-                                                _apply_added_media_paths,
-                                                prompt="추가할 사진·영상을 선택하세요",
-                                                allowed_extensions=allowed_exts,
-                                                allow_multiple=True,
-                                                callback_slot=add_picker_slot,
-                                                on_error=lambda m: _notify(page, m, ft.Colors.RED_700),
-                                            ),
-                                        ),
+                                        btn_auto_blur,
+                                        btn_add_media,
                                     ],
                                 ),
                             ],
@@ -2152,7 +2810,7 @@ def build_shorts_editor_view(
                 ft.Row(
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     controls=[
-                        ft.Text("9:16 커버 미리보기", size=14, weight=ft.FontWeight.BOLD),
+                        preview_title_text,
                         ft.OutlinedButton("🔄 미리보기 갱신", on_click=_refresh_cover_preview),
                     ],
                 ),
@@ -2161,7 +2819,7 @@ def build_shorts_editor_view(
                 status_text,
                 ft.Row([btn_play_mp4, btn_open_dir], spacing=8, alignment=ft.MainAxisAlignment.CENTER),
                 ft.Divider(height=8, color=ft.Colors.BLUE_GREY_100),
-                ft.Text("📄 전체 성우 대본 미리보기", size=13, weight=ft.FontWeight.BOLD),
+                summary_title_text,
                 ft.Container(
                     width=360,
                     height=120,
@@ -2172,7 +2830,7 @@ def build_shorts_editor_view(
                     content=ft.Column([script_preview_text], scroll=ft.ScrollMode.AUTO, spacing=4),
                 ),
                 ft.Divider(height=8, color=ft.Colors.BLUE_GREY_100),
-                ft.Text("바로 SNS 업로드", size=13, weight=ft.FontWeight.BOLD),
+                upload_title_text,
                 ft.Row([cb_yt, cb_ig, cb_fb], wrap=True, spacing=6, alignment=ft.MainAxisAlignment.CENTER),
                 ft.Row([yt_priv_dd, btn_schedule_draft], wrap=True, spacing=8, alignment=ft.MainAxisAlignment.CENTER),
                 upload_result_txt,
@@ -2539,15 +3197,17 @@ def open_blog_shorts_series_popup(
     return dlg
 
 
-def _standalone_main(draft_id: str = "", session_file: str = "") -> None:
+def _standalone_main(draft_id: str = "", session_file: str = "", editor_mode: str = "") -> None:
     def _target(page: ft.Page) -> None:
-        page.title = "✏️ 라이온 숏츠 커스텀 에디터"
+        m = str(editor_mode or "").strip().lower()
+        meta = EDITOR_MODE_META.get(m, EDITOR_MODE_META["shorts"])
+        page.title = meta["window_title"]
         page.window.width = 1240
         page.window.height = 840
         page.theme_mode = ft.ThemeMode.LIGHT
         page.bgcolor = ft.Colors.BLUE_GREY_50
         page.padding = 12
-        page.add(build_shorts_editor_view(page, draft_id=draft_id, session_file=session_file))
+        page.add(build_shorts_editor_view(page, draft_id=draft_id, session_file=session_file, editor_mode=m))
 
     ft.app(target=_target)
 
@@ -2556,5 +3216,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Lion Shorts Custom Editor Window")
     parser.add_argument("--draft-id", default="", help="Queued draft ID to edit")
     parser.add_argument("--session-file", default="", help="Temporary session JSON path")
+    parser.add_argument("--mode", default="", help="Dedicated editor mode: shorts | reel | news")
     args = parser.parse_args()
-    _standalone_main(draft_id=args.draft_id, session_file=args.session_file)
+    _standalone_main(draft_id=args.draft_id, session_file=args.session_file, editor_mode=args.mode)

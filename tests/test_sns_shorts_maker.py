@@ -6539,6 +6539,76 @@ class TestShortsEngine(unittest.TestCase):
                 client._dispatch_command("retry_pending", {"action": "approve_shorts_draft", "draft_id": d_news["draft_id"]})
             self.assertIn("뉴스 영상", str(nctx.exception))
 
+    def test_three_mode_editor_separation_and_video_frame_capture(self) -> None:
+        import base64
+        import subprocess
+        from modules.sns.media_utils import find_ffmpeg
+        from modules.sns.models import ShortsStoryboard
+        from modules.sns.shorts_editor_window import (
+            EDITOR_MODE_META,
+            _SHORTS_THEME_OPTIONS,
+            _extract_video_frame_pil,
+            _video_frame_to_base64_jpeg,
+            is_news_editor_item,
+            is_reel_editor_item,
+            resolve_editor_mode,
+        )
+
+        sb_shorts = ShortsStoryboard(title="도장 숏츠", theme="action")
+        sb_reel = ShortsStoryboard(title="현장 릴스", theme="reel")
+        sb_news = ShortsStoryboard(title="합기도 뉴스", theme="news")
+
+        self.assertTrue(is_reel_editor_item({"source_type": "field_reel"}, sb_shorts))
+        self.assertTrue(is_reel_editor_item({"source_type": "drive_reel"}, sb_shorts))
+        self.assertTrue(is_reel_editor_item({"source_type": "studio"}, sb_reel))
+        self.assertFalse(is_reel_editor_item({"source_type": "blog"}, sb_shorts))
+
+        # Priority: news > reel > forced_mode > shorts
+        self.assertEqual(resolve_editor_mode({"source_type": "news"}, sb_reel, forced_mode="reel"), "news")
+        self.assertEqual(resolve_editor_mode({"source_type": "field_reel"}, sb_shorts, forced_mode="shorts"), "reel")
+        self.assertEqual(resolve_editor_mode({"source_type": "drive_reel"}, sb_shorts), "reel")
+        self.assertEqual(resolve_editor_mode({"source_type": "blog"}, sb_shorts), "shorts")
+        self.assertEqual(resolve_editor_mode({}, None, forced_mode="reel"), "reel")
+        self.assertEqual(resolve_editor_mode({}, None, forced_mode="news"), "news")
+        self.assertEqual(resolve_editor_mode({}, None, forced_mode="invalid"), "shorts")
+
+        # Distinct titles & Dojang theme dropdown excludes news/reel
+        titles = {EDITOR_MODE_META[m]["window_title"] for m in ("shorts", "reel", "news")}
+        self.assertEqual(len(titles), 3)
+        shorts_theme_keys = {k for k, _ in _SHORTS_THEME_OPTIONS}
+        self.assertNotIn("news", shorts_theme_keys)
+        self.assertNotIn("reel", shorts_theme_keys)
+        self.assertEqual(shorts_theme_keys, {"action", "kids", "series"})
+
+        # Real video frame capture on a tiny synthetic MP4
+        ffmpeg = find_ffmpeg()
+        syn_mp4 = os.path.join(self.tmp_dir, "syn_reel_clip.mp4")
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x568:d=1.5:r=15",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                syn_mp4,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        pil_frame = _extract_video_frame_pil(syn_mp4, sec=0.5)
+        self.assertIsNotNone(pil_frame)
+        self.assertEqual(pil_frame.size, (320, 568))
+        b64 = _video_frame_to_base64_jpeg(syn_mp4, sec=0.5)
+        self.assertTrue(len(b64) > 100)
+        decoded = base64.b64decode(b64)
+        self.assertTrue(decoded.startswith(b"\xff\xd8"))
+
 
 if __name__ == "__main__":
     unittest.main()
