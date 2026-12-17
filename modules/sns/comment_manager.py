@@ -478,6 +478,7 @@ def classify_comment(
             }
 
         # AI requested but unavailable -> NEVER auto-post identical boilerplate; hold for retry
+        missing_keys = not gem_key and not openai_key
         print("[Step 2] [CommentManager] AI 답글 생성 실패 -> 획일적 복붙 방지를 위해 자동 답글 보류")
         return {
             "priority": "red" if has_red_kw else "green",
@@ -488,6 +489,7 @@ def classify_comment(
             "suggested_reply": "",
             "ai_generated": False,
             "reply_pending_ai": True,
+            "skip_reason": "AI 키 미설정(직접 답글)" if missing_keys else "",
         }
 
     # 3. Deterministic offline mode (use_ai=False, e.g. unit tests)
@@ -530,6 +532,17 @@ def _send_platform_reply(
     if plat == "facebook":
         return reply_facebook_comment(comment_id, reply_text, config_path=config_path)
     raise ValueError(f"지원하지 않는 플랫폼입니다: {platform}")
+
+
+def _resolve_external_reply_state(c: Dict[str, Any]) -> tuple[bool, bool, str]:
+    """Determine (owner_replied, external_replies_unknown, owner_reply_text) from fetched comment metadata."""
+    hor = c.get("has_owner_reply")
+    rcnt = int(c.get("reply_count") or 0)
+    if hor is True:
+        return True, False, str(c.get("owner_reply_text") or "").strip()
+    if hor is False:
+        return False, False, ""
+    return False, (rcnt > 0), ""
 
 
 def sync_and_triage_comments(
@@ -593,11 +606,16 @@ def sync_and_triage_comments(
             if t.get("comment_id")
         }
 
-    recent_sent_replies: List[str] = [
-        str(it.get("reply_text") or "").strip()
+    replied_entries = [
+        it
         for it in existing_list
         if it.get("replied") and str(it.get("reply_text") or "").strip()
-    ][:10]
+    ]
+    replied_entries.sort(key=lambda it: str(it.get("replied_at") or it.get("synced_at") or ""))
+    recent_sent_replies: List[str] = [
+        str(it.get("reply_text") or "").strip()
+        for it in replied_entries[-10:]
+    ]
 
     new_count = 0
     auto_replied_count = 0
@@ -614,6 +632,7 @@ def sync_and_triage_comments(
 
         pub_ts = str(c.get("published_at") or c.get("created_at") or "").strip()
         v_title = str(c.get("video_title") or "").strip()
+        owner_replied, external_replies_unknown, owner_reply_text = _resolve_external_reply_state(c)
         key = f"{plat}:{cid}"
 
         if key in by_key:
@@ -621,9 +640,27 @@ def sync_and_triage_comments(
             if v_title and not prev_entry.get("video_title"):
                 prev_entry["video_title"] = v_title
             if prev_entry.get("replied"):
-                continue
-            if int(c.get("reply_count") or 0) > 0:
+                if (
+                    c.get("has_owner_reply") is False
+                    and not str(prev_entry.get("reply_mode") or "").strip()
+                    and not str(prev_entry.get("reply_text") or "").strip()
+                ):
+                    prev_entry["replied"] = False
+                else:
+                    if owner_replied and not str(prev_entry.get("reply_mode") or "").strip():
+                        prev_entry["reply_mode"] = "external"
+                        if owner_reply_text and not str(prev_entry.get("reply_text") or "").strip():
+                            prev_entry["reply_text"] = owner_reply_text
+                    continue
+            if owner_replied:
                 prev_entry["replied"] = True
+                prev_entry["reply_mode"] = "external"
+                if owner_reply_text:
+                    prev_entry["reply_text"] = owner_reply_text
+                continue
+            if external_replies_unknown:
+                prev_entry["auto_reply_allowed"] = False
+                prev_entry["auto_reply_skipped_reason"] = "대댓글 있음(직접 확인)"
                 continue
             prev_pub = str(prev_entry.get("published_at") or prev_entry.get("created_at") or pub_ts)
             if _is_comment_too_old_for_auto_reply(prev_pub, max_age_days=max_comment_age_days):
@@ -657,6 +694,10 @@ def sync_and_triage_comments(
                 prev_entry["suggested_reply"] = fresh["suggested_reply"]
                 prev_entry["ai_generated"] = bool(fresh.get("ai_generated"))
                 prev_entry["reply_pending_ai"] = bool(fresh.get("reply_pending_ai"))
+                if fresh.get("skip_reason"):
+                    prev_entry["auto_reply_skipped_reason"] = str(fresh.get("skip_reason") or "")
+                elif prev_entry.get("auto_reply_skipped_reason") == "AI 키 미설정(직접 답글)":
+                    prev_entry["auto_reply_skipped_reason"] = ""
 
             can_retry_reply = (
                 not prev_entry.get("replied")
@@ -684,33 +725,43 @@ def sync_and_triage_comments(
             continue
 
         new_count += 1
-        already_has_reply = int(c.get("reply_count") or 0) > 0
+        already_has_reply = owner_replied
+        skip_auto_external = external_replies_unknown
         too_old = _is_comment_too_old_for_auto_reply(pub_ts, max_age_days=max_comment_age_days)
         triage = classify_comment(
             c.get("text", ""),
             author=c.get("author", ""),
             platform=plat,
-            use_ai=(use_ai and not too_old and not already_has_reply),
+            use_ai=(use_ai and not too_old and not already_has_reply and not skip_auto_external),
             video_title=v_title,
             recent_replies=recent_sent_replies[-6:],
         )
 
+        skip_reason_val = (
+            f"오래된 댓글({max_comment_age_days}일 초과)"
+            if too_old
+            else (
+                "대댓글 있음(직접 확인)"
+                if skip_auto_external
+                else str(triage.get("skip_reason") or "")
+            )
+        )
         entry = {
             **c,
             "platform": plat,
             "video_title": v_title,
             "priority": triage["priority"],
             "category": triage["category"],
-            "auto_reply_allowed": False if too_old else bool(triage["auto_reply_allowed"]),
-            "auto_reply_skipped_reason": f"오래된 댓글({max_comment_age_days}일 초과)" if too_old else "",
+            "auto_reply_allowed": False if (too_old or skip_auto_external) else bool(triage["auto_reply_allowed"]),
+            "auto_reply_skipped_reason": skip_reason_val,
             "needs_attention": triage["needs_attention"],
             "is_tip": bool(triage.get("is_tip")),
             "suggested_reply": triage["suggested_reply"],
             "ai_generated": bool(triage.get("ai_generated")),
             "reply_pending_ai": bool(triage.get("reply_pending_ai")),
             "replied": already_has_reply,
-            "reply_mode": "",
-            "reply_text": "",
+            "reply_mode": "external" if owner_replied else "",
+            "reply_text": owner_reply_text if owner_replied else "",
             "replied_at": "",
             "reply_attempts": 0,
             "resolved": False,

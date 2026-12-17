@@ -6211,9 +6211,13 @@ class TestShortsEngine(unittest.TestCase):
         )
 
         lock_cfg = os.path.join(self.tmp_dir, "news_lock_settings.json")
+        empty_res_dir = os.path.join(self.tmp_dir, "empty_res")
+        os.makedirs(empty_res_dir, exist_ok=True)
         with (
             patch.dict(os.environ, {"LION_NEWS_TAB_PW_HASH": "", "LION_NEWS_TAB_PASSWORD": ""}, clear=False),
             patch("modules.sns.token_store._load_dotenv_news_lock_values", return_value={}),
+            patch("modules.sns.token_store.get_resource_path", side_effect=lambda rel: os.path.join(empty_res_dir, rel)),
+            patch("modules.sns.token_store.get_config_dir", return_value=empty_res_dir),
         ):
             self.assertFalse(has_news_tab_password_configured(settings_path=lock_cfg))
             self.assertFalse(verify_news_tab_password("", settings_path=lock_cfg))
@@ -6241,6 +6245,299 @@ class TestShortsEngine(unittest.TestCase):
             self.assertFalse(is_news_tab_unlocked_on_machine(settings_path=lock_cfg))
             self.assertFalse(verify_news_tab_password("lion-admin-99", settings_path=lock_cfg))
             self.assertTrue(verify_news_tab_password("new-secret-77", settings_path=lock_cfg))
+
+    def test_cross_audit_fixes_news_hash_bundle_dev_mode_comment_replies_and_routing(self) -> None:
+        from datetime import datetime, timedelta
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import modules.sns.comment_manager as cm
+        from modules.mobile_portal_client import MobilePortalClient
+        from modules.sns.blog_to_shorts import enqueue_shorts_draft
+        from modules.sns.models import ShortsStoryboard
+        from modules.sns.shorts_editor_window import is_news_editor_item, resolve_editor_initial_platforms
+        from modules.sns.token_store import get_configured_news_tab_hash, is_developer_machine
+        from modules.sns.youtube_uploader import fetch_youtube_comments
+
+        # 1) Bundled hash-only config/news_lock_hash.json works on clean distributed PCs
+        bundled_hash_path = os.path.abspath(os.path.join("config", "news_lock_hash.json"))
+        self.assertTrue(os.path.isfile(bundled_hash_path))
+        with open(bundled_hash_path, "r", encoding="utf-8") as f:
+            bundled_data = json.load(f)
+        self.assertEqual(set(bundled_data.keys()), {"hash"})
+        self.assertTrue(str(bundled_data["hash"]).startswith("pbkdf2_sha256$120000$"))
+        clean_settings = os.path.join(self.tmp_dir, "clean_pc_settings.json")
+        with (
+            patch.dict(os.environ, {"LION_NEWS_TAB_PW_HASH": "", "LION_NEWS_TAB_PASSWORD": ""}, clear=False),
+            patch("modules.sns.token_store._load_dotenv_news_lock_values", return_value={}),
+        ):
+            self.assertEqual(get_configured_news_tab_hash(settings_path=clean_settings), bundled_data["hash"])
+
+        # is_developer_machine accepts DEVELOPER_MODE=true format
+        dev_tmp = os.path.join(self.tmp_dir, "dev_mod")
+        os.makedirs(dev_tmp, exist_ok=True)
+        dev_flag = os.path.join(dev_tmp, ".developer_mode")
+        with open(dev_flag, "w", encoding="utf-8") as f:
+            f.write("DEVELOPER_MODE=true\n# comment\n")
+        with (
+            patch.dict(os.environ, {"DEVELOPER_MODE_SECRET": ""}, clear=False),
+            patch("modules.sns.token_store.os.path.abspath", return_value=os.path.join(dev_tmp, "sns", "token_store.py")),
+        ):
+            self.assertTrue(is_developer_machine())
+
+        # 2) fetch_youtube_comments requests snippet,replies & distinguishes owner vs viewer follow-up
+        fake_yt = MagicMock()
+        fake_yt.commentThreads.return_value.list.return_value.execute.return_value = {
+            "items": [
+                {
+                    "id": "th_viewer_followup",
+                    "snippet": {
+                        "videoId": "v1",
+                        "totalReplyCount": 1,
+                        "topLevelComment": {
+                            "id": "c_viewer_followup",
+                            "snippet": {
+                                "authorDisplayName": "학부모A",
+                                "textDisplay": "수강료 궁금해요",
+                                "publishedAt": "2026-12-16T01:00:00Z",
+                            },
+                        },
+                    },
+                    "replies": {
+                        "comments": [
+                            {
+                                "snippet": {
+                                    "authorDisplayName": "학부모A",
+                                    "authorChannelId": {"value": "UC_VIEWER_A"},
+                                    "textDisplay": "7살이고 차량 되나요?",
+                                }
+                            }
+                        ]
+                    },
+                },
+                {
+                    "id": "th_owner_replied",
+                    "snippet": {
+                        "videoId": "v1",
+                        "totalReplyCount": 1,
+                        "topLevelComment": {
+                            "id": "c_owner_replied",
+                            "snippet": {
+                                "authorDisplayName": "시청자B",
+                                "textDisplay": "멋집니다!",
+                                "publishedAt": "2026-12-16T01:00:00Z",
+                            },
+                        },
+                    },
+                    "replies": {
+                        "comments": [
+                            {
+                                "snippet": {
+                                    "authorDisplayName": "라이온체육관",
+                                    "authorChannelId": {"value": "UC_DOJANG"},
+                                    "textDisplay": "감사합니다!",
+                                }
+                            }
+                        ]
+                    },
+                },
+                {
+                    "id": "th_truncated",
+                    "snippet": {
+                        "videoId": "v1",
+                        "totalReplyCount": 8,
+                        "topLevelComment": {
+                            "id": "c_truncated",
+                            "snippet": {
+                                "authorDisplayName": "시청자C",
+                                "textDisplay": "질문 있어요",
+                                "publishedAt": "2026-12-16T01:00:00Z",
+                            },
+                        },
+                    },
+                    "replies": {
+                        "comments": [
+                            {
+                                "snippet": {
+                                    "authorDisplayName": "다른시청자",
+                                    "authorChannelId": {"value": "UC_OTHER"},
+                                    "textDisplay": "저도 궁금해요",
+                                }
+                            }
+                        ]
+                    },
+                },
+            ]
+        }
+        fake_yt.videos.return_value.list.return_value.execute.return_value = {"items": []}
+        with patch(
+            "modules.sns.youtube_uploader.get_youtube_config",
+            return_value={"channel_id": "UC_DOJANG", "channel_title": "라이온체육관"},
+        ):
+            yt_rows = fetch_youtube_comments(service=fake_yt)
+        self.assertEqual(fake_yt.commentThreads.return_value.list.call_args.kwargs.get("part"), "snippet,replies")
+        by_cid = {r["comment_id"]: r for r in yt_rows}
+        self.assertIs(by_cid["c_viewer_followup"]["has_owner_reply"], False)
+        self.assertIs(by_cid["c_owner_replied"]["has_owner_reply"], True)
+        self.assertEqual(by_cid["c_owner_replied"]["owner_reply_text"], "감사합니다!")
+        self.assertIsNone(by_cid["c_truncated"]["has_owner_reply"])
+
+        # 3) sync_and_triage_comments: viewer follow-up is NOT marked replied, unknown replies NOT marked replied,
+        #    and recent_sent_replies passes the NEWEST replies (not oldest!) to AI prompt
+        inbox_p = os.path.join(self.tmp_dir, "audit_inbox.json")
+        tip_p = os.path.join(self.tmp_dir, "audit_tips.json")
+        now_dt = datetime.now()
+        recent_iso = (now_dt - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        seeded_inbox = [
+            {
+                "platform": "youtube",
+                "comment_id": f"old_rep_{i:02d}",
+                "author": f"유저{i:02d}",
+                "text": "응원해요",
+                "replied": True,
+                "reply_mode": "auto",
+                "reply_text": f"SENT_REPLY_{i:02d}",
+                "replied_at": f"2026-12-{1 + i:02d}T10:00:00",
+                "synced_at": f"2026-12-{1 + i:02d}T10:00:00",
+            }
+            for i in range(12)
+        ]
+        # Legacy false positive entry (replied=True with empty reply_mode & reply_text) should self-heal
+        seeded_inbox.append(
+            {
+                "platform": "youtube",
+                "comment_id": "c_viewer_followup",
+                "author": "학부모A",
+                "text": "수강료 궁금해요",
+                "published_at": recent_iso,
+                "replied": True,
+                "reply_mode": "",
+                "reply_text": "",
+                "synced_at": "2026-12-16T10:00:00",
+            }
+        )
+        cm.save_comment_inbox(seeded_inbox, inbox_path=inbox_p)
+
+        ai_resp = MagicMock()
+        ai_resp.ok = True
+        ai_resp.status_code = 200
+        ai_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "priority": "red",
+                                        "reason": "수강료 문의",
+                                        "suggested_reply": "수강료와 차량 운행 안내 편하게 도와드리겠습니다!",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        fetched_batch = [
+            {
+                "platform": "youtube",
+                "comment_id": "c_viewer_followup",
+                "author": "학부모A",
+                "text": "수강료 궁금해요",
+                "published_at": recent_iso,
+                "reply_count": 1,
+                "has_owner_reply": False,
+                "owner_reply_text": "",
+            },
+            {
+                "platform": "youtube",
+                "comment_id": "c_owner_replied",
+                "author": "시청자B",
+                "text": "멋집니다!",
+                "published_at": recent_iso,
+                "reply_count": 1,
+                "has_owner_reply": True,
+                "owner_reply_text": "감사합니다!",
+            },
+            {
+                "platform": "youtube",
+                "comment_id": "c_truncated",
+                "author": "시청자C",
+                "text": "질문 있어요",
+                "published_at": recent_iso,
+                "reply_count": 8,
+                "has_owner_reply": None,
+                "owner_reply_text": "",
+            },
+        ]
+        with (
+            patch("modules.sns.comment_manager.get_connection_status", return_value={"youtube": {"connected": True}, "instagram": {"connected": False}, "facebook": {"connected": False}}),
+            patch("modules.sns.comment_manager.fetch_youtube_comments", return_value=fetched_batch),
+            patch("modules.sns.comment_manager._resolve_api_keys", return_value=("fake-gem", "")),
+            patch("modules.sns.comment_manager.requests.post", return_value=ai_resp) as mock_post,
+            patch("modules.sns.comment_manager.reply_youtube_comment") as mock_reply,
+        ):
+            cm.sync_and_triage_comments(
+                auto_reply_green=True,
+                auto_reply_red=True,
+                use_ai=True,
+                inbox_path=inbox_p,
+                tip_queue_path=tip_p,
+            )
+        # Only c_viewer_followup was auto-replied (self-healed from legacy false positive!)
+        mock_reply.assert_called_once()
+        self.assertEqual(mock_reply.call_args[0][0], "c_viewer_followup")
+        # Prompt received newest replies (SENT_REPLY_11) and NOT oldest (SENT_REPLY_00)
+        sent_prompt = mock_post.call_args[1]["json"]["contents"][0]["parts"][0]["text"]
+        self.assertIn("SENT_REPLY_11", sent_prompt)
+        self.assertNotIn("SENT_REPLY_00", sent_prompt)
+        saved_by_id = {it["comment_id"]: it for it in cm.load_comment_inbox(inbox_path=inbox_p)}
+        self.assertTrue(saved_by_id["c_owner_replied"]["replied"])
+        self.assertEqual(saved_by_id["c_owner_replied"]["reply_mode"], "external")
+        self.assertEqual(saved_by_id["c_owner_replied"]["reply_text"], "감사합니다!")
+        # Truncated thread must NOT be falsely marked replied=True (keeps manual reply open)
+        self.assertFalse(saved_by_id["c_truncated"]["replied"])
+        self.assertFalse(saved_by_id["c_truncated"]["auto_reply_allowed"])
+        self.assertIn("대댓글", saved_by_id["c_truncated"]["auto_reply_skipped_reason"])
+
+        # 4) Editor helpers honor preferred_platforms and isolate news
+        sb_news = ShortsStoryboard(title="뉴스 테스트", theme="news")
+        sb_reel = ShortsStoryboard(title="릴스 테스트", theme="reel")
+        self.assertTrue(is_news_editor_item({"source_type": "news"}, sb_reel))
+        self.assertTrue(is_news_editor_item({"source_type": "studio"}, sb_news))
+        self.assertEqual(resolve_editor_initial_platforms({"source_type": "news", "preferred_platforms": ["youtube"]}, sb_news), [])
+        self.assertEqual(
+            resolve_editor_initial_platforms({"source_type": "field_reel", "preferred_platforms": ["instagram", "facebook"]}, sb_reel),
+            ["instagram", "facebook"],
+        )
+        self.assertEqual(
+            resolve_editor_initial_platforms({"source_type": "field_reel", "scheduled_platforms": ["youtube"]}, sb_reel),
+            ["youtube"],
+        )
+
+        # 5) Mobile Portal honors preferred_platforms & blocks news drafts
+        q_p = os.path.join(self.tmp_dir, "portal_routing_q.json")
+        d_reel = enqueue_shorts_draft(
+            sb_reel,
+            source_type="field_reel",
+            queue_path=q_p,
+            extra_fields={"preferred_platforms": ["instagram", "facebook"]},
+        )
+        d_news = enqueue_shorts_draft(sb_news, source_type="news", queue_path=q_p)
+        client = MobilePortalClient(app=SimpleNamespace(settings={}, scheduler=None), config_path=os.path.join(self.tmp_dir, "mp_cfg.json"))
+        all_conn = {"youtube": {"connected": True}, "instagram": {"connected": True}, "facebook": {"connected": True}}
+        with (
+            patch("modules.sns.blog_to_shorts._get_draft_queue_path", return_value=q_p),
+            patch("modules.sns.token_store.get_connection_status", return_value=all_conn),
+            patch("modules.sns.blog_to_shorts.approve_and_publish_draft", return_value={"succeeded": ["instagram", "facebook"], "success_msgs": ["IG", "FB"], "failure_msgs": []}) as mock_pub,
+        ):
+            client._dispatch_command("retry_pending", {"action": "approve_shorts_draft", "draft_id": d_reel["draft_id"]})
+            self.assertEqual(mock_pub.call_args.kwargs["platforms"], ["instagram", "facebook"])
+            with self.assertRaises(RuntimeError) as nctx:
+                client._dispatch_command("retry_pending", {"action": "approve_shorts_draft", "draft_id": d_news["draft_id"]})
+            self.assertIn("뉴스 영상", str(nctx.exception))
 
 
 if __name__ == "__main__":

@@ -272,21 +272,24 @@ def fetch_youtube_comments(
 ) -> List[Dict[str, Any]]:
     """Fetch recent top-level comments on a specific video or across the connected channel."""
     yt = service if service is not None else _build_youtube_service(config_path=config_path, account=account)
+    yt_cfg = get_youtube_config(config_path=config_path, account=account)
+    own_ch_id = str(yt_cfg.get("channel_id") or "").strip()
+    own_ch_title = str(yt_cfg.get("channel_title") or "").strip().lower()
     params: Dict[str, Any] = {
-        "part": "snippet",
+        "part": "snippet,replies",
         "maxResults": max(1, min(50, int(max_results or 25))),
         "textFormat": "plainText",
     }
     if video_id:
         params["videoId"] = video_id
     else:
-        yt_cfg = get_youtube_config(config_path=config_path, account=account)
-        ch_id = str(yt_cfg.get("channel_id") or "").strip()
+        ch_id = own_ch_id
         if not ch_id:
             ch_resp = yt.channels().list(part="id", mine=True).execute()
             items = ch_resp.get("items") or []
             if items:
                 ch_id = str(items[0].get("id") or "")
+                own_ch_id = ch_id
         if not ch_id:
             return []
         params["allThreadsRelatedToChannelId"] = ch_id
@@ -302,6 +305,21 @@ def fetch_youtube_comments(
         vid = str(t_snip.get("videoId") or c_snip.get("videoId") or "")
         if not cid:
             continue
+        total_replies = int(t_snip.get("totalReplyCount", 0) or 0)
+        inline_replies = ((thread.get("replies") or {}).get("comments") or [])
+        has_owner_reply: Optional[bool] = False if total_replies == 0 else None
+        owner_reply_text = ""
+        for rep in inline_replies:
+            r_snip = rep.get("snippet") or {}
+            r_ch_id = str((r_snip.get("authorChannelId") or {}).get("value") or "").strip()
+            r_author = str(r_snip.get("authorDisplayName") or "").strip().lower()
+            if (own_ch_id and r_ch_id and r_ch_id == own_ch_id) or (
+                own_ch_title and r_author and r_author == own_ch_title
+            ):
+                has_owner_reply = True
+                owner_reply_text = str(r_snip.get("textDisplay") or r_snip.get("textOriginal") or "").strip()
+        if has_owner_reply is None and total_replies > 0 and inline_replies and len(inline_replies) >= total_replies:
+            has_owner_reply = False
         results.append({
             "platform": "youtube",
             "comment_id": cid,
@@ -311,7 +329,9 @@ def fetch_youtube_comments(
             "text": str(c_snip.get("textDisplay") or c_snip.get("textOriginal") or "").strip(),
             "published_at": str(c_snip.get("publishedAt") or ""),
             "permalink": f"https://www.youtube.com/watch?v={vid}&lc={cid}" if vid else "",
-            "reply_count": int(t_snip.get("totalReplyCount", 0) or 0),
+            "reply_count": total_replies,
+            "has_owner_reply": has_owner_reply,
+            "owner_reply_text": owner_reply_text,
         })
 
     # Batch-resolve video titles for context-aware AI replies (non-fatal if unavailable)

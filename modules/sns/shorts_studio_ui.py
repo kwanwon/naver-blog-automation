@@ -32,6 +32,8 @@ from modules.sns.blog_to_shorts import (
     plan_blog_to_shorts,
 )
 from modules.sns.comment_manager import (
+    _get_comment_inbox_path,
+    _get_tip_queue_path,
     get_comment_auto_settings,
     load_comment_inbox,
     load_tip_queue,
@@ -287,6 +289,7 @@ def build_shorts_studio_tab(
         "news_storyboard": None,
         "news_series_storyboards": [],
         "news_active_series_idx": 0,
+        "news_episode_outputs": {},
         "news_output_mp4": "",
         "news_thumb_jpg": "",
         "news_unlocked": is_news_tab_unlocked_on_machine(),
@@ -894,10 +897,28 @@ def build_shorts_studio_tab(
         state["news_media_paths"] = expand_media_inputs(list(state.get("news_media_paths") or []) + picked)
         _refresh_news_media_summary()
 
+    def _sync_news_episode_output_state(ep_idx: Optional[int] = None) -> None:
+        idx = int(state.get("news_active_series_idx") or 0) if ep_idx is None else int(ep_idx)
+        ep_map = state.get("news_episode_outputs")
+        ep_out = ep_map.get(idx, {}) if isinstance(ep_map, dict) else {}
+        mp4 = str(ep_out.get("mp4") or "").strip()
+        if not (mp4 and os.path.isfile(mp4)):
+            mp4 = ""
+        thumb = str(ep_out.get("thumb") or "").strip()
+        if not (thumb and os.path.isfile(thumb)):
+            thumb = ""
+        state["news_output_mp4"] = mp4
+        state["news_thumb_jpg"] = thumb
+        btn_news_play.disabled = not bool(mp4)
+        btn_news_thumb.disabled = not bool(thumb)
+        _sync_news_upload_btn_state()
+
     def _clear_news_workspace(_e=None) -> None:
         state["news_media_paths"] = []
         state["case_folder_path"] = ""
+        state["news_episode_outputs"] = {}
         news_memo_field.value = ""
+        _sync_news_episode_output_state(0)
         _refresh_news_media_summary()
         _notify("뉴스 자료 및 메모를 비웠습니다.", ft.Colors.BLUE_GREY_700)
 
@@ -974,6 +995,7 @@ def build_shorts_studio_tab(
             state["news_active_series_idx"] = idx
             state["news_storyboard"] = sbs[idx]
             news_series_field.value = sbs[idx].series_name
+            _sync_news_episode_output_state(idx)
             _refresh_news_preview()
 
     def _apply_picked_case_folder(folder_path: str) -> None:
@@ -2089,6 +2111,7 @@ def build_shorts_studio_tab(
                 state["news_series_storyboards"] = sbs
                 state["news_active_series_idx"] = 0
                 state["news_storyboard"] = sbs[0]
+                state["news_episode_outputs"] = {}
                 news_overview_text.value = (
                     f"📚 뉴스 AI 추천 스토리라인: 총 {len(sbs)}부작 "
                     f"({plan.get('official_event_name') or plan.get('series_name')}) — {plan.get('rationale', '')}"
@@ -2146,6 +2169,7 @@ def build_shorts_studio_tab(
                 state["news_series_storyboards"] = [sb]
                 state["news_active_series_idx"] = 0
                 state["news_storyboard"] = sb
+                state["news_episode_outputs"] = {}
                 news_overview_text.value = f"📰 단편 뉴스 기획 완료 ({len(sb.scenes)}컷)"
                 _select_news_episode(0, skip_sync=True)
                 news_status_text.value = "✅ 단편 뉴스 기획 완료! 아래 버튼으로 렌더링하거나 새 창에서 편집하세요."
@@ -2168,6 +2192,7 @@ def build_shorts_studio_tab(
         if nsb is None:
             _notify("먼저 뉴스 기획서를 만들어주세요.", ft.Colors.ORANGE_700)
             return
+        render_idx = int(state.get("news_active_series_idx") or 0)
         news_progress_bar.visible = True
         news_progress_bar.value = None
         news_status_text.value = "🎬 뉴스 영상 렌더링 중 (로컬 저장 · 도장 자동 업로드 안 함)..."
@@ -2188,12 +2213,14 @@ def build_shorts_studio_tab(
                 final_mp4 = render_storyboard(nsb, out_mp4, on_progress=_on_prog)
                 thumb_cand = f"{os.path.splitext(final_mp4)[0]}_thumb.jpg"
                 thumb_ok = thumb_cand if os.path.isfile(thumb_cand) else ""
-                state["news_output_mp4"] = final_mp4
-                state["news_thumb_jpg"] = thumb_ok
-                btn_news_play.disabled = not os.path.isfile(final_mp4)
-                btn_news_thumb.disabled = not bool(thumb_ok)
+                ep_outputs = state.get("news_episode_outputs")
+                if not isinstance(ep_outputs, dict):
+                    ep_outputs = {}
+                    state["news_episode_outputs"] = ep_outputs
+                ep_outputs[render_idx] = {"mp4": final_mp4, "thumb": thumb_ok}
+                if int(state.get("news_active_series_idx") or 0) == render_idx:
+                    _sync_news_episode_output_state(render_idx)
                 btn_news_copy_meta.disabled = False
-                _sync_news_upload_btn_state()
                 news_status_text.value = (
                     f"🎉 뉴스 영상 로컬 저장 완료: {os.path.basename(final_mp4)} (도장 채널 대기함 미등록 · 별도 보관)"
                 )
@@ -3417,19 +3444,26 @@ def build_shorts_studio_tab(
 
             res_fn = _make_resolve_fn(item)
 
-            if is_replied:
-                rep_mode = str(item.get("reply_mode") or "")
-                mode_lbl = "✅ 직접 답글 완료" if rep_mode == "manual" else "✅ 자동 답글 완료"
+            rep_mode = str(item.get("reply_mode") or "").strip()
+            sent_txt = str(item.get("reply_text") or "").strip()
+            is_verified_replied = is_replied and (rep_mode in ("auto", "manual", "external") or bool(sent_txt))
+
+            if is_verified_replied:
+                if rep_mode == "manual":
+                    mode_lbl = "✅ 직접 답글 완료"
+                elif rep_mode == "external":
+                    mode_lbl = "✅ 채널 직접 답글 확인됨"
+                else:
+                    mode_lbl = "✅ 자동 답글 완료"
                 rep_at = str(item.get("replied_at") or "").replace("T", " ")[5:16]
                 status_tag = f"{mode_lbl} ({rep_at})" if rep_at else mode_lbl
-                sent_txt = str(item.get("reply_text") or item.get("suggested_reply") or "").strip()
                 bottom_ctrl: ft.Control = ft.Container(
                     padding=ft.padding.symmetric(horizontal=10, vertical=6),
                     border_radius=6,
                     bgcolor=ft.Colors.WHITE,
                     border=ft.border.all(1, ft.Colors.GREEN_200),
                     content=ft.Text(
-                        f"💬 등록된 답글: {sent_txt}" if sent_txt else "💬 답글이 이미 등록되었습니다.",
+                        f"💬 등록된 답글: {sent_txt}" if sent_txt else "💬 채널 답글이 이미 등록되었습니다.",
                         size=12,
                         color=ft.Colors.GREEN_900,
                         selectable=True,
@@ -3437,7 +3471,9 @@ def build_shorts_studio_tab(
                 )
             else:
                 skip_reason = str(item.get("auto_reply_skipped_reason") or "").strip()
-                if prio == "yellow":
+                if is_replied:
+                    status_tag = "💬 기존 대댓글 있음 (직접 답글 가능)"
+                elif prio == "yellow":
                     status_tag = "🟡 직접 답글 필요 (자동 차단)"
                 elif skip_reason:
                     status_tag = f"⏸️ {skip_reason}"
@@ -3633,6 +3669,7 @@ def build_shorts_studio_tab(
                             pass
                     pw_input.value = ""
                     _refresh_subtab_labels()
+                    _refresh_sns_status_badges()
                     _render_news_tips()
                     _render_comment_inbox()
                     if len(subtab_panels) > 3:
@@ -4558,6 +4595,8 @@ def build_shorts_studio_tab(
             "queue": _get_draft_queue_path(),
             "history": get_upload_history_path(),
             "creds": get_sns_credentials_path(),
+            "comments": _get_comment_inbox_path(),
+            "tips": _get_tip_queue_path(),
         }
 
         def _file_sig(path: str) -> tuple[int, int]:
@@ -4588,6 +4627,20 @@ def build_shorts_studio_tab(
                     if cur_sigs["creds"] != prev_sigs["creds"]:
                         prev_sigs["creds"] = cur_sigs["creds"]
                         _refresh_sns_status_badges()
+                    if cur_sigs["comments"] != prev_sigs["comments"]:
+                        prev_sigs["comments"] = cur_sigs["comments"]
+                        if state.get("active_subtab") != 4 or len(comment_inbox_col.controls) <= 1:
+                            _render_comment_inbox()
+                        else:
+                            live_comments = load_comment_inbox()
+                            state["must_see_count"] = sum(
+                                1 for it in live_comments if it.get("needs_attention") and not it.get("resolved")
+                            )
+                            _refresh_subtab_labels()
+                            _safe_update()
+                    if cur_sigs["tips"] != prev_sigs["tips"]:
+                        prev_sigs["tips"] = cur_sigs["tips"]
+                        _render_news_tips()
                 except Exception:
                     break
 

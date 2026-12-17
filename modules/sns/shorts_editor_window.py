@@ -57,7 +57,42 @@ from modules.sns.storage_cleanup import (
 )
 from modules.sns.token_store import get_connection_status
 from modules.sns.tts_narrator import VOICE_PROFILES
+from modules.sns.youtube_uploader import upload_youtube_short
 from utils.path_utils import get_app_data_dir
+
+_VALID_SNS_PLATFORMS = ("youtube", "instagram", "facebook")
+
+
+def is_news_editor_item(item: Optional[Dict[str, Any]], sb: Optional[ShortsStoryboard] = None) -> bool:
+    """Return True if an editor session item belongs to isolated News mode (must never touch Dojang SNS)."""
+    st = str((item or {}).get("source_type") or "").strip().lower()
+    if st == "news":
+        return True
+    target_sb = sb if sb is not None else (item or {}).get("sb")
+    return bool(target_sb is not None and str(getattr(target_sb, "theme", "") or "").strip().lower() == "news")
+
+
+def resolve_editor_initial_platforms(
+    item: Optional[Dict[str, Any]],
+    sb: Optional[ShortsStoryboard] = None,
+) -> List[str]:
+    """Resolve initial Dojang SNS checkboxes for an editor item, honoring preferred/scheduled platforms."""
+    if is_news_editor_item(item, sb):
+        return []
+    for key in ("preferred_platforms", "scheduled_platforms"):
+        raw = (item or {}).get(key)
+        if isinstance(raw, (list, tuple)):
+            cleaned: List[str] = []
+            for p in raw:
+                v = str(p or "").strip().lower()
+                if v in _VALID_SNS_PLATFORMS and v not in cleaned:
+                    cleaned.append(v)
+            if cleaned:
+                return cleaned
+    target_sb = sb if sb is not None else (item or {}).get("sb")
+    sb_theme = str(getattr(target_sb, "theme", "") or "").strip().lower() if target_sb is not None else ""
+    src_type = str((item or {}).get("source_type") or ("field_reel" if sb_theme == "reel" else "studio"))
+    return default_platforms_for_source_type(src_type)
 
 _THEME_OPTIONS = [
     ("action", "⚡ 파워 액션"),
@@ -439,6 +474,8 @@ def build_shorts_editor_view(
                     {
                         "draft_id": str(d.get("draft_id") or ""),
                         "source_type": str(d.get("source_type") or "blog"),
+                        "preferred_platforms": list(d.get("preferred_platforms") or []),
+                        "scheduled_platforms": list(d.get("scheduled_platforms") or []),
                         "output_mp4": str(d.get("output_mp4") or ""),
                         "thumbnail_path": str(d.get("thumbnail_path") or ""),
                         "rendered_bgm_path": str(d.get("rendered_bgm_path") or ""),
@@ -491,6 +528,8 @@ def build_shorts_editor_view(
                     {
                         "draft_id": str(d.get("draft_id") or ""),
                         "source_type": str(d.get("source_type") or "blog"),
+                        "preferred_platforms": list(d.get("preferred_platforms") or []),
+                        "scheduled_platforms": list(d.get("scheduled_platforms") or []),
                         "output_mp4": str(d.get("output_mp4") or ""),
                         "thumbnail_path": str(d.get("thumbnail_path") or ""),
                         "sb": ShortsStoryboard.from_dict(d.get("storyboard") or {}),
@@ -1237,14 +1276,35 @@ def build_shorts_editor_view(
             sp_val = str(getattr(sb.render, "speech_speed", "normal") or "normal")
             speed_dd.value = sp_val if sp_val in ("slow", "normal", "fast") else "normal"
             dynamic_cut_sw.value = bool(getattr(sb.render, "dynamic_cut_split", True))
-            item_src_type = str(
-                item.get("source_type")
-                or ("news" if sb.theme == "news" else ("field_reel" if sb.theme == "reel" else "studio"))
-            )
-            routed_plats = default_platforms_for_source_type(item_src_type)
-            cb_yt.value = "youtube" in routed_plats
-            cb_ig.value = "instagram" in routed_plats
-            cb_fb.value = "facebook" in routed_plats
+            is_news = is_news_editor_item(item, sb)
+            if is_news:
+                news_yt_ok = bool(get_connection_status(config_path=config_path).get("youtube_news", {}).get("connected"))
+                cb_yt.label = "📺 뉴스 전용 유튜브"
+                cb_yt.value = news_yt_ok
+                cb_yt.disabled = False
+                cb_ig.value = False
+                cb_ig.disabled = True
+                cb_fb.value = False
+                cb_fb.disabled = True
+                yt_priv_dd.value = "unlisted"
+                btn_upload.text = "📺 뉴스 유튜브 업로드"
+                btn_upload.bgcolor = ft.Colors.RED_700
+                btn_save.text = "💾 뉴스 편집 저장 (로컬)"
+                btn_schedule_top.visible = False
+                btn_schedule_draft.visible = False
+            else:
+                cb_yt.label = "🎬 유튜브"
+                cb_ig.disabled = False
+                cb_fb.disabled = False
+                btn_upload.text = "🚀 SNS 업로드"
+                btn_upload.bgcolor = ft.Colors.BLUE_700
+                btn_save.text = "💾 초안 저장"
+                btn_schedule_top.visible = True
+                btn_schedule_draft.visible = True
+                routed_plats = resolve_editor_initial_platforms(item, sb)
+                cb_yt.value = "youtube" in routed_plats
+                cb_ig.value = "instagram" in routed_plats
+                cb_fb.value = "facebook" in routed_plats
 
             _rebuild_ep_switcher()
             _rebuild_scene_rows()
@@ -1391,7 +1451,7 @@ def build_shorts_editor_view(
                     speech_speed=sp_val,
                     use_ai=True,
                 )
-                if save_as_new_if_missing and not target_item.get("draft_id"):
+                if save_as_new_if_missing and not target_item.get("draft_id") and not is_news_editor_item(target_item, sb):
                     saved_entry = enqueue_shorts_draft(
                         sb,
                         source_type=str(target_item.get("source_type") or "studio"),
@@ -1427,6 +1487,31 @@ def build_shorts_editor_view(
             return
         sb = _sync_fields_to_sb()
         item = _current_item()
+        if is_news_editor_item(item, sb):
+            item["dirty_since_render"] = True
+            plan_base = os.path.splitext(build_readable_output_filename(sb))[0]
+            local_plan = os.path.join(_get_outputs_dir(), f"{plan_base}_plan.json")
+            try:
+                sb.save(local_plan)
+            except Exception:
+                pass
+            if clean_sfile and os.path.isfile(clean_sfile):
+                try:
+                    with open(clean_sfile, "w", encoding="utf-8") as sf:
+                        json.dump(
+                            {
+                                "storyboards": [it["sb"].to_dict() for it in state["items"]],
+                                "active_index": state["active_idx"],
+                            },
+                            sf,
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                except Exception:
+                    pass
+            _notify(page, "📰 뉴스 편집 내용을 로컬에 저장했습니다. (도장 대기함에는 등록되지 않습니다)", ft.Colors.RED_700)
+            _load_active_episode_into_ui()
+            return
         if not item.get("draft_id"):
             saved_entry = enqueue_shorts_draft(sb, source_type=str(item.get("source_type") or "studio"), queue_path=queue_path)
             item["draft_id"] = str(saved_entry.get("draft_id") or "")
@@ -1545,20 +1630,35 @@ def build_shorts_editor_view(
     def _on_upload_click(_e) -> None:
         if state["busy"]:
             return
-        targets: List[str] = []
-        if cb_yt.value:
-            targets.append("youtube")
-        if cb_ig.value:
-            targets.append("instagram")
-        if cb_fb.value:
-            targets.append("facebook")
-        if not targets:
-            _notify(page, "업로드할 SNS를 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
-            return
-
         sb = _sync_fields_to_sb()
         item = _current_item()
+        is_news = is_news_editor_item(item, sb)
         did = str(item.get("draft_id") or "").strip()
+
+        if is_news:
+            if not cb_yt.value:
+                _notify(page, "뉴스 전용 유튜브 체크박스를 선택해주세요. (인스타·페북·도장 채널은 차단됩니다)", ft.Colors.ORANGE_700)
+                return
+            if not get_connection_status(config_path=config_path).get("youtube_news", {}).get("connected"):
+                _notify(
+                    page,
+                    "먼저 [뉴스 · 제보] 탭에서 [🔗 뉴스 전용 유튜브 연결]을 완료해주세요. (도장 채널 업로드는 차단됩니다)",
+                    ft.Colors.ORANGE_700,
+                )
+                return
+            targets: List[str] = ["youtube"]
+        else:
+            targets = []
+            if cb_yt.value:
+                targets.append("youtube")
+            if cb_ig.value:
+                targets.append("instagram")
+            if cb_fb.value:
+                targets.append("facebook")
+            if not targets:
+                _notify(page, "업로드할 SNS를 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
+                return
+
         if not did and not sb.scenes:
             _notify(page, "장면이 없어 업로드할 수 없습니다.", ft.Colors.ORANGE_700)
             return
@@ -1587,7 +1687,41 @@ def build_shorts_editor_view(
             title_for_dlg = sb.title or sb.hook_text or "라이온 숏츠 #Shorts"
             is_dirty = bool(item.get("dirty_since_render"))
             try:
-                if did:
+                if is_news:
+                    mp4 = "" if is_dirty else str(item.get("output_mp4") or "").strip()
+                    if not mp4 or not os.path.isfile(mp4):
+                        _on_up_progress(0, 1, "🎬 완성 뉴스 영상이 없어 먼저 렌더링 중...")
+                        render_sb = ShortsStoryboard.from_dict(sb.to_dict())
+                        mp4 = render_storyboard(
+                            render_sb,
+                            os.path.join(_get_outputs_dir(), build_readable_output_filename(render_sb)),
+                        )
+                        item["output_mp4"] = mp4
+                        item["rendered_bgm_path"] = render_sb.bgm_path
+                        item["dirty_since_render"] = False
+                        thumb_cand = f"{os.path.splitext(mp4)[0]}_thumb.jpg"
+                        if os.path.isfile(thumb_cand):
+                            item["thumbnail_path"] = thumb_cand
+                    _on_up_progress(1, 1, "📺 뉴스 전용 유튜브 채널에 업로드 중...")
+                    yt_res = upload_youtube_short(
+                        video_path=mp4,
+                        title=title_for_dlg,
+                        description=sb.description,
+                        tags=sb.hashtags,
+                        privacy_status=str(yt_priv_dd.value or "unlisted"),
+                        thumbnail_path=str(item.get("thumbnail_path") or ""),
+                        config_path=config_path,
+                        account="news",
+                    )
+                    news_url = str(yt_res.get("url") or "")
+                    pub = {
+                        "succeeded": ["youtube"],
+                        "failed": [],
+                        "results": {"youtube": yt_res},
+                        "success_msgs": [f"뉴스 전용 유튜브 ✅ {news_url}"],
+                        "failure_msgs": [],
+                    }
+                elif did:
                     if is_dirty:
                         item["output_mp4"] = ""
                         item["thumbnail_path"] = ""
@@ -1642,7 +1776,7 @@ def build_shorts_editor_view(
                 msgs = list(pub.get("success_msgs") or []) + list(pub.get("failure_msgs") or [])
                 summary_line = " | ".join(msgs) or "업로드 완료"
                 is_all_ok = bool(pub.get("succeeded")) and not bool(pub.get("failed"))
-                if is_all_ok:
+                if is_all_ok and not is_news:
                     if did:
                         item["output_mp4"] = ""
                         item["thumbnail_path"] = ""
@@ -1673,7 +1807,11 @@ def build_shorts_editor_view(
                     "업로드 결과: " + " / ".join(msgs),
                     ft.Colors.GREEN_700 if not pub.get("failed") else ft.Colors.ORANGE_800,
                 )
-                show_upload_result_dialog(page, title_for_dlg, pub_res=pub)
+                show_upload_result_dialog(
+                    page,
+                    f"[뉴스 채널] {title_for_dlg}" if is_news else title_for_dlg,
+                    pub_res=pub,
+                )
             except Exception as ex:
                 err_line = f"❌ 업로드 오류: {ex}"
                 status_text.value = err_line
@@ -1681,10 +1819,14 @@ def build_shorts_editor_view(
                 upload_result_txt.value = err_line
                 upload_result_txt.color = ft.Colors.RED_700
                 _notify(page, f"업로드 실패: {ex}", ft.Colors.RED_700)
-                show_upload_result_dialog(page, title_for_dlg, error_msg=str(ex))
+                show_upload_result_dialog(
+                    page,
+                    f"[뉴스 채널] {title_for_dlg}" if is_news else title_for_dlg,
+                    error_msg=str(ex),
+                )
             finally:
                 state["busy"] = False
-                btn_upload.text = "🚀 SNS 업로드"
+                btn_upload.text = "📺 뉴스 유튜브 업로드" if is_news else "🚀 SNS 업로드"
                 progress_bar.visible = False
                 _refresh_output_buttons()
                 _safe_page_update(page)
@@ -1924,6 +2066,15 @@ def build_shorts_editor_view(
     def _on_schedule_draft_click(_e) -> None:
         if state["busy"]:
             return
+        sb = _sync_fields_to_sb()
+        item = _current_item()
+        if is_news_editor_item(item, sb):
+            _notify(
+                page,
+                "📰 뉴스 영상은 도장 자동 예약에 등록할 수 없습니다. 뉴스 전용 유튜브로 직접 업로드해주세요.",
+                ft.Colors.ORANGE_700,
+            )
+            return
         targets: List[str] = []
         if cb_yt.value:
             targets.append("youtube")
@@ -1934,11 +2085,9 @@ def build_shorts_editor_view(
         if not targets:
             _notify(page, "예약할 SNS를 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
             return
-        sb = _sync_fields_to_sb()
         if not sb.scenes:
             _notify(page, "장면을 먼저 1개 이상 추가해주세요.", ft.Colors.ORANGE_700)
             return
-        item = _current_item()
         did = str(item.get("draft_id") or "").strip()
         is_dirty = bool(item.get("dirty_since_render"))
         if did:

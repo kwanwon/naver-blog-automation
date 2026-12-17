@@ -372,8 +372,11 @@ def is_developer_machine() -> bool:
         if os.path.isfile(p):
             try:
                 with open(p, "r", encoding="utf-8") as f:
-                    if f.read().strip() == "antigravity-dev-key-9988":
-                        return True
+                    raw = f.read()
+                if raw.strip() == "antigravity-dev-key-9988" or any(
+                    line.strip().lower() == "developer_mode=true" for line in raw.splitlines()
+                ):
+                    return True
             except OSError:
                 pass
     return False

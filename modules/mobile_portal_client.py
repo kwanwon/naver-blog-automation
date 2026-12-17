@@ -898,6 +898,7 @@ class MobilePortalClient:
 
         if effective_cmd == "approve_shorts_draft":
             from modules.sns.blog_to_shorts import approve_and_publish_draft, load_draft_queue, update_draft_preview_info
+            from modules.sns.publish_scheduler import _effective_routed_platforms
             from modules.sns.token_store import get_connection_status
 
             draft_id = str(payload.get("draft_id") or "").strip()
@@ -906,13 +907,29 @@ class MobilePortalClient:
             cur_items = load_draft_queue()
             cur_target = next((it for it in cur_items if it.get("draft_id") == draft_id), None) or {}
             prev_storage_path = str(cur_target.get("preview_storage_path") or "").strip()
+            cur_sb = cur_target.get("storyboard") if isinstance(cur_target.get("storyboard"), dict) else {}
+            if (
+                str(cur_target.get("source_type") or "").strip().lower() == "news"
+                or str(cur_sb.get("theme") or "").strip().lower() == "news"
+            ):
+                raise RuntimeError(
+                    "뉴스 영상은 도장 채널로 업로드할 수 없습니다. PC [뉴스 · 제보] 탭에서 뉴스 전용 유튜브로 올려주세요."
+                )
 
             req_plats = payload.get("platforms")
             if isinstance(req_plats, list) and req_plats:
                 platforms = [str(p).strip().lower() for p in req_plats if str(p).strip()]
             else:
                 st_map = get_connection_status()
-                platforms = [p for p in ("youtube", "instagram", "facebook") if st_map.get(p, {}).get("connected")]
+                connected = [p for p in ("youtube", "instagram", "facebook") if st_map.get(p, {}).get("connected")]
+                routed = _effective_routed_platforms(cur_target) if cur_target else list(connected)
+                if cur_target and not routed:
+                    raise RuntimeError("뉴스 영상은 도장 채널로 업로드할 수 없습니다.")
+                platforms = [p for p in routed if p in connected]
+                if not platforms:
+                    if not connected:
+                        raise RuntimeError("연결된 SNS 계정(유튜브·인스타·페북)이 없습니다.")
+                    raise RuntimeError(f"선택된 채널({', '.join(routed)}) 계정이 연결되어 있지 않습니다.")
             if not platforms:
                 raise RuntimeError("연결된 SNS 계정(유튜브·인스타·페북)이 없습니다.")
             pub_res = approve_and_publish_draft(
