@@ -29,6 +29,8 @@ _INBOX_LOCK = threading.RLock()
 _TIP_LOCK = threading.RLock()
 _COMMENT_BG_LOCK = threading.Lock()
 _LAST_COMMENT_BG_TS: float = 0.0
+_LAST_META_COMMENT_BG_TS: float = 0.0
+DEFAULT_META_BG_SYNC_INTERVAL_MIN: int = 120
 _UNSAFE_URL_RE = re.compile(
     r"(?:https?://|www\.|bit\.ly/|t\.me/|open\.kakao\.com|[a-zA-Z0-9-]+\.(?:com|kr|net|org|io|co\.kr)\b)",
     re.IGNORECASE,
@@ -553,26 +555,44 @@ def sync_and_triage_comments(
     inbox_path: Optional[str] = None,
     tip_queue_path: Optional[str] = None,
     max_comment_age_days: int = 30,
+    platforms: Optional[Sequence[str]] = None,
+    meta_limit_items: int = 5,
 ) -> Dict[str, Any]:
     """Fetch comments across connected SNS accounts, triage into 3 tiers, queue tips, and AI auto-reply."""
-    print("[Step 1] [CommentManager] 유튜브·인스타·페북 댓글 통합 수집 시작 (상태: 시도)")
+    allowed_platforms = (
+        {str(p or "").strip().lower() for p in platforms if str(p or "").strip()}
+        if platforms is not None
+        else {"youtube", "instagram", "facebook"}
+    )
+    safe_meta_limit = max(1, min(10, int(meta_limit_items or 5)))
+    plat_names = [
+        lbl
+        for key, lbl in (("youtube", "유튜브"), ("instagram", "인스타"), ("facebook", "페북"))
+        if key in allowed_platforms
+    ]
+    plat_label = "·".join(plat_names) or "SNS"
+    print(f"[Step 1] [CommentManager] {plat_label} 댓글 통합 수집 시작 (상태: 시도)")
     status = get_connection_status(config_path=config_path)
     fetched: List[Dict[str, Any]] = []
     errors: List[str] = []
 
-    if status.get("youtube", {}).get("connected"):
+    if "youtube" in allowed_platforms and status.get("youtube", {}).get("connected"):
         try:
             fetched.extend(fetch_youtube_comments(max_results=20, config_path=config_path))
         except Exception as ex:
             errors.append(f"유튜브 댓글 조회 실패: {ex}")
-    if status.get("instagram", {}).get("connected"):
+    if "instagram" in allowed_platforms and status.get("instagram", {}).get("connected"):
         try:
-            fetched.extend(fetch_instagram_comments(limit_media=5, limit_comments=15, config_path=config_path))
+            fetched.extend(
+                fetch_instagram_comments(limit_media=safe_meta_limit, limit_comments=15, config_path=config_path)
+            )
         except Exception as ex:
             errors.append(f"인스타 댓글 조회 실패: {ex}")
-    if status.get("facebook", {}).get("connected"):
+    if "facebook" in allowed_platforms and status.get("facebook", {}).get("connected"):
         try:
-            fetched.extend(fetch_facebook_comments(limit_posts=5, limit_comments=15, config_path=config_path))
+            fetched.extend(
+                fetch_facebook_comments(limit_posts=safe_meta_limit, limit_comments=15, config_path=config_path)
+            )
         except Exception as ex:
             errors.append(f"페북 댓글 조회 실패: {ex}")
 
@@ -837,11 +857,30 @@ def get_comment_auto_settings(settings_path: Optional[str] = None) -> Dict[str, 
         interval_min = max(5, min(120, int(data.get("comment_sync_interval_min", 15) or 15)))
     except (TypeError, ValueError):
         interval_min = 15
+    try:
+        meta_interval_min = max(
+            30,
+            min(
+                720,
+                int(
+                    data.get("comment_meta_sync_interval_min", DEFAULT_META_BG_SYNC_INTERVAL_MIN)
+                    or DEFAULT_META_BG_SYNC_INTERVAL_MIN
+                ),
+            ),
+        )
+    except (TypeError, ValueError):
+        meta_interval_min = DEFAULT_META_BG_SYNC_INTERVAL_MIN
+    try:
+        last_meta_sync_ts = float(data.get("comment_last_meta_sync_ts", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        last_meta_sync_ts = 0.0
     return {
         "auto_sync_enabled": bool(data.get("comment_auto_sync_enabled", True)),
         "auto_reply_green": bool(data.get("comment_auto_reply_green", True)),
         "auto_reply_red": bool(data.get("comment_auto_reply_red", True)),
         "sync_interval_min": interval_min,
+        "meta_sync_interval_min": meta_interval_min,
+        "last_meta_sync_ts": last_meta_sync_ts,
     }
 
 
@@ -851,6 +890,7 @@ def save_comment_auto_settings(
     auto_reply_green: Optional[bool] = None,
     auto_reply_red: Optional[bool] = None,
     sync_interval_min: Optional[int] = None,
+    meta_sync_interval_min: Optional[int] = None,
     settings_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Persist background comment auto-sync and AI auto-reply settings atomically."""
@@ -863,6 +903,8 @@ def save_comment_auto_settings(
         updates["comment_auto_reply_red"] = bool(auto_reply_red)
     if sync_interval_min is not None:
         updates["comment_sync_interval_min"] = max(5, min(120, int(sync_interval_min)))
+    if meta_sync_interval_min is not None:
+        updates["comment_meta_sync_interval_min"] = max(30, min(720, int(meta_sync_interval_min)))
     if updates:
         update_sns_automation_settings(updates, settings_path=settings_path)
     return get_comment_auto_settings(settings_path=settings_path)
@@ -875,8 +917,8 @@ def maybe_sync_comments_background(
     tip_queue_path: Optional[str] = None,
     now_ts: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Throttled background runner called by the SNS daemon every ~15 minutes to fetch & AI-reply comments."""
-    global _LAST_COMMENT_BG_TS
+    """Throttled background runner called by the SNS daemon (YouTube ~15m, Meta ~120m with restart cooldown)."""
+    global _LAST_COMMENT_BG_TS, _LAST_META_COMMENT_BG_TS
     if not _COMMENT_BG_LOCK.acquire(blocking=False):
         return None
     try:
@@ -888,13 +930,49 @@ def maybe_sync_comments_background(
         if _LAST_COMMENT_BG_TS > 0.0 and (cur_ts - _LAST_COMMENT_BG_TS) < interval_sec:
             return None
         status = get_connection_status(config_path=config_path)
-        has_any_conn = any(
-            bool((status.get(p) or {}).get("connected"))
-            for p in ("youtube", "instagram", "facebook")
-        )
-        if not has_any_conn:
+        yt_connected = bool((status.get("youtube") or {}).get("connected"))
+        ig_connected = bool((status.get("instagram") or {}).get("connected"))
+        fb_connected = bool((status.get("facebook") or {}).get("connected"))
+        if not (yt_connected or ig_connected or fb_connected):
             return None
+
+        meta_interval_sec = float(cfg.get("meta_sync_interval_min", DEFAULT_META_BG_SYNC_INTERVAL_MIN)) * 60.0
+        persisted_meta_ts = float(cfg.get("last_meta_sync_ts", 0.0) or 0.0)
+        if settings_path is None:
+            effective_meta_ts = max(
+                _LAST_META_COMMENT_BG_TS,
+                persisted_meta_ts if persisted_meta_ts <= cur_ts else 0.0,
+            )
+        else:
+            effective_meta_ts = persisted_meta_ts if persisted_meta_ts <= cur_ts else 0.0
+        if effective_meta_ts > cur_ts:
+            effective_meta_ts = 0.0
+
+        meta_due = (ig_connected or fb_connected) and (
+            effective_meta_ts <= 0.0 or (cur_ts - effective_meta_ts) >= meta_interval_sec
+        )
+
+        target_platforms: List[str] = []
+        if yt_connected:
+            target_platforms.append("youtube")
+        if meta_due:
+            if ig_connected:
+                target_platforms.append("instagram")
+            if fb_connected:
+                target_platforms.append("facebook")
+
+        if not target_platforms:
+            return None
+
         _LAST_COMMENT_BG_TS = cur_ts
+        if meta_due:
+            if settings_path is None:
+                _LAST_META_COMMENT_BG_TS = cur_ts
+            try:
+                update_sns_automation_settings({"comment_last_meta_sync_ts": cur_ts}, settings_path=settings_path)
+            except Exception:
+                pass
+
         return sync_and_triage_comments(
             auto_reply_green=bool(cfg.get("auto_reply_green", True)),
             auto_reply_red=bool(cfg.get("auto_reply_red", True)),
@@ -903,6 +981,8 @@ def maybe_sync_comments_background(
             inbox_path=inbox_path,
             tip_queue_path=tip_queue_path,
             max_comment_age_days=30,
+            platforms=tuple(target_platforms),
+            meta_limit_items=3,
         )
     except Exception as ex:
         print(f"[Step 2] [CommentManager] 백그라운드 댓글 자동 동기화 오류: {ex} (상태: 실패)")

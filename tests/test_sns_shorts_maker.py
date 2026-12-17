@@ -6609,6 +6609,157 @@ class TestShortsEngine(unittest.TestCase):
         decoded = base64.b64decode(b64)
         self.assertTrue(decoded.startswith(b"\xff\xd8"))
 
+    def test_meta_background_comment_polling_throttle_and_restart_cooldown(self) -> None:
+        from unittest.mock import patch
+        import modules.sns.comment_manager as cm
+
+        cfg_p = os.path.join(self.tmp_dir, "meta_throttle_settings.json")
+        inbox_p = os.path.join(self.tmp_dir, "meta_throttle_inbox.json")
+        tip_p = os.path.join(self.tmp_dir, "meta_throttle_tips.json")
+
+        # 1) Default settings: YouTube 15m, Meta 120m (2 hours)
+        defaults = cm.get_comment_auto_settings(settings_path=cfg_p)
+        self.assertEqual(defaults["sync_interval_min"], 15)
+        self.assertEqual(defaults["meta_sync_interval_min"], 120)
+
+        all_conn = {
+            "youtube": {"connected": True},
+            "instagram": {"connected": True},
+            "facebook": {"connected": True},
+        }
+        cm._LAST_COMMENT_BG_TS = 0.0
+        with (
+            patch("modules.sns.comment_manager.get_connection_status", return_value=all_conn),
+            patch("modules.sns.comment_manager.sync_and_triage_comments", return_value={"fetched": 0}) as mock_sync,
+        ):
+            # First run: all 3 platforms fetched with lightweight meta_limit_items=3
+            r1 = cm.maybe_sync_comments_background(settings_path=cfg_p, inbox_path=inbox_p, tip_queue_path=tip_p, now_ts=10000.0)
+            self.assertIsNotNone(r1)
+            self.assertEqual(mock_sync.call_args.kwargs["platforms"], ("youtube", "instagram", "facebook"))
+            self.assertEqual(mock_sync.call_args.kwargs["meta_limit_items"], 3)
+            self.assertEqual(cm.get_comment_auto_settings(settings_path=cfg_p)["last_meta_sync_ts"], 10000.0)
+
+            # +16.6 min: YouTube runs, Meta skipped (inside 120m cooldown)
+            r2 = cm.maybe_sync_comments_background(settings_path=cfg_p, inbox_path=inbox_p, tip_queue_path=tip_p, now_ts=11000.0)
+            self.assertIsNotNone(r2)
+            self.assertEqual(mock_sync.call_args.kwargs["platforms"], ("youtube",))
+
+            # Simulated app restart (in-memory timer reset) at +33.3 min: persisted cooldown still skips Meta
+            cm._LAST_COMMENT_BG_TS = 0.0
+            r3 = cm.maybe_sync_comments_background(settings_path=cfg_p, inbox_path=inbox_p, tip_queue_path=tip_p, now_ts=12000.0)
+            self.assertIsNotNone(r3)
+            self.assertEqual(mock_sync.call_args.kwargs["platforms"], ("youtube",))
+
+            # +121.6 min: 2h cooldown elapsed -> Meta included again
+            r4 = cm.maybe_sync_comments_background(settings_path=cfg_p, inbox_path=inbox_p, tip_queue_path=tip_p, now_ts=17300.0)
+            self.assertIsNotNone(r4)
+            self.assertEqual(mock_sync.call_args.kwargs["platforms"], ("youtube", "instagram", "facebook"))
+            self.assertEqual(cm.get_comment_auto_settings(settings_path=cfg_p)["last_meta_sync_ts"], 17300.0)
+
+        # 2) Meta-only connected: skipped completely during 2h cooldown
+        meta_only = {
+            "youtube": {"connected": False},
+            "instagram": {"connected": True},
+            "facebook": {"connected": True},
+        }
+        cm._LAST_COMMENT_BG_TS = 0.0
+        with (
+            patch("modules.sns.comment_manager.get_connection_status", return_value=meta_only),
+            patch("modules.sns.comment_manager.sync_and_triage_comments", return_value={"fetched": 0}) as mock_sync,
+        ):
+            r_skip = cm.maybe_sync_comments_background(settings_path=cfg_p, inbox_path=inbox_p, tip_queue_path=tip_p, now_ts=18500.0)
+            self.assertIsNone(r_skip)
+            self.assertEqual(mock_sync.call_count, 0)
+
+        # 3) Manual sync_and_triage_comments() without platforms fetches all connected with default limit=5
+        with (
+            patch("modules.sns.comment_manager.get_connection_status", return_value=all_conn),
+            patch("modules.sns.comment_manager.fetch_youtube_comments", return_value=[]) as mock_yt,
+            patch("modules.sns.comment_manager.fetch_instagram_comments", return_value=[]) as mock_ig,
+            patch("modules.sns.comment_manager.fetch_facebook_comments", return_value=[]) as mock_fb,
+        ):
+            cm.sync_and_triage_comments(use_ai=False, inbox_path=inbox_p, tip_queue_path=tip_p)
+            mock_yt.assert_called_once()
+            mock_ig.assert_called_once()
+            mock_fb.assert_called_once()
+            self.assertEqual(mock_ig.call_args.kwargs["limit_media"], 5)
+            self.assertEqual(mock_fb.call_args.kwargs["limit_posts"], 5)
+        cm._LAST_COMMENT_BG_TS = 0.0
+
+    def test_news_youtube_badge_visibility_locked_vs_unlocked(self) -> None:
+        from unittest.mock import patch
+        import flet as ft
+        from modules.sns.shorts_studio_ui import build_shorts_studio_tab
+
+        class _StubPage:
+            def __init__(self) -> None:
+                self.overlay: list = []
+
+            def open(self, _ctrl) -> None:
+                pass
+
+            def close(self, _ctrl) -> None:
+                pass
+
+            def update(self) -> None:
+                pass
+
+            def set_clipboard(self, _txt: str) -> None:
+                pass
+
+        mock_status = {
+            "youtube": {"connected": True, "expired": False, "label": "연결됨 (라이온체육관)"},
+            "youtube_news": {"connected": True, "expired": False, "label": "연결됨 (스포츠 팩트TV)"},
+            "instagram": {"connected": True, "expired": False, "label": "연결됨 (@kwanwonl)"},
+            "facebook": {"connected": True, "expired": False, "label": "연결됨 (라이온 Masters)"},
+        }
+
+        def _collect_visible_texts_and_buttons(root: ft.Control) -> tuple[list[str], list[str]]:
+            texts: list[str] = []
+            buttons: list[str] = []
+
+            def _walk(ctrl: object) -> None:
+                if ctrl is None or getattr(ctrl, "visible", True) is False:
+                    return
+                if isinstance(ctrl, ft.Text) and ctrl.value:
+                    texts.append(str(ctrl.value))
+                if isinstance(ctrl, (ft.OutlinedButton, ft.ElevatedButton, ft.TextButton)) and getattr(ctrl, "text", None):
+                    buttons.append(str(ctrl.text))
+                content = getattr(ctrl, "content", None)
+                if content is not None:
+                    _walk(content)
+                for child in (getattr(ctrl, "controls", None) or []):
+                    _walk(child)
+
+            _walk(root)
+            return texts, buttons
+
+        # 1) Unlocked (admin): BOTH Dojang YouTube and News YouTube badges + button visible on Settings & Header
+        with (
+            patch("modules.sns.shorts_studio_ui.is_news_tab_unlocked_on_machine", return_value=True),
+            patch("modules.sns.shorts_studio_ui.get_connection_status", return_value=mock_status),
+        ):
+            ctrl_unlocked: dict = {}
+            root_u = build_shorts_studio_tab(_StubPage(), controller=ctrl_unlocked, start_background_tasks=False)  # type: ignore[arg-type]
+            ctrl_unlocked["select_subtab"](4)
+            texts_u, btns_u = _collect_visible_texts_and_buttons(root_u)
+            self.assertIn("🎬 도장 유튜브: 연결됨 (라이온체육관)", texts_u)
+            self.assertIn("📺 뉴스 유튜브: 연결됨 (스포츠 팩트TV)", texts_u)
+            self.assertIn("📺 뉴스 유튜브 연결", btns_u)
+
+        # 2) Locked (distributed user): only Dojang YouTube visible, News YouTube badge & button hidden
+        with (
+            patch("modules.sns.shorts_studio_ui.is_news_tab_unlocked_on_machine", return_value=False),
+            patch("modules.sns.shorts_studio_ui.get_connection_status", return_value=mock_status),
+        ):
+            ctrl_locked: dict = {}
+            root_l = build_shorts_studio_tab(_StubPage(), controller=ctrl_locked, start_background_tasks=False)  # type: ignore[arg-type]
+            ctrl_locked["select_subtab"](4)
+            texts_l, btns_l = _collect_visible_texts_and_buttons(root_l)
+            self.assertIn("🎬 유튜브: 연결됨 (라이온체육관)", texts_l)
+            self.assertNotIn("📺 뉴스 유튜브: 연결됨 (스포츠 팩트TV)", texts_l)
+            self.assertNotIn("📺 뉴스 유튜브 연결", btns_l)
+
 
 if __name__ == "__main__":
     unittest.main()

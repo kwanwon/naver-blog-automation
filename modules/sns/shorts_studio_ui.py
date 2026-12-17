@@ -428,6 +428,17 @@ def build_shorts_studio_tab(
     ig_settings_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
     fb_settings_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
     news_yt_chip = ft.Container(padding=ft.padding.symmetric(horizontal=10, vertical=6), border_radius=8)
+    news_yt_status_chip = ft.Container(
+        padding=ft.padding.symmetric(horizontal=8, vertical=4),
+        border_radius=8,
+        visible=bool(state.get("news_unlocked")),
+    )
+    news_yt_settings_chip = ft.Container(
+        padding=ft.padding.symmetric(horizontal=10, vertical=6),
+        border_radius=8,
+        visible=bool(state.get("news_unlocked")),
+    )
+    btn_news_yt_settings_ref: Dict[str, Any] = {"btn": None}
     btn_news_upload_yt_ref: Dict[str, Any] = {"btn": None}
 
     def _sync_news_upload_btn_state() -> None:
@@ -439,8 +450,10 @@ def build_shorts_studio_tab(
 
     def _refresh_sns_status_badges() -> None:
         st = get_connection_status()
+        news_unlocked = bool(state.get("news_unlocked"))
+        yt_prefix = "🎬 도장 유튜브" if news_unlocked else "🎬 유튜브"
         pairs = [
-            ((yt_status_chip, yt_settings_chip), "🎬 유튜브", st.get("youtube", {})),
+            ((yt_status_chip, yt_settings_chip), yt_prefix, st.get("youtube", {})),
             ((ig_status_chip, ig_settings_chip), "📸 인스타", st.get("instagram", {})),
             ((fb_status_chip, fb_settings_chip), "📘 페북", st.get("facebook", {})),
         ]
@@ -474,14 +487,43 @@ def build_shorts_studio_tab(
         news_yt_ok = bool(news_yt_info.get("connected"))
         state["news_yt_connected"] = news_yt_ok
         news_yt_lbl = str(news_yt_info.get("label") or ("연결됨" if news_yt_ok else "미연결"))
-        news_yt_chip.bgcolor = ft.Colors.GREEN_50 if news_yt_ok else ft.Colors.GREY_100
-        news_yt_chip.border = ft.border.all(1, ft.Colors.GREEN_300 if news_yt_ok else ft.Colors.GREY_300)
+        news_bg_c = ft.Colors.GREEN_50 if news_yt_ok else ft.Colors.GREY_100
+        news_bd_c = ft.Colors.GREEN_300 if news_yt_ok else ft.Colors.GREY_300
+        news_txt_c = ft.Colors.GREEN_900 if news_yt_ok else ft.Colors.BLUE_GREY_700
+
+        news_yt_chip.bgcolor = news_bg_c
+        news_yt_chip.border = ft.border.all(1, news_bd_c)
         news_yt_chip.content = ft.Text(
             f"📺 뉴스 전용 유튜브: {news_yt_lbl}",
             size=12,
             weight=ft.FontWeight.W_600,
-            color=ft.Colors.GREEN_900 if news_yt_ok else ft.Colors.BLUE_GREY_700,
+            color=news_txt_c,
         )
+
+        news_yt_status_chip.visible = news_unlocked
+        news_yt_status_chip.bgcolor = news_bg_c
+        news_yt_status_chip.border = ft.border.all(1, news_bd_c)
+        news_yt_status_chip.content = ft.Text(
+            f"📺 뉴스 유튜브: {news_yt_lbl}",
+            size=11,
+            weight=ft.FontWeight.W_600,
+            color=news_txt_c,
+        )
+
+        news_yt_settings_chip.visible = news_unlocked
+        news_yt_settings_chip.bgcolor = news_bg_c
+        news_yt_settings_chip.border = ft.border.all(1, news_bd_c)
+        news_yt_settings_chip.content = ft.Text(
+            f"📺 뉴스 유튜브: {news_yt_lbl}",
+            size=12,
+            weight=ft.FontWeight.W_600,
+            color=news_txt_c,
+        )
+
+        btn_news_yt_settings = btn_news_yt_settings_ref.get("btn")
+        if btn_news_yt_settings is not None:
+            btn_news_yt_settings.visible = news_unlocked
+
         _sync_news_upload_btn_state()
         _safe_update()
 
@@ -3678,6 +3720,7 @@ def build_shorts_studio_tab(
             pass
         state["news_unlocked"] = False
         _refresh_subtab_labels()
+        _refresh_sns_status_badges()
         _render_comment_inbox()
         _rebuild_news_lock_view()
         if state.get("active_subtab") == 3:
@@ -3829,6 +3872,7 @@ def build_shorts_studio_tab(
                         set_news_tab_unlocked_on_machine(True)
                     state["news_unlocked"] = True
                     _refresh_subtab_labels()
+                    _refresh_sns_status_badges()
                     _render_news_tips()
                     _render_comment_inbox()
                     if len(subtab_panels) > 3:
@@ -4479,18 +4523,29 @@ def build_shorts_studio_tab(
     )
 
     # --- Panel 4: ⚙️ 설정 · 계정 · 댓글 ---
+    btn_news_yt_settings_connect = ft.OutlinedButton(
+        text="📺 뉴스 유튜브 연결",
+        on_click=_on_connect_news_yt_click,
+        visible=bool(state.get("news_unlocked")),
+    )
+    btn_news_yt_settings_ref["btn"] = btn_news_yt_settings_connect
+
     panel_settings = ft.ListView(
         expand=True,
         spacing=12,
         padding=ft.padding.only(left=12, right=12, bottom=16),
         controls=[
             _build_section_card(
-                "🔗 도장 SNS 계정 연결 (도장 숏츠 · 현장 릴스 전용)",
-                "도장 유튜브·인스타·페북 계정을 한 번만 연결해두면 자동 업로드와 AI 댓글 관리가 동작합니다.",
+                "🔗 SNS 계정 연결 (유튜브 · 인스타 · 페북)",
+                "연결된 유튜브·인스타·페북 계정을 한눈에 확인하고 자동 업로드와 AI 댓글 관리를 사용합니다.",
                 ft.Column(
                     spacing=10,
                     controls=[
-                        ft.Row(spacing=8, wrap=True, controls=[yt_settings_chip, ig_settings_chip, fb_settings_chip]),
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[yt_settings_chip, news_yt_settings_chip, ig_settings_chip, fb_settings_chip],
+                        ),
                         ft.Row(
                             spacing=8,
                             wrap=True,
@@ -4504,6 +4559,7 @@ def build_shorts_studio_tab(
                                         allow_multiple=False,
                                     ),
                                 ),
+                                btn_news_yt_settings_connect,
                                 ft.OutlinedButton(
                                     text="🔗 인스타·페북 연동 (Meta 토큰)",
                                     on_click=_open_meta_connect_dialog,
@@ -4630,6 +4686,7 @@ def build_shorts_studio_tab(
                                     color=ft.Colors.TEAL_900,
                                 ),
                                 yt_status_chip,
+                                news_yt_status_chip,
                                 ig_status_chip,
                                 fb_status_chip,
                             ],
