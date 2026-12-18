@@ -14,7 +14,7 @@ import threading
 import time
 import unicodedata
 import webbrowser
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import flet as ft
 from PIL import Image, ImageOps
@@ -41,7 +41,12 @@ from modules.sns.privacy_blur import (
     prepare_safe_thumbnail_source,
     protect_image_privacy,
 )
-from modules.sns.publish_scheduler import default_platforms_for_source_type, schedule_drafts_in_order
+from modules.sns.publish_scheduler import (
+    default_platforms_for_source_type,
+    get_track_publish_policies,
+    schedule_drafts_in_order,
+    schedule_news_drafts_in_order,
+)
 from modules.sns.shorts_pipeline import (
     compress_storyboard_to_target_duration,
     estimate_storyboard_duration,
@@ -62,6 +67,25 @@ from utils.path_utils import get_app_data_dir
 
 _VALID_SNS_PLATFORMS = ("youtube", "instagram", "facebook")
 VALID_EDITOR_MODES = ("shorts", "reel", "news")
+_POPPED_DRAFT_IDS: set[str] = set()
+_POPPED_LOCK = threading.Lock()
+
+
+def mark_draft_popup_shown(draft_ids: Sequence[str]) -> None:
+    """Record draft IDs that already triggered a popup/editor so the background poller won't double-open."""
+    with _POPPED_LOCK:
+        for raw_id in (draft_ids or ()):
+            clean = str(raw_id or "").strip()
+            if clean:
+                _POPPED_DRAFT_IDS.add(clean)
+
+
+def was_draft_popup_shown(draft_id: str) -> bool:
+    clean = str(draft_id or "").strip()
+    if not clean:
+        return False
+    with _POPPED_LOCK:
+        return clean in _POPPED_DRAFT_IDS
 
 
 def is_news_editor_item(item: Optional[Dict[str, Any]], sb: Optional[ShortsStoryboard] = None) -> bool:
@@ -70,7 +94,12 @@ def is_news_editor_item(item: Optional[Dict[str, Any]], sb: Optional[ShortsStory
     if st == "news":
         return True
     target_sb = sb if sb is not None else (item or {}).get("sb")
-    return bool(target_sb is not None and str(getattr(target_sb, "theme", "") or "").strip().lower() == "news")
+    if target_sb is not None:
+        return str(getattr(target_sb, "theme", "") or "").strip().lower() == "news"
+    sb_dict = (item or {}).get("storyboard")
+    if isinstance(sb_dict, dict):
+        return str(sb_dict.get("theme") or "").strip().lower() == "news"
+    return False
 
 
 def is_reel_editor_item(item: Optional[Dict[str, Any]], sb: Optional[ShortsStoryboard] = None) -> bool:
@@ -286,6 +315,7 @@ def _close_dialog(page: Any, dlg: ft.AlertDialog) -> None:
 
 _SNS_DIALOG_LABELS = {
     "youtube": "🎬 유튜브 숏츠",
+    "youtube_news": "📺 뉴스 유튜브 (스포츠 팩트TV)",
     "instagram": "📸 인스타 릴스",
     "facebook": "📘 페이스북",
 }
@@ -318,7 +348,7 @@ def show_upload_result_dialog(
         hdr_color = ft.Colors.GREEN_800
 
     ordered_plats: List[str] = []
-    for p in ("youtube", "instagram", "facebook"):
+    for p in ("youtube", "youtube_news", "instagram", "facebook"):
         if p in succeeded or p in failed or p in results_map:
             ordered_plats.append(p)
     for k in results_map.keys():
@@ -517,6 +547,8 @@ def launch_shorts_editor_window(
 ) -> bool:
     """Launch the dedicated 3-mode editor (shorts / reel / news) in a detached window or wide modal."""
     clean_did = str(draft_id or "").strip()
+    if clean_did:
+        mark_draft_popup_shown([clean_did])
     norm_mode = str(editor_mode or "").strip().lower()
     if norm_mode not in VALID_EDITOR_MODES:
         norm_mode = ""
@@ -639,12 +671,14 @@ def build_shorts_editor_view(
         queue = load_draft_queue(queue_path=queue_path)
         primary = next((d for d in queue if d.get("draft_id") == clean_did), None)
         if primary is not None:
+            primary_is_news = is_news_editor_item(primary)
             series_key = str(primary.get("series_name") or "").strip()
             if series_key:
                 siblings = [
                     d
                     for d in queue
                     if str(d.get("series_name") or "").strip() == series_key
+                    and is_news_editor_item(d) == primary_is_news
                     and d.get("status") in ("pending_approval", "scheduled", "failed", "partial_failed")
                 ]
                 if all(d.get("draft_id") != clean_did for d in siblings):
@@ -708,7 +742,7 @@ def build_shorts_editor_view(
 
     forced_mode = req_mode or session_mode
 
-    if not session_items and not clean_did and not clean_sfile and forced_mode != "news":
+    if not session_items and not clean_did and not clean_sfile:
         raw_pending = [
             d
             for d in load_draft_queue(queue_path=queue_path)
@@ -716,6 +750,8 @@ def build_shorts_editor_view(
         ]
         if forced_mode == "reel":
             pending = [d for d in raw_pending if str(d.get("source_type") or "").strip().lower() in ("field_reel", "drive_reel")]
+        elif forced_mode == "news":
+            pending = [d for d in raw_pending if str(d.get("source_type") or "").strip().lower() == "news"]
         else:
             pending = [
                 d
@@ -1984,7 +2020,9 @@ def build_shorts_editor_view(
                 btn_upload.text = "🚀 릴스 업로드"
                 btn_upload.bgcolor = ft.Colors.PINK_700
                 btn_save.text = "💾 릴스 초안 저장"
+                btn_schedule_top.text = "🗓️ 순서 예약"
                 btn_schedule_top.visible = True
+                btn_schedule_draft.text = "🗓️ 업로드 스케줄 등록"
                 btn_schedule_draft.visible = True
                 routed_plats = resolve_editor_initial_platforms(item, sb)
                 cb_yt.value = "youtube" in routed_plats
@@ -2029,9 +2067,11 @@ def build_shorts_editor_view(
                 yt_priv_dd.value = "unlisted"
                 btn_upload.text = "📺 뉴스 유튜브 업로드"
                 btn_upload.bgcolor = ft.Colors.RED_700
-                btn_save.text = "💾 뉴스 편집 저장 (로컬)"
-                btn_schedule_top.visible = False
-                btn_schedule_draft.visible = False
+                btn_save.text = "💾 뉴스 초안 저장"
+                btn_schedule_top.text = "🗓️ 뉴스 예약"
+                btn_schedule_top.visible = True
+                btn_schedule_draft.text = "🗓️ 스포츠 팩트TV 순서 예약"
+                btn_schedule_draft.visible = True
             else:
                 theme_dd.visible = True
                 voice_dd.visible = True
@@ -2056,7 +2096,9 @@ def build_shorts_editor_view(
                 btn_upload.text = "🚀 SNS 업로드"
                 btn_upload.bgcolor = ft.Colors.BLUE_700
                 btn_save.text = "💾 초안 저장"
+                btn_schedule_top.text = "🗓️ 순서 예약"
                 btn_schedule_top.visible = True
+                btn_schedule_draft.text = "🗓️ 업로드 스케줄 등록"
                 btn_schedule_draft.visible = True
                 routed_plats = resolve_editor_initial_platforms(item, sb)
                 cb_yt.value = "youtube" in routed_plats
@@ -2213,6 +2255,7 @@ def build_shorts_editor_view(
                         sb,
                         source_type=str(target_item.get("source_type") or "studio"),
                         queue_path=queue_path,
+                        extra_fields={"editor_popup_shown": True},
                     )
                     target_item["draft_id"] = str(saved_entry.get("draft_id") or "")
                 _persist_editor_state(clear_stale_mp4=True, target_item=target_item)
@@ -2252,11 +2295,22 @@ def build_shorts_editor_view(
                 sb.save(local_plan)
             except Exception:
                 pass
+            if not item.get("draft_id"):
+                saved_news = enqueue_shorts_draft(
+                    sb,
+                    source_type="news",
+                    queue_path=queue_path,
+                    extra_fields={"editor_popup_shown": True},
+                )
+                item["draft_id"] = str(saved_news.get("draft_id") or "")
+                mark_draft_popup_shown([item["draft_id"]])
+            _persist_editor_state(clear_stale_mp4=True)
             if clean_sfile and os.path.isfile(clean_sfile):
                 try:
                     with open(clean_sfile, "w", encoding="utf-8") as sf:
                         json.dump(
                             {
+                                "editor_mode": "news",
                                 "storyboards": [it["sb"].to_dict() for it in state["items"]],
                                 "active_index": state["active_idx"],
                             },
@@ -2266,11 +2320,16 @@ def build_shorts_editor_view(
                         )
                 except Exception:
                     pass
-            _notify(page, "📰 뉴스 편집 내용을 로컬에 저장했습니다. (도장 대기함에는 등록되지 않습니다)", ft.Colors.RED_700)
+            _notify(page, "📰 뉴스 초안을 뉴스 전용 대기함에 저장했습니다. (도장 대기함과는 완전 분리)", ft.Colors.RED_700)
             _load_active_episode_into_ui()
             return
         if not item.get("draft_id"):
-            saved_entry = enqueue_shorts_draft(sb, source_type=str(item.get("source_type") or "studio"), queue_path=queue_path)
+            saved_entry = enqueue_shorts_draft(
+                sb,
+                source_type=str(item.get("source_type") or "studio"),
+                queue_path=queue_path,
+                extra_fields={"editor_popup_shown": True},
+            )
             item["draft_id"] = str(saved_entry.get("draft_id") or "")
             _persist_editor_state(clear_stale_mp4=True)
             _notify(page, f"승인 대기함에 새 초안으로 저장했습니다! ({item['draft_id']})", ft.Colors.TEAL_700)
@@ -2445,39 +2504,57 @@ def build_shorts_editor_view(
             is_dirty = bool(item.get("dirty_since_render"))
             try:
                 if is_news:
-                    mp4 = "" if is_dirty else str(item.get("output_mp4") or "").strip()
-                    if not mp4 or not os.path.isfile(mp4):
-                        _on_up_progress(0, 1, "🎬 완성 뉴스 영상이 없어 먼저 렌더링 중...")
-                        render_sb = ShortsStoryboard.from_dict(sb.to_dict())
-                        mp4 = render_storyboard(
-                            render_sb,
-                            os.path.join(_get_outputs_dir(), build_readable_output_filename(render_sb)),
+                    if did:
+                        if is_dirty:
+                            item["output_mp4"] = ""
+                            item["thumbnail_path"] = ""
+                            item["rendered_bgm_path"] = ""
+                        update_draft_storyboard(
+                            did,
+                            sb,
+                            output_mp4=str(item.get("output_mp4") or ""),
+                            thumbnail_path=str(item.get("thumbnail_path") or ""),
+                            clear_stale_mp4=is_dirty,
+                            queue_path=queue_path,
+                            rendered_bgm_path=str(item.get("rendered_bgm_path") or ""),
                         )
-                        item["output_mp4"] = mp4
-                        item["rendered_bgm_path"] = render_sb.bgm_path
+                        pub = approve_and_publish_draft(
+                            did,
+                            platforms=["youtube_news"],
+                            youtube_privacy=str(yt_priv_dd.value or "unlisted"),
+                            queue_path=queue_path,
+                            config_path=config_path,
+                            on_progress=_on_up_progress,
+                        )
                         item["dirty_since_render"] = False
-                        thumb_cand = f"{os.path.splitext(mp4)[0]}_thumb.jpg"
-                        if os.path.isfile(thumb_cand):
-                            item["thumbnail_path"] = thumb_cand
-                    _on_up_progress(1, 1, "📺 뉴스 전용 유튜브 채널에 업로드 중...")
-                    yt_res = upload_youtube_short(
-                        video_path=mp4,
-                        title=title_for_dlg,
-                        description=sb.description,
-                        tags=sb.hashtags,
-                        privacy_status=str(yt_priv_dd.value or "unlisted"),
-                        thumbnail_path=str(item.get("thumbnail_path") or ""),
-                        config_path=config_path,
-                        account="news",
-                    )
-                    news_url = str(yt_res.get("url") or "")
-                    pub = {
-                        "succeeded": ["youtube"],
-                        "failed": [],
-                        "results": {"youtube": yt_res},
-                        "success_msgs": [f"뉴스 전용 유튜브 ✅ {news_url}"],
-                        "failure_msgs": [],
-                    }
+                    else:
+                        mp4 = "" if is_dirty else str(item.get("output_mp4") or "").strip()
+                        if not mp4 or not os.path.isfile(mp4):
+                            _on_up_progress(0, 1, "🎬 완성 뉴스 영상이 없어 먼저 렌더링 중...")
+                            render_sb = ShortsStoryboard.from_dict(sb.to_dict())
+                            mp4 = render_storyboard(
+                                render_sb,
+                                os.path.join(_get_outputs_dir(), build_readable_output_filename(render_sb)),
+                            )
+                            item["output_mp4"] = mp4
+                            item["rendered_bgm_path"] = render_sb.bgm_path
+                            item["dirty_since_render"] = False
+                            thumb_cand = f"{os.path.splitext(mp4)[0]}_thumb.jpg"
+                            if os.path.isfile(thumb_cand):
+                                item["thumbnail_path"] = thumb_cand
+                        pub = publish_video_to_platforms(
+                            video_path=mp4,
+                            platforms=["youtube_news"],
+                            title=title_for_dlg,
+                            description=sb.description,
+                            hashtags=sb.hashtags,
+                            thumbnail_path=str(item.get("thumbnail_path") or ""),
+                            youtube_privacy=str(yt_priv_dd.value or "unlisted"),
+                            config_path=config_path,
+                            on_progress=_on_up_progress,
+                            bgm_path=str(item.get("rendered_bgm_path") or sb.bgm_path or ""),
+                            source_type="news",
+                        )
                 elif did:
                     if is_dirty:
                         item["output_mp4"] = ""
@@ -2770,6 +2847,7 @@ def build_shorts_editor_view(
                             "custom_focus_athlete": focus_val,
                             "preferred_platforms": list(sel_plats),
                             "source_media_paths": list(src_vids),
+                            "editor_popup_shown": True,
                         },
                     )
                 else:
@@ -2783,6 +2861,7 @@ def build_shorts_editor_view(
                             "preferred_platforms": list(sel_plats),
                             "source_media_paths": list(src_vids),
                             "custom_focus_athlete": focus_val,
+                            "editor_popup_shown": True,
                         },
                     )
                     item["draft_id"] = str(saved.get("draft_id") or "")
@@ -2797,6 +2876,7 @@ def build_shorts_editor_view(
                             "preferred_platforms": list(sel_plats),
                             "source_media_paths": list(src_vids),
                             "custom_focus_athlete": focus_val,
+                            "editor_popup_shown": True,
                         },
                     )
                     state["items"].append(
@@ -3014,23 +3094,30 @@ def build_shorts_editor_view(
             return
         sb = _sync_fields_to_sb()
         item = _current_item()
-        if is_news_editor_item(item, sb):
-            _notify(
-                page,
-                "📰 뉴스 영상은 도장 자동 예약에 등록할 수 없습니다. 뉴스 전용 유튜브로 직접 업로드해주세요.",
-                ft.Colors.ORANGE_700,
-            )
-            return
-        targets: List[str] = []
-        if cb_yt.value:
-            targets.append("youtube")
-        if cb_ig.value:
-            targets.append("instagram")
-        if cb_fb.value:
-            targets.append("facebook")
-        if not targets:
-            _notify(page, "예약할 SNS를 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
-            return
+        is_news = is_news_editor_item(item, sb)
+        if is_news:
+            if not cb_yt.value:
+                _notify(page, "뉴스 전용 유튜브 체크박스를 선택해주세요.", ft.Colors.ORANGE_700)
+                return
+            if not get_connection_status(config_path=config_path).get("youtube_news", {}).get("connected"):
+                _notify(
+                    page,
+                    "먼저 [뉴스 · 제보] 탭에서 [🔗 뉴스 전용 유튜브 연결]을 완료해주세요.",
+                    ft.Colors.ORANGE_700,
+                )
+                return
+            targets: List[str] = ["youtube_news"]
+        else:
+            targets = []
+            if cb_yt.value:
+                targets.append("youtube")
+            if cb_ig.value:
+                targets.append("instagram")
+            if cb_fb.value:
+                targets.append("facebook")
+            if not targets:
+                _notify(page, "예약할 SNS를 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
+                return
         if not sb.scenes:
             _notify(page, "장면을 먼저 1개 이상 추가해주세요.", ft.Colors.ORANGE_700)
             return
@@ -3058,25 +3145,56 @@ def build_shorts_editor_view(
             )
             item["dirty_since_render"] = False
         else:
-            saved_entry = enqueue_shorts_draft(sb, source_type=str(item.get("source_type") or "studio"), queue_path=queue_path)
+            src_save = "news" if is_news else str(item.get("source_type") or "studio")
+            saved_entry = enqueue_shorts_draft(
+                sb,
+                source_type=src_save,
+                queue_path=queue_path,
+                extra_fields={"editor_popup_shown": True},
+            )
             did = str(saved_entry.get("draft_id") or "")
             item["draft_id"] = did
             item["dirty_since_render"] = False
-        res = schedule_drafts_in_order(
-            draft_ids=[did],
-            platforms=targets,
-            youtube_privacy=str(yt_priv_dd.value or "public"),
-            queue_path=queue_path,
-            start_daemon=(os.environ.get("LION_EDITOR_SUBPROCESS") != "1"),
-        )
+            mark_draft_popup_shown([did])
+        if is_news:
+            res = schedule_news_drafts_in_order(
+                draft_ids=[did],
+                youtube_privacy=str(yt_priv_dd.value or "unlisted"),
+                queue_path=queue_path,
+                start_daemon=(os.environ.get("LION_EDITOR_SUBPROCESS") != "1"),
+            )
+        else:
+            res = schedule_drafts_in_order(
+                draft_ids=[did],
+                platforms=targets,
+                youtube_privacy=str(yt_priv_dd.value or "public"),
+                queue_path=queue_path,
+                start_daemon=(os.environ.get("LION_EDITOR_SUBPROCESS") != "1"),
+            )
         if res:
-            slot_s = str(res[0].get("scheduled_publish_at") or "")[5:16].replace("T", " ")
-            msg = f"🗓️ 자동 순서 예약 완료! ({slot_s} 자동 발행 예정)"
+            plat_ko = {
+                "youtube": "도장YT",
+                "youtube_news": "스포츠팩트TV",
+                "instagram": "인스타",
+                "facebook": "페북",
+            }
+            p_slots = res[0].get("platform_scheduled_at") if isinstance(res[0].get("platform_scheduled_at"), dict) else {}
+            uniq_times = set(p_slots.values())
+            if len(uniq_times) > 1:
+                slot_detail = " · ".join(
+                    f"{plat_ko.get(k, k)} {str(v)[5:16].replace('T', ' ')}"
+                    for k, v in p_slots.items()
+                )
+                msg = f"🗓️ 플랫폼별 딜레이 예약 완료! ({slot_detail})"
+            else:
+                slot_s = str(res[0].get("scheduled_publish_at") or "")[5:16].replace("T", " ")
+                ch_lbl = "스포츠 팩트TV" if is_news else "자동 순서"
+                msg = f"🗓️ {ch_lbl} 예약 완료! ({slot_s} 자동 발행 예정)"
             upload_result_txt.value = msg
-            upload_result_txt.color = ft.Colors.INDIGO_800
+            upload_result_txt.color = ft.Colors.RED_800 if is_news else ft.Colors.INDIGO_800
             status_text.value = msg
-            status_text.color = ft.Colors.INDIGO_800
-            _notify(page, msg, ft.Colors.INDIGO_700)
+            status_text.color = ft.Colors.RED_800 if is_news else ft.Colors.INDIGO_800
+            _notify(page, msg, ft.Colors.RED_700 if is_news else ft.Colors.INDIGO_700)
             _safe_page_update(page)
         else:
             _notify(page, "예약 가능한 상태가 아닙니다. 초안 상태를 확인해주세요.", ft.Colors.ORANGE_700)
@@ -3154,10 +3272,30 @@ def open_blog_shorts_series_popup(
     on_drafts_changed: Optional[Callable[[], None]] = None,
     queue_path: Optional[str] = None,
     config_path: Optional[str] = None,
+    settings_path: Optional[str] = None,
+    force_open: bool = False,
 ) -> Optional[ft.AlertDialog]:
     """Show an interactive 1..3-part series approval popup immediately after blog->Shorts planning."""
     if page is None or not drafts:
         return None
+
+    mark_draft_popup_shown([str(d.get("draft_id") or "") for d in drafts if d.get("draft_id")])
+    if not force_open:
+        if isinstance(plan_info, dict) and plan_info.get("auto_scheduled"):
+            _notify(
+                page,
+                f"🗓️ 도장 숏츠 {len(drafts)}편 자동 스케줄 예약 완료! (검수 생략 모드)",
+                ft.Colors.INDIGO_700,
+            )
+            return None
+        shorts_pol = get_track_publish_policies(settings_path=settings_path).get("shorts", {})
+        if not shorts_pol.get("auto_open_editor", True):
+            _notify(
+                page,
+                f"📥 도장 숏츠 초안 {len(drafts)}편이 대기함에 저장되었습니다. (자동 팝업 OFF)",
+                ft.Colors.TEAL_700,
+            )
+            return None
 
     sorted_drafts = sorted(drafts, key=lambda d: int(d.get("episode_number") or 0))
     conn = get_connection_status(config_path=config_path)
@@ -3229,7 +3367,7 @@ def open_blog_shorts_series_popup(
 
         def _mk_item_actions(target_did: str, target_title: str = ""):
             def _on_edit(_e) -> None:
-                launch_shorts_editor_window(draft_id=target_did, page=page)
+                launch_shorts_editor_window(draft_id=target_did, page=page, editor_mode="shorts")
 
             def _on_up(_e) -> None:
                 if popup_busy["active"]:

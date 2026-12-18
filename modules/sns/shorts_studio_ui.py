@@ -30,6 +30,7 @@ from modules.sns.blog_to_shorts import (
     enqueue_shorts_draft,
     load_draft_queue,
     plan_blog_to_shorts,
+    update_draft_storyboard,
 )
 from modules.sns.comment_manager import (
     _get_comment_inbox_path,
@@ -61,13 +62,17 @@ from modules.sns.news_researcher import (
     search_hapkido_news,
 )
 from modules.sns.publish_scheduler import (
+    DEFAULT_PLATFORM_DELAYS,
     cancel_scheduled_draft,
     default_platforms_for_source_type,
     ensure_sns_publish_daemon_started,
     get_auto_publish_settings,
+    get_track_publish_policies,
     reschedule_all_scheduled_drafts,
     save_auto_publish_settings,
+    save_track_publish_policy,
     schedule_drafts_in_order,
+    schedule_news_drafts_in_order,
 )
 from modules.sns.reel_drive_watcher import (
     ensure_reel_drive_folder,
@@ -78,8 +83,10 @@ from modules.sns.reel_drive_watcher import (
 from modules.sns.reel_editor import REEL_PRESET_SPECS, plan_field_reel_series
 from modules.sns.shorts_editor_window import (
     launch_shorts_editor_window,
+    mark_draft_popup_shown,
     open_blog_shorts_series_popup,
     show_upload_result_dialog,
+    was_draft_popup_shown,
 )
 from modules.sns.shorts_pipeline import build_storyboard, render_storyboard, resolve_bgm_selection
 from modules.sns.sns_dispatcher import (
@@ -292,6 +299,7 @@ def build_shorts_studio_tab(
         "news_media_paths": [],
         "news_storyboard": None,
         "news_series_storyboards": [],
+        "news_draft_ids": [],
         "news_active_series_idx": 0,
         "news_episode_outputs": {},
         "news_output_mp4": "",
@@ -305,6 +313,7 @@ def build_shorts_studio_tab(
         "tip_count": 0,
         "must_see_count": 0,
         "seen_needs_setup_ids": set(),
+        "seen_auto_popup_ids": set(),
     }
 
     def _safe_update() -> None:
@@ -441,6 +450,7 @@ def build_shorts_studio_tab(
     )
     btn_news_yt_settings_ref: Dict[str, Any] = {"btn": None}
     btn_news_upload_yt_ref: Dict[str, Any] = {"btn": None}
+    news_only_controls: List[ft.Control] = []
 
     def _sync_news_upload_btn_state() -> None:
         btn = btn_news_upload_yt_ref.get("btn")
@@ -524,6 +534,11 @@ def build_shorts_studio_tab(
         btn_news_yt_settings = btn_news_yt_settings_ref.get("btn")
         if btn_news_yt_settings is not None:
             btn_news_yt_settings.visible = news_unlocked
+        for n_ctrl in news_only_controls:
+            try:
+                n_ctrl.visible = news_unlocked
+            except Exception:
+                pass
 
         _sync_news_upload_btn_state()
         _safe_update()
@@ -890,11 +905,13 @@ def build_shorts_studio_tab(
         height=42,
         disabled=True,
     )
-    btn_news_open_editor = ft.OutlinedButton(
-        text="🖥️ 새 창에서 세밀 편집",
+    btn_news_open_editor = ft.ElevatedButton(
+        text="📰 뉴스 전용 새 창 에디터",
         icon=ft.Icons.OPEN_IN_NEW,
+        bgcolor=ft.Colors.RED_700,
+        color=ft.Colors.WHITE,
         height=38,
-        disabled=True,
+        disabled=False,
     )
     btn_news_play = ft.ElevatedButton(
         text="▶️ 뉴스 영상 재생",
@@ -993,7 +1010,6 @@ def build_shorts_studio_tab(
         if cur_sb is None:
             news_series_switcher.visible = False
             btn_news_render.disabled = True
-            btn_news_open_editor.disabled = True
             btn_news_copy_meta.disabled = True
             _safe_update()
             return
@@ -1388,25 +1404,52 @@ def build_shorts_studio_tab(
                         )
                     )
                 draft_entry = created_entries[0]
+                created_reel_ids = [str(e.get("draft_id") or "") for e in created_entries if e.get("draft_id")]
+                mark_draft_popup_shown(created_reel_ids)
                 _set_reel_output_ready(
                     rendered_mp4,
                     thumb_path,
-                    draft_ids=[str(e.get("draft_id") or "") for e in created_entries if e.get("draft_id")],
+                    draft_ids=created_reel_ids,
                     storyboards=sbs,
                 )
+                reel_pol = get_track_publish_policies().get("reel", {})
+                auto_sched_res: List[Dict[str, Any]] = []
+                if reel_pol.get("upload_mode") == "auto_schedule" and created_reel_ids:
+                    auto_sched_res = schedule_drafts_in_order(
+                        draft_ids=created_reel_ids,
+                        platforms=None,
+                        youtube_privacy="public",
+                        auto_route_by_source=True,
+                        first_slot_immediate=True,
+                    )
                 _render_draft_queue()
                 preset_lbl = REEL_PRESET_SPECS.get(sb.render.reel_preset, {}).get("label", "현장 릴스")
                 plat_ko_map = {"youtube": "유튜브", "instagram": "인스타", "facebook": "페북"}
                 plats_lbl = "·".join(plat_ko_map.get(p, p) for p in picked_reel_plats)
                 part_note = f" · 총 {len(sbs)}부작 자동 분할 (시리즈 20분 간격 예약 가능)" if len(sbs) > 1 else ""
-                done_msg = f"✅ {plats_lbl} 현장 릴스 완성! ({preset_lbl} · {len(sb.scenes)}컷{part_note})"
+                if auto_sched_res:
+                    done_msg = f"✅ {plats_lbl} 현장 릴스 완성 & 자동 예약 완료! ({preset_lbl} · {len(auto_sched_res)}건)"
+                else:
+                    done_msg = f"✅ {plats_lbl} 현장 릴스 완성! ({preset_lbl} · {len(sb.scenes)}컷{part_note})"
                 inline_reel_status_txt.value = done_msg
                 inline_reel_status_txt.color = ft.Colors.GREEN_800
                 status_text.value = done_msg
-                _notify(
-                    f"📸 현장 릴스 {len(sbs)}편 완성! ({draft_entry.get('title', '')}) — 대기함에서 [{plats_lbl}] 예약·업로드하세요.",
-                    ft.Colors.PINK_700,
-                )
+                if auto_sched_res:
+                    _notify(
+                        f"📸 현장 릴스 {len(sbs)}편 완성 & 자동 스케줄 등록 완료! ({plats_lbl})",
+                        ft.Colors.PINK_700,
+                    )
+                else:
+                    _notify(
+                        f"📸 현장 릴스 {len(sbs)}편 완성! ({draft_entry.get('title', '')}) — 릴스 창에서 확인 후 스케줄 등록하세요.",
+                        ft.Colors.PINK_700,
+                    )
+                    if reel_pol.get("auto_open_editor", True) and run_bg_tasks and created_reel_ids:
+                        launch_shorts_editor_window(
+                            draft_id=created_reel_ids[0],
+                            page=page,
+                            editor_mode="reel",
+                        )
             except Exception as ex:
                 inline_reel_status_txt.value = f"❌ 현장 릴스 생성 오류: {ex}"
                 inline_reel_status_txt.color = ft.Colors.RED_700
@@ -1601,6 +1644,26 @@ def build_shorts_studio_tab(
                     if cb_queue_draft.value:
                         for sb_item in sbs:
                             created_entries.append(enqueue_shorts_draft(sb_item, source_type="blog"))
+                        created_ids = [
+                            str(d.get("draft_id") or "")
+                            for d in created_entries
+                            if d.get("draft_id")
+                        ]
+                        for cid in created_ids:
+                            state["seen_auto_popup_ids"].add(cid)
+                        mark_draft_popup_shown(created_ids)
+                        shorts_pol = get_track_publish_policies().get("shorts", {})
+                        if shorts_pol.get("upload_mode") == "auto_schedule" and created_ids:
+                            sched_res = schedule_drafts_in_order(
+                                draft_ids=created_ids,
+                                platforms=None,
+                                youtube_privacy=str(yt_privacy_dropdown.value or "public"),
+                                auto_route_by_source=True,
+                            )
+                            if sched_res:
+                                res = dict(res)
+                                res["auto_scheduled"] = True
+                                res["scheduled_results"] = sched_res
                         _render_draft_queue()
                     series_overview_text.value = (
                         f"📝 블로그 → 숏츠 기획: 총 {len(sbs)}부작 ({res.get('reason', '')})"
@@ -1667,6 +1730,19 @@ def build_shorts_studio_tab(
     def _on_open_reel_editor_window(_e=None) -> None:
         live_queue = load_draft_queue()
         live_by_id = {str(d.get("draft_id") or ""): d for d in live_queue if d.get("draft_id")}
+        reel_needs_setup = [
+            d
+            for d in live_queue
+            if d.get("status") == "needs_setup"
+            and str(d.get("source_type") or "").strip().lower() in ("field_reel", "drive_reel")
+        ]
+        if reel_needs_setup:
+            launch_shorts_editor_window(
+                draft_id=str(reel_needs_setup[0].get("draft_id") or ""),
+                page=page,
+                editor_mode="reel",
+            )
+            return
         for rid in list(state.get("reel_draft_ids") or []):
             if rid in live_by_id:
                 launch_shorts_editor_window(draft_id=rid, page=page, editor_mode="reel")
@@ -2242,16 +2318,49 @@ def build_shorts_studio_tab(
                 state["news_active_series_idx"] = 0
                 state["news_storyboard"] = sbs[0]
                 state["news_episode_outputs"] = {}
+                created_news_ids: List[str] = []
+                for sb_n in sbs:
+                    n_ent = enqueue_shorts_draft(sb_n, source_type="news")
+                    if n_ent.get("draft_id"):
+                        created_news_ids.append(str(n_ent["draft_id"]))
+                state["news_draft_ids"] = created_news_ids
+                for cid_n in created_news_ids:
+                    state["seen_auto_popup_ids"].add(cid_n)
+                mark_draft_popup_shown(created_news_ids)
+                news_pol = get_track_publish_policies().get("news", {})
+                auto_news_sched: List[Dict[str, Any]] = []
+                if (
+                    news_pol.get("upload_mode") == "auto_schedule"
+                    and state.get("news_yt_connected")
+                    and created_news_ids
+                ):
+                    auto_news_sched = schedule_news_drafts_in_order(
+                        draft_ids=created_news_ids,
+                        youtube_privacy=str(news_yt_privacy_dd.value or "unlisted"),
+                    )
                 news_overview_text.value = (
                     f"📚 뉴스 AI 추천 스토리라인: 총 {len(sbs)}부작 "
                     f"({plan.get('official_event_name') or plan.get('series_name')}) — {plan.get('rationale', '')}"
                 )
                 _select_news_episode(0, skip_sync=True)
-                news_status_text.value = (
-                    f"3/3 총 {len(sbs)}부작 뉴스 스토리라인 + 팩트 검증 완료! (도장 채널 대기함에는 추가되지 않습니다)"
-                )
+                _render_news_draft_queue()
+                if auto_news_sched:
+                    news_status_text.value = (
+                        f"3/3 총 {len(sbs)}부작 뉴스 스토리라인 완료 & 스포츠 팩트TV 자동 예약 {len(auto_news_sched)}건!"
+                    )
+                    _notify(f"📺 뉴스 {len(auto_news_sched)}편 스포츠 팩트TV 자동 예약 완료!", ft.Colors.RED_700)
+                else:
+                    news_status_text.value = (
+                        f"3/3 총 {len(sbs)}부작 뉴스 스토리라인 + 팩트 검증 완료! (도장 채널 대기함에는 추가되지 않습니다)"
+                    )
+                    _notify(f"총 {len(sbs)}부작 뉴스 스토리라인 및 팩트체크 완료!", ft.Colors.RED_700)
+                    if news_pol.get("auto_open_editor", True) and run_bg_tasks and created_news_ids:
+                        launch_shorts_editor_window(
+                            draft_id=created_news_ids[0],
+                            page=page,
+                            editor_mode="news",
+                        )
                 news_status_text.color = ft.Colors.GREEN_800
-                _notify(f"총 {len(sbs)}부작 뉴스 스토리라인 및 팩트체크 완료!", ft.Colors.RED_700)
             except Exception as ex:
                 print(f"[Step 3] [ShortsStudio] 뉴스 스토리라인 자동 기획 실패: {ex} (상태: 실패)")
                 news_status_text.value = f"❌ 스토리라인 오류: {ex}"
@@ -2300,11 +2409,39 @@ def build_shorts_studio_tab(
                 state["news_active_series_idx"] = 0
                 state["news_storyboard"] = sb
                 state["news_episode_outputs"] = {}
+                n_ent = enqueue_shorts_draft(sb, source_type="news")
+                n_did = str(n_ent.get("draft_id") or "")
+                state["news_draft_ids"] = [n_did] if n_did else []
+                for cid_n in state["news_draft_ids"]:
+                    state["seen_auto_popup_ids"].add(cid_n)
+                mark_draft_popup_shown(state["news_draft_ids"])
+                news_pol = get_track_publish_policies().get("news", {})
+                auto_news_sched = []
+                if (
+                    news_pol.get("upload_mode") == "auto_schedule"
+                    and state.get("news_yt_connected")
+                    and n_did
+                ):
+                    auto_news_sched = schedule_news_drafts_in_order(
+                        draft_ids=[n_did],
+                        youtube_privacy=str(news_yt_privacy_dd.value or "unlisted"),
+                    )
                 news_overview_text.value = f"📰 단편 뉴스 기획 완료 ({len(sb.scenes)}컷)"
                 _select_news_episode(0, skip_sync=True)
-                news_status_text.value = "✅ 단편 뉴스 기획 완료! 아래 버튼으로 렌더링하거나 새 창에서 편집하세요."
+                _render_news_draft_queue()
+                if auto_news_sched:
+                    news_status_text.value = "✅ 단편 뉴스 기획 완료 & 스포츠 팩트TV 자동 예약 등록!"
+                    _notify("📺 단편 뉴스 스포츠 팩트TV 자동 예약 완료!", ft.Colors.RED_700)
+                else:
+                    news_status_text.value = "✅ 단편 뉴스 기획 완료! 뉴스 새 창 에디터에서 확인 후 예약·업로드하세요."
+                    _notify("단편 뉴스 기획서 준비 완료!", ft.Colors.RED_700)
+                    if news_pol.get("auto_open_editor", True) and run_bg_tasks and n_did:
+                        launch_shorts_editor_window(
+                            draft_id=n_did,
+                            page=page,
+                            editor_mode="news",
+                        )
                 news_status_text.color = ft.Colors.GREEN_800
-                _notify("단편 뉴스 기획서 준비 완료!", ft.Colors.RED_700)
             except Exception as ex:
                 news_status_text.value = f"❌ 뉴스 기획 오류: {ex}"
                 news_status_text.color = ft.Colors.RED_700
@@ -2314,6 +2451,13 @@ def build_shorts_studio_tab(
                 _set_busy(False)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _current_news_draft_id(ep_idx: Optional[int] = None) -> str:
+        idx = int(state.get("news_active_series_idx") or 0) if ep_idx is None else int(ep_idx)
+        dids = list(state.get("news_draft_ids") or [])
+        if 0 <= idx < len(dids):
+            return str(dids[idx] or "").strip()
+        return ""
 
     def _run_news_render(_e=None) -> None:
         if _guard_busy():
@@ -2348,6 +2492,22 @@ def build_shorts_studio_tab(
                     ep_outputs = {}
                     state["news_episode_outputs"] = ep_outputs
                 ep_outputs[render_idx] = {"mp4": final_mp4, "thumb": thumb_ok}
+                render_did = _current_news_draft_id(render_idx)
+                if render_did:
+                    try:
+                        live_match = next((d for d in load_draft_queue() if d.get("draft_id") == render_did), None)
+                        if live_match is not None and str(live_match.get("status") or "") not in ("published", "publishing"):
+                            update_draft_storyboard(
+                                render_did,
+                                nsb,
+                                output_mp4=final_mp4,
+                                thumbnail_path=thumb_ok,
+                                clear_stale_mp4=False,
+                                rendered_bgm_path=str(nsb.bgm_path or ""),
+                            )
+                            _render_news_draft_queue()
+                    except Exception:
+                        pass
                 if int(state.get("news_active_series_idx") or 0) == render_idx:
                     _sync_news_episode_output_state(render_idx)
                 btn_news_copy_meta.disabled = False
@@ -2369,15 +2529,60 @@ def build_shorts_studio_tab(
     def _on_news_open_editor(_e=None) -> None:
         nsb = _sync_news_fields_to_sb()
         nsbs = list(state.get("news_series_storyboards") or [])
-        if nsb is None and not nsbs:
-            _notify("먼저 뉴스 기획서를 만들어주세요.", ft.Colors.ORANGE_700)
-            return
-        launch_shorts_editor_window(
-            storyboard=nsb,
-            series_storyboards=nsbs or None,
-            page=page,
-            editor_mode="news",
+        live_queue = load_draft_queue()
+        live_by_id = {str(d.get("draft_id") or ""): d for d in live_queue if d.get("draft_id")}
+        news_dids = list(state.get("news_draft_ids") or [])
+        ep_outputs = state.get("news_episode_outputs") if isinstance(state.get("news_episode_outputs"), dict) else {}
+        synced_any = False
+        for i, ndid in enumerate(news_dids):
+            if ndid in live_by_id and i < len(nsbs):
+                live_st = str(live_by_id[ndid].get("status") or "")
+                if live_st not in ("published", "publishing"):
+                    ep_out = ep_outputs.get(i, {}) if isinstance(ep_outputs.get(i), dict) else {}
+                    ep_mp4 = str(ep_out.get("mp4") or live_by_id[ndid].get("output_mp4") or "").strip()
+                    ep_thumb = str(ep_out.get("thumb") or live_by_id[ndid].get("thumbnail_path") or "").strip()
+                    update_draft_storyboard(
+                        ndid,
+                        nsbs[i],
+                        output_mp4=ep_mp4,
+                        thumbnail_path=ep_thumb,
+                        clear_stale_mp4=False,
+                        rendered_bgm_path=str(nsbs[i].bgm_path or ""),
+                    )
+                    synced_any = True
+        active_idx = int(state.get("news_active_series_idx") or 0)
+        preferred_ndid = (
+            news_dids[active_idx]
+            if (0 <= active_idx < len(news_dids) and news_dids[active_idx] in live_by_id)
+            else next((ndid for ndid in news_dids if ndid in live_by_id), "")
         )
+        if preferred_ndid:
+            if synced_any:
+                _render_news_draft_queue()
+            launch_shorts_editor_window(draft_id=preferred_ndid, page=page, editor_mode="news")
+            return
+        if nsb is not None or nsbs:
+            launch_shorts_editor_window(
+                storyboard=nsb,
+                series_storyboards=nsbs or None,
+                page=page,
+                editor_mode="news",
+            )
+            return
+        news_pending = [
+            d
+            for d in live_queue
+            if d.get("status") in ("pending_approval", "scheduled", "failed", "partial_failed")
+            and str(d.get("source_type") or "").strip().lower() == "news"
+        ]
+        if news_pending:
+            launch_shorts_editor_window(
+                draft_id=str(news_pending[0].get("draft_id") or ""),
+                page=page,
+                editor_mode="news",
+            )
+            return
+        launch_shorts_editor_window(page=page, editor_mode="news")
 
     def _on_news_copy_meta(_e=None) -> None:
         nsb = _sync_news_fields_to_sb()
@@ -2482,11 +2687,26 @@ def build_shorts_studio_tab(
         if _guard_busy():
             return
         nsb = _sync_news_fields_to_sb()
+        cur_ndid = _current_news_draft_id()
+        live_entry = (
+            next((d for d in load_draft_queue() if d.get("draft_id") == cur_ndid), None)
+            if cur_ndid
+            else None
+        )
+        if live_entry is not None:
+            live_st = str(live_entry.get("status") or "")
+            if live_st == "published":
+                _notify("이미 스포츠 팩트TV에 업로드 완료된 회차입니다.", ft.Colors.ORANGE_700)
+                return
+            if live_st == "publishing":
+                _notify("이미 업로드가 진행 중인 뉴스 회차입니다.", ft.Colors.ORANGE_700)
+                return
         title_txt = (nsb.title if nsb else os.path.splitext(os.path.basename(mp4_p))[0]) or "합기도 뉴스 #Shorts"
         desc_txt = nsb.description if nsb else ""
         tags_list = list(nsb.hashtags) if nsb else ["합기도", "뉴스", "Shorts"]
         thumb_p = str(state.get("news_thumb_jpg") or "")
         priv_val = str(news_yt_privacy_dd.value or "unlisted")
+        use_draft_id = cur_ndid if live_entry is not None else ""
         news_progress_bar.visible = True
         news_progress_bar.value = None
         news_status_text.value = "🚀 뉴스 전용 유튜브 채널에 업로드 중..."
@@ -2495,26 +2715,45 @@ def build_shorts_studio_tab(
 
         def _bg() -> None:
             try:
-                yt_res = upload_youtube_short(
-                    video_path=mp4_p,
-                    title=title_txt,
-                    description=desc_txt,
-                    tags=tags_list,
-                    privacy_status=priv_val,
-                    thumbnail_path=thumb_p,
-                    account="news",
-                )
+                if use_draft_id:
+                    if nsb is not None:
+                        update_draft_storyboard(
+                            use_draft_id,
+                            nsb,
+                            output_mp4=mp4_p,
+                            thumbnail_path=thumb_p,
+                            clear_stale_mp4=False,
+                            rendered_bgm_path=str(nsb.bgm_path or ""),
+                        )
+                    pub_res = approve_and_publish_draft(
+                        use_draft_id,
+                        platforms=["youtube_news"],
+                        youtube_privacy=priv_val,
+                    )
+                else:
+                    pub_res = publish_video_to_platforms(
+                        video_path=mp4_p,
+                        platforms=["youtube_news"],
+                        title=title_txt,
+                        description=desc_txt,
+                        hashtags=tags_list,
+                        thumbnail_path=thumb_p,
+                        youtube_privacy=priv_val,
+                        source_type="news",
+                    )
+                yt_res = (pub_res.get("results") or {}).get("youtube_news") or {}
                 url = str(yt_res.get("url") or "")
-                news_status_text.value = f"✅ 뉴스 전용 유튜브 게시 완료! {url}"
-                news_status_text.color = ft.Colors.GREEN_800
-                pub_res = {
-                    "succeeded": ["youtube"],
-                    "failed": [],
-                    "results": {"youtube": yt_res},
-                    "success_msgs": [f"뉴스 전용 유튜브 ✅ {url}"],
-                    "failure_msgs": [],
-                }
-                _notify("📺 뉴스 전용 유튜브 업로드 완료!", ft.Colors.GREEN_700)
+                if pub_res.get("succeeded"):
+                    news_status_text.value = f"✅ 뉴스 전용 유튜브 게시 완료! {url}"
+                    news_status_text.color = ft.Colors.GREEN_800
+                    _notify("📺 뉴스 전용 유튜브 업로드 완료!", ft.Colors.GREEN_700)
+                else:
+                    err_line = " / ".join(pub_res.get("failure_msgs") or ["업로드 실패"])
+                    news_status_text.value = f"❌ 뉴스 업로드 실패: {err_line}"
+                    news_status_text.color = ft.Colors.RED_700
+                    _notify(f"뉴스 업로드 실패: {err_line}", ft.Colors.RED_700)
+                _render_upload_history()
+                _render_news_draft_queue()
                 show_upload_result_dialog(page, f"[뉴스 채널] {title_txt}", pub_res=pub_res)
             except Exception as ex:
                 news_status_text.value = f"❌ 뉴스 업로드 오류: {ex}"
@@ -2687,13 +2926,24 @@ def build_shorts_studio_tab(
     upload_result_text = ft.Text("", size=12, color=ft.Colors.BLUE_GREY_700, weight=ft.FontWeight.W_600, selectable=True)
     upload_history_col = ft.Column([], spacing=6, scroll=ft.ScrollMode.AUTO, height=220)
     _HIST_PLATFORM_LABELS = {
-        "youtube": "🎬 유튜브 숏츠",
+        "youtube": "🎬 도장 유튜브",
+        "youtube_news": "📺 뉴스 유튜브",
         "instagram": "📸 인스타 릴스",
         "facebook": "📘 페이스북",
     }
 
     def _render_upload_history() -> None:
-        history_items = load_upload_history(limit=15)
+        raw_history_items = load_upload_history(limit=20)
+        news_unlocked = bool(state.get("news_unlocked"))
+        history_items = [
+            rec
+            for rec in raw_history_items
+            if news_unlocked
+            or (
+                str(rec.get("source_type") or "").strip().lower() != "news"
+                and set(str(p).strip().lower() for p in (rec.get("platforms") or rec.get("succeeded") or [])) != {"youtube_news"}
+            )
+        ][:15]
         if not history_items:
             upload_history_col.controls = [
                 ft.Text(
@@ -2728,7 +2978,7 @@ def build_shorts_studio_tab(
 
             action_controls: List[ft.Control] = []
             seen_plats: List[str] = []
-            for p in ("youtube", "instagram", "facebook"):
+            for p in ("youtube", "youtube_news", "instagram", "facebook"):
                 if p in rec_succ or p in rec_fail or p in rec_res:
                     seen_plats.append(p)
             for k in rec_res.keys():
@@ -2949,7 +3199,17 @@ def build_shorts_studio_tab(
         on_lbl = "ON" if cfg.get("enabled", True) else "일시중지"
         cap_lbl = "행사 모드(최대 5편/일)" if cfg.get("event_mode") else f"하루 최대 {cfg.get('daily_limit', 3)}편"
         route_lbl = "채널 자동 분리 ON" if bool(auto_route_sw.value) else "수동 채널 선택"
-        queue_pacing_summary_txt.value = f"🗓️ 자동 발행 {on_lbl} · {cap_lbl} · 🔀 {route_lbl}"
+        delays = cfg.get("platform_delays") if isinstance(cfg.get("platform_delays"), dict) else DEFAULT_PLATFORM_DELAYS
+        delay_parts = [
+            f"도장YT {int(delays.get('youtube', 150))}분",
+            f"인스타 {int(delays.get('instagram', 120))}분",
+            f"페북 {int(delays.get('facebook', 120))}분",
+        ]
+        if state.get("news_unlocked"):
+            delay_parts.insert(1, f"스포츠팩트TV {int(delays.get('youtube_news', 120))}분")
+        queue_pacing_summary_txt.value = (
+            f"🗓️ 자동 발행 {on_lbl} · {cap_lbl} · 🔀 {route_lbl} · ⏱️ 딜레이({' / '.join(delay_parts)})"
+        )
         _safe_update()
 
     def _selected_step4_platforms() -> List[str]:
@@ -2980,6 +3240,7 @@ def build_shorts_studio_tab(
         resched = reschedule_all_scheduled_drafts() if pacing_changed else []
         _refresh_queue_pacing_summary()
         _render_draft_queue()
+        _render_news_draft_queue()
         mode_lbl = "🎉 행사 모드(최대 5편/일)" if saved["event_mode"] else f"일반(하루 최대 {saved['daily_limit']}편)"
         extra = f" · 기존 예약 {len(resched)}건 시간 재계산 완료" if resched else ""
         _notify(
@@ -3070,6 +3331,7 @@ def build_shorts_studio_tab(
             d
             for d in load_draft_queue()
             if d.get("status") in ("needs_setup", "pending_approval", "scheduled", "publishing", "partial_failed", "failed")
+            and str(d.get("source_type") or "").strip().lower() != "news"
         ]
         state["draft_badge_count"] = len(drafts)
         _refresh_subtab_labels()
@@ -3125,9 +3387,29 @@ def build_shorts_studio_tab(
                 st_lbl = "⚙️ 커스텀 설정 필요 (파일명에 선수·주제 정보 없음 — 편집창에서 설정 후 제작)"
                 card_bg = ft.Colors.AMBER_50
             elif d_status == "scheduled":
-                slot_txt = str(d.get("scheduled_publish_at") or "")[5:16].replace("T", " ")
-                p_list = "·".join(plat_ko.get(str(p), str(p)) for p in (d.get("scheduled_platforms") or ["youtube"]))
-                st_lbl = f"🗓️ 예약됨: {slot_txt} ({p_list})"
+                plat_slots = d.get("platform_scheduled_at") if isinstance(d.get("platform_scheduled_at"), dict) else {}
+                done_set = {str(p).strip().lower() for p in (d.get("succeeded_platforms") or []) if str(p).strip()}
+                failed_set = {str(p).strip().lower() for p in (d.get("failed_platforms") or []) if str(p).strip()}
+                sched_plats = [str(p).strip().lower() for p in (d.get("scheduled_platforms") or ["youtube"]) if str(p).strip()]
+                rem_sched = [p for p in sched_plats if p not in done_set and p not in failed_set]
+                rem_times = {p: str(plat_slots.get(p) or d.get("scheduled_publish_at") or "")[5:16].replace("T", " ") for p in rem_sched}
+                done_prefix = (
+                    f"✅ {'·'.join(plat_ko.get(p, p) for p in sorted(done_set))} 완료 · "
+                    if done_set
+                    else ""
+                )
+                fail_prefix = (
+                    f"⚠️ {'·'.join(plat_ko.get(p, p) for p in sorted(failed_set))} 실패 · "
+                    if failed_set
+                    else ""
+                )
+                if len(set(rem_times.values())) > 1:
+                    detail_s = " · ".join(f"{plat_ko.get(p, p)} {rem_times[p]}" for p in rem_sched)
+                    st_lbl = f"{done_prefix}{fail_prefix}🗓️ 예약됨: {detail_s}"
+                else:
+                    slot_txt = str(d.get("scheduled_publish_at") or "")[5:16].replace("T", " ")
+                    p_list = "·".join(plat_ko.get(p, p) for p in (rem_sched or sched_plats))
+                    st_lbl = f"{done_prefix}{fail_prefix}🗓️ 예약됨: {slot_txt} ({p_list})"
                 card_bg = ft.Colors.INDIGO_50
             elif d_status == "publishing":
                 st_lbl = "🚀 자동 업로드 진행 중..."
@@ -3144,6 +3426,7 @@ def build_shorts_studio_tab(
                 card_bg = ft.Colors.RED_50
 
             rem_plats_for_row = [str(p).strip().lower() for p in (d.get("remaining_platforms") or []) if str(p).strip()]
+            succ_plats_for_row = [str(p).strip().lower() for p in (d.get("succeeded_platforms") or []) if str(p).strip()]
 
             def _make_draft_handlers(
                 target_id: str,
@@ -3151,7 +3434,10 @@ def build_shorts_studio_tab(
                 partial_rem: List[str],
                 row_source: str,
                 row_pref_plats: List[str],
+                row_succ_plats: List[str],
             ):
+                row_succ_set = {str(p).strip().lower() for p in (row_succ_plats or []) if str(p).strip()}
+
                 def _resolve_row_targets() -> List[str]:
                     if bool(auto_route_sw.value):
                         if row_source == "news":
@@ -3168,9 +3454,10 @@ def build_shorts_studio_tab(
                 def _approve(_ev) -> None:
                     if _guard_busy():
                         return
-                    targets = list(partial_rem) if partial_rem else _resolve_row_targets()
+                    base_targets = list(partial_rem) if partial_rem else _resolve_row_targets()
+                    targets = [p for p in base_targets if p not in row_succ_set]
                     if not targets:
-                        _notify("업로드할 SNS를 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
+                        _notify("업로드할 남은 SNS 채널이 없습니다.", ft.Colors.ORANGE_700)
                         return
                     upload_progress_bar.visible = True
                     upload_progress_bar.value = None
@@ -3246,9 +3533,10 @@ def build_shorts_studio_tab(
             approve_fn, sched_one_fn, cancel_sched_fn, dismiss_fn = _make_draft_handlers(
                 did,
                 str(d.get("title") or ""),
-                rem_plats_for_row if d_status == "partial_failed" else [],
+                rem_plats_for_row if d_status in ("partial_failed", "scheduled") else [],
                 d_src,
                 pref_plats,
+                succ_plats_for_row,
             )
             action_btns: List[ft.Control] = []
             if d_status == "needs_setup":
@@ -3420,6 +3708,7 @@ def build_shorts_studio_tab(
             max_parts=max(1, min(2, int(reel_drive_parts_dd.value or "1"))),
             platforms=sel_plats,
         )
+        _sync_track_policy_controls_from_disk()
         if saved.get("enabled") and saved.get("folder"):
             ensure_reel_drive_folder(saved["folder"])
         reel_drive_path_txt.value = f"📂 현재 감시 폴더: {saved.get('folder') or '미지정'}"
@@ -3460,6 +3749,8 @@ def build_shorts_studio_tab(
                     setup_id = str(res["needs_setup_draft_ids"][0] or "")
                     if setup_id:
                         state["seen_needs_setup_ids"].add(setup_id)
+                        state["seen_auto_popup_ids"].add(setup_id)
+                        mark_draft_popup_shown([setup_id])
                         _notify(
                             "⚙️ 파일명에 선수·주제 정보가 없어 커스텀 편집창을 엽니다. 선수(청/홍)·줌 설정 후 영상을 만드세요!",
                             ft.Colors.PINK_700,
@@ -3473,10 +3764,18 @@ def build_shorts_studio_tab(
                             ft.Colors.PINK_700,
                         )
                     else:
+                        new_ids = [str(d.get("draft_id") or "") for d in (res.get("drafts") or []) if d.get("draft_id")]
+                        mark_draft_popup_shown(new_ids)
                         _notify(
-                            f"📸 드라이브 영상 편집·미리보기 완료 ({res['parts_count']}부작) — [대기함]에서 ▶️ 재생으로 확인 후 업로드하세요!",
+                            f"📸 드라이브 영상 편집·미리보기 완료 ({res['parts_count']}부작) — 릴스 편집창에서 확인 후 예약·업로드하세요!",
                             ft.Colors.PINK_700,
                         )
+                        if (
+                            new_ids
+                            and run_bg_tasks
+                            and get_track_publish_policies().get("reel", {}).get("auto_open_editor", True)
+                        ):
+                            launch_shorts_editor_window(draft_id=new_ids[0], page=page, editor_mode="reel")
                 else:
                     _notify("릴스 전용 폴더에 새로 처리할 동영상이 없습니다.", ft.Colors.BLUE_GREY_700)
             except Exception as ex:
@@ -3513,6 +3812,408 @@ def build_shorts_studio_tab(
         value=bool(reel_drive_cfg.get("auto_delete", False)),
         on_change=_on_reel_drive_cfg_change,
     )
+
+    # --- Per-Track Approval/Auto-Schedule Policies & 4-Lane Platform Delay Controls ---
+    _init_policies = get_track_publish_policies()
+    _init_delays = dict(pub_sched_cfg.get("platform_delays") or DEFAULT_PLATFORM_DELAYS)
+    _policy_sync_guard = {"active": False}
+
+    _UPLOAD_MODE_OPTIONS = [
+        ft.dropdown.Option("review", "👁️ 확인 후 직접 등록 (추천)"),
+        ft.dropdown.Option("auto_schedule", "🤖 검수 없이 자동 예약"),
+    ]
+    _DELAY_OPTIONS = [
+        ft.dropdown.Option("15", "15분"),
+        ft.dropdown.Option("30", "30분"),
+        ft.dropdown.Option("45", "45분"),
+        ft.dropdown.Option("60", "60분 (1시간)"),
+        ft.dropdown.Option("90", "90분 (1시간 30분)"),
+        ft.dropdown.Option("120", "120분 (2시간)"),
+        ft.dropdown.Option("150", "150분 (2시간 30분)"),
+        ft.dropdown.Option("180", "180분 (3시간)"),
+        ft.dropdown.Option("240", "240분 (4시간)"),
+        ft.dropdown.Option("360", "360분 (6시간)"),
+    ]
+    _VALID_DELAY_KEYS = {opt.key for opt in _DELAY_OPTIONS}
+
+    def _nearest_delay_key(val: Any, fallback: str) -> str:
+        s = str(int(val or fallback))
+        return s if s in _VALID_DELAY_KEYS else fallback
+
+    shorts_mode_dd = ft.Dropdown(
+        label="도장 숏츠 발행 방식",
+        width=215,
+        dense=True,
+        text_size=12,
+        value=str(_init_policies["shorts"]["upload_mode"]),
+        options=list(_UPLOAD_MODE_OPTIONS),
+    )
+    shorts_autopopup_sw = ft.Switch(
+        label="🪟 새 초안 시 숏츠 창 자동 열기",
+        value=bool(_init_policies["shorts"]["auto_open_editor"]),
+    )
+    shorts_autosched_tab_sw = ft.Switch(
+        label="🤖 블로그·밴드 숏츠 검수 없이 자동 예약 (끄면 확인 후 등록)",
+        value=(_init_policies["shorts"]["upload_mode"] == "auto_schedule"),
+    )
+    shorts_autopopup_tab_sw = ft.Switch(
+        label="🪟 새 초안 시 숏츠 창 자동 열기",
+        value=bool(_init_policies["shorts"]["auto_open_editor"]),
+    )
+
+    reel_mode_dd = ft.Dropdown(
+        label="현장 릴스 발행 방식",
+        width=215,
+        dense=True,
+        text_size=12,
+        value=str(_init_policies["reel"]["upload_mode"]),
+        options=list(_UPLOAD_MODE_OPTIONS),
+    )
+    reel_autopopup_sw = ft.Switch(
+        label="🪟 새 릴스 감지 시 릴스 창 자동 열기",
+        value=bool(_init_policies["reel"]["auto_open_editor"]),
+    )
+    reel_autopopup_settings_sw = ft.Switch(
+        label="🪟 새 릴스 감지 시 릴스 창 자동 열기",
+        value=bool(_init_policies["reel"]["auto_open_editor"]),
+    )
+
+    news_mode_dd = ft.Dropdown(
+        label="뉴스 · 제보 발행 방식",
+        width=215,
+        dense=True,
+        text_size=12,
+        value=str(_init_policies["news"]["upload_mode"]),
+        options=list(_UPLOAD_MODE_OPTIONS),
+    )
+    news_autopopup_sw = ft.Switch(
+        label="🪟 뉴스 기획 시 뉴스 창 자동 열기",
+        value=bool(_init_policies["news"]["auto_open_editor"]),
+    )
+    news_autosched_tab_sw = ft.Switch(
+        label="🤖 뉴스 기획 후 스포츠 팩트TV 자동 예약 (끄면 확인 후 등록)",
+        value=(_init_policies["news"]["upload_mode"] == "auto_schedule"),
+    )
+    news_autopopup_tab_sw = ft.Switch(
+        label="🪟 뉴스 기획 시 뉴스 창 자동 열기",
+        value=bool(_init_policies["news"]["auto_open_editor"]),
+    )
+
+    def _sync_track_policy_controls_from_disk() -> None:
+        if _policy_sync_guard["active"]:
+            return
+        _policy_sync_guard["active"] = True
+        try:
+            pols = get_track_publish_policies()
+            shorts_mode_dd.value = pols["shorts"]["upload_mode"]
+            shorts_autopopup_sw.value = bool(pols["shorts"]["auto_open_editor"])
+            shorts_autosched_tab_sw.value = pols["shorts"]["upload_mode"] == "auto_schedule"
+            shorts_autopopup_tab_sw.value = bool(pols["shorts"]["auto_open_editor"])
+
+            reel_mode_dd.value = pols["reel"]["upload_mode"]
+            reel_autosched_sw.value = pols["reel"]["upload_mode"] == "auto_schedule"
+            reel_autopopup_sw.value = bool(pols["reel"]["auto_open_editor"])
+            reel_autopopup_settings_sw.value = bool(pols["reel"]["auto_open_editor"])
+
+            news_mode_dd.value = pols["news"]["upload_mode"]
+            news_autopopup_sw.value = bool(pols["news"]["auto_open_editor"])
+            news_autosched_tab_sw.value = pols["news"]["upload_mode"] == "auto_schedule"
+            news_autopopup_tab_sw.value = bool(pols["news"]["auto_open_editor"])
+        finally:
+            _policy_sync_guard["active"] = False
+        _safe_update()
+
+    def _save_policy_and_sync(
+        track: str,
+        *,
+        upload_mode: Optional[str] = None,
+        auto_open_editor: Optional[bool] = None,
+    ) -> None:
+        if _policy_sync_guard["active"]:
+            return
+        saved = save_track_publish_policy(
+            track,
+            upload_mode=upload_mode,
+            auto_open_editor=auto_open_editor,
+        )
+        _sync_track_policy_controls_from_disk()
+        t_lbl = {"shorts": "도장 숏츠", "reel": "현장 릴스", "news": "뉴스 · 제보"}.get(track, track)
+        m_lbl = "검수 없이 자동 예약" if saved["upload_mode"] == "auto_schedule" else "확인 후 직접 등록"
+        p_lbl = "자동 창 열기 ON" if saved["auto_open_editor"] else "자동 창 열기 OFF"
+        _notify(f"🛡️ [{t_lbl}] 정책 저장: {m_lbl} · {p_lbl}", ft.Colors.INDIGO_700)
+
+    shorts_mode_dd.on_change = lambda _: _save_policy_and_sync("shorts", upload_mode=str(shorts_mode_dd.value or "review"))
+    shorts_autopopup_sw.on_change = lambda _: _save_policy_and_sync("shorts", auto_open_editor=bool(shorts_autopopup_sw.value))
+    shorts_autosched_tab_sw.on_change = lambda _: _save_policy_and_sync(
+        "shorts",
+        upload_mode="auto_schedule" if bool(shorts_autosched_tab_sw.value) else "review",
+    )
+    shorts_autopopup_tab_sw.on_change = lambda _: _save_policy_and_sync("shorts", auto_open_editor=bool(shorts_autopopup_tab_sw.value))
+
+    reel_mode_dd.on_change = lambda _: _save_policy_and_sync("reel", upload_mode=str(reel_mode_dd.value or "review"))
+    reel_autopopup_sw.on_change = lambda _: _save_policy_and_sync("reel", auto_open_editor=bool(reel_autopopup_sw.value))
+    reel_autopopup_settings_sw.on_change = lambda _: _save_policy_and_sync("reel", auto_open_editor=bool(reel_autopopup_settings_sw.value))
+
+    news_mode_dd.on_change = lambda _: _save_policy_and_sync("news", upload_mode=str(news_mode_dd.value or "review"))
+    news_autopopup_sw.on_change = lambda _: _save_policy_and_sync("news", auto_open_editor=bool(news_autopopup_sw.value))
+    news_autosched_tab_sw.on_change = lambda _: _save_policy_and_sync(
+        "news",
+        upload_mode="auto_schedule" if bool(news_autosched_tab_sw.value) else "review",
+    )
+    news_autopopup_tab_sw.on_change = lambda _: _save_policy_and_sync("news", auto_open_editor=bool(news_autopopup_tab_sw.value))
+
+    delay_dd_yt = ft.Dropdown(
+        label="🎬 도장 유튜브 (라이온합기도)",
+        width=210,
+        dense=True,
+        text_size=12,
+        value=_nearest_delay_key(_init_delays.get("youtube", 150), "150"),
+        options=list(_DELAY_OPTIONS),
+    )
+    delay_dd_yt_news = ft.Dropdown(
+        label="📺 뉴스 유튜브 (스포츠 팩트TV)",
+        width=210,
+        dense=True,
+        text_size=12,
+        value=_nearest_delay_key(_init_delays.get("youtube_news", 120), "120"),
+        options=list(_DELAY_OPTIONS),
+        visible=bool(state.get("news_unlocked")),
+    )
+    delay_dd_ig = ft.Dropdown(
+        label="📸 인스타그램 딜레이",
+        width=185,
+        dense=True,
+        text_size=12,
+        value=_nearest_delay_key(_init_delays.get("instagram", 120), "120"),
+        options=list(_DELAY_OPTIONS),
+    )
+    delay_dd_fb = ft.Dropdown(
+        label="📘 페이스북 딜레이",
+        width=185,
+        dense=True,
+        text_size=12,
+        value=_nearest_delay_key(_init_delays.get("facebook", 120), "120"),
+        options=list(_DELAY_OPTIONS),
+    )
+
+    def _on_platform_delay_change(_e=None) -> None:
+        new_delays = {
+            "youtube": int(delay_dd_yt.value or 150),
+            "youtube_news": int(delay_dd_yt_news.value or 120),
+            "instagram": int(delay_dd_ig.value or 120),
+            "facebook": int(delay_dd_fb.value or 120),
+        }
+        save_auto_publish_settings(platform_delays=new_delays)
+        resched = reschedule_all_scheduled_drafts()
+        _refresh_queue_pacing_summary()
+        _render_draft_queue()
+        _render_news_draft_queue()
+        extra = f" · 기존 예약 {len(resched)}건 재계산 완료" if resched else ""
+        _notify(
+            f"⏱️ 플랫폼별 딜레이 저장: 도장YT {new_delays['youtube']}분 · 인스타 {new_delays['instagram']}분 · 페북 {new_delays['facebook']}분{extra}",
+            ft.Colors.INDIGO_700,
+        )
+
+    delay_dd_yt.on_change = _on_platform_delay_change
+    delay_dd_yt_news.on_change = _on_platform_delay_change
+    delay_dd_ig.on_change = _on_platform_delay_change
+    delay_dd_fb.on_change = _on_platform_delay_change
+
+    news_policy_row = ft.Row(
+        spacing=10,
+        wrap=True,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        visible=bool(state.get("news_unlocked")),
+        controls=[
+            ft.Text("📰 뉴스 · 제보", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.RED_900, width=105),
+            news_mode_dd,
+            news_autopopup_sw,
+        ],
+    )
+    news_only_controls.extend([delay_dd_yt_news, news_policy_row])
+
+    # --- Isolated News Draft & Schedule Queue Controls (Sub-tab 3 ONLY) ---
+    news_draft_queue_col = ft.Column([], spacing=8, scroll=ft.ScrollMode.AUTO, height=220)
+
+    def _on_schedule_all_news_pending(_e=None) -> None:
+        if not state.get("news_yt_connected"):
+            _notify("먼저 [🔗 뉴스 전용 유튜브 연결]로 스포츠 팩트TV 채널을 연결해주세요.", ft.Colors.ORANGE_700)
+            return
+        res = schedule_news_drafts_in_order(
+            draft_ids=None,
+            youtube_privacy=str(news_yt_privacy_dd.value or "unlisted"),
+        )
+        _render_news_draft_queue()
+        if not res:
+            _notify("예약할 뉴스 대기 초안이 없습니다.", ft.Colors.BLUE_GREY_700)
+            return
+        first_slot = str(res[0].get("scheduled_publish_at") or "")[5:16].replace("T", " ")
+        _notify(f"📺 뉴스 {len(res)}편 스포츠 팩트TV 순서 예약 완료! (첫 발행 {first_slot})", ft.Colors.RED_700)
+
+    def _render_news_draft_queue() -> None:
+        status_rank = {"publishing": 0, "scheduled": 1, "pending_approval": 2, "partial_failed": 3, "failed": 4}
+        news_drafts = [
+            d
+            for d in load_draft_queue()
+            if str(d.get("source_type") or "").strip().lower() == "news"
+            and d.get("status") in ("pending_approval", "scheduled", "publishing", "partial_failed", "failed")
+        ]
+        news_drafts.sort(
+            key=lambda d: (
+                status_rank.get(str(d.get("status") or ""), 9),
+                str(d.get("scheduled_publish_at") or "9999"),
+                int(d.get("episode_number") or 0),
+            )
+        )
+        if not news_drafts:
+            news_draft_queue_col.controls = [
+                ft.Text(
+                    "현재 대기 중이거나 예약된 뉴스 영상이 없습니다. 위에서 뉴스 기획서를 만들거나 [📰 뉴스 새 창]에서 저장하세요.",
+                    size=12,
+                    color=ft.Colors.BLUE_GREY_500,
+                )
+            ]
+            _safe_update()
+            return
+
+        rows: List[ft.Control] = []
+        for nd in news_drafts[:20]:
+            ndid = str(nd.get("draft_id") or "")
+            n_status = str(nd.get("status") or "pending_approval")
+            n_mp4 = str(nd.get("output_mp4") or "").strip()
+            ep_info = (
+                f" ({nd.get('episode_number')}/{nd.get('total_episodes')}부)"
+                if int(nd.get("total_episodes") or 0) > 1
+                else ""
+            )
+            if n_status == "scheduled":
+                slot_txt = str(nd.get("scheduled_publish_at") or "")[5:16].replace("T", " ")
+                st_lbl = f"🗓️ 스포츠 팩트TV 예약됨: {slot_txt}"
+                card_bg = ft.Colors.RED_50
+            elif n_status == "publishing":
+                st_lbl = "🚀 스포츠 팩트TV 업로드 중..."
+                card_bg = ft.Colors.ORANGE_50
+            elif n_status == "pending_approval":
+                st_lbl = "⏳ 뉴스 검수 대기 (도장 채널과 완전 분리)"
+                card_bg = ft.Colors.WHITE
+            else:
+                st_lbl = f"❌ 재시도 필요 ({str(nd.get('last_error') or '')[:30]})"
+                card_bg = ft.Colors.RED_50
+
+            def _mk_news_row_handlers(target_id: str, target_title: str):
+                def _sched_news(_ev) -> None:
+                    if not state.get("news_yt_connected"):
+                        _notify("먼저 [🔗 뉴스 전용 유튜브 연결]을 완료해주세요.", ft.Colors.ORANGE_700)
+                        return
+                    res = schedule_news_drafts_in_order(
+                        draft_ids=[target_id],
+                        youtube_privacy=str(news_yt_privacy_dd.value or "unlisted"),
+                    )
+                    _render_news_draft_queue()
+                    if res:
+                        slot_s = str(res[0].get("scheduled_publish_at") or "")[5:16].replace("T", " ")
+                        _notify(f"📺 스포츠 팩트TV 예약 완료 ({slot_s})", ft.Colors.RED_700)
+
+                def _cancel_news(_ev) -> None:
+                    if cancel_scheduled_draft(target_id):
+                        _render_news_draft_queue()
+                        _notify("⏸️ 뉴스 예약을 취소했습니다.", ft.Colors.BLUE_GREY_700)
+
+                def _upload_now_news(_ev) -> None:
+                    if _guard_busy():
+                        return
+                    if not state.get("news_yt_connected"):
+                        _notify("먼저 [🔗 뉴스 전용 유튜브 연결]을 완료해주세요.", ft.Colors.ORANGE_700)
+                        return
+                    news_progress_bar.visible = True
+                    news_progress_bar.value = None
+                    news_status_text.value = "🚀 스포츠 팩트TV 업로드 시작 중..."
+                    news_status_text.color = ft.Colors.RED_800
+                    _set_busy(True, "스포츠 팩트TV 업로드 중...")
+
+                    def _bg_n() -> None:
+                        try:
+                            pub = approve_and_publish_draft(
+                                target_id,
+                                platforms=["youtube_news"],
+                                youtube_privacy=str(news_yt_privacy_dd.value or "unlisted"),
+                            )
+                            _render_news_draft_queue()
+                            _render_upload_history()
+                            msgs = list(pub.get("success_msgs") or []) + list(pub.get("failure_msgs") or [])
+                            news_status_text.value = " | ".join(msgs) or "뉴스 업로드 완료"
+                            news_status_text.color = ft.Colors.GREEN_800 if pub.get("succeeded") else ft.Colors.RED_700
+                            _notify("📺 스포츠 팩트TV 업로드 완료!", ft.Colors.GREEN_700)
+                            show_upload_result_dialog(page, f"[뉴스 채널] {target_title}", pub_res=pub)
+                        except Exception as ex:
+                            _render_news_draft_queue()
+                            news_status_text.value = f"❌ 뉴스 업로드 오류: {ex}"
+                            news_status_text.color = ft.Colors.RED_700
+                            _notify(f"뉴스 업로드 오류: {ex}", ft.Colors.RED_700)
+                            show_upload_result_dialog(page, f"[뉴스 채널] {target_title}", error_msg=str(ex))
+                        finally:
+                            news_progress_bar.visible = False
+                            _set_busy(False)
+
+                    threading.Thread(target=_bg_n, daemon=True).start()
+
+                def _del_news(_ev) -> None:
+                    dismiss_draft(target_id)
+                    _render_news_draft_queue()
+
+                return _sched_news, _cancel_news, _upload_now_news, _del_news
+
+            sched_n_fn, cancel_n_fn, up_n_fn, del_n_fn = _mk_news_row_handlers(ndid, str(nd.get("title") or "합기도 뉴스"))
+            n_btns: List[ft.Control] = []
+            if n_mp4 and os.path.isfile(n_mp4):
+                n_btns.append(
+                    ft.OutlinedButton("▶️ 재생", on_click=lambda _, p=n_mp4: _open_path_or_notify(p, "뉴스 영상"), height=32)
+                )
+            n_btns.append(
+                ft.OutlinedButton(
+                    "📰 뉴스 편집",
+                    on_click=lambda _, edit_id=ndid: launch_shorts_editor_window(
+                        draft_id=edit_id,
+                        page=page,
+                        editor_mode="news",
+                    ),
+                    height=32,
+                )
+            )
+            if n_status == "scheduled":
+                n_btns.append(ft.OutlinedButton("⏸️ 예약취소", on_click=cancel_n_fn, height=32))
+            elif n_status != "publishing":
+                n_btns.append(ft.OutlinedButton("🗓️ 순서 예약", on_click=sched_n_fn, height=32))
+            if n_status != "publishing":
+                n_btns.append(
+                    ft.ElevatedButton(
+                        "📺 지금 올리기",
+                        on_click=up_n_fn,
+                        bgcolor=ft.Colors.RED_700,
+                        color=ft.Colors.WHITE,
+                        height=32,
+                    )
+                )
+                n_btns.append(ft.TextButton("삭제", on_click=del_n_fn))
+
+            rows.append(
+                ft.Container(
+                    padding=10,
+                    border_radius=8,
+                    bgcolor=card_bg,
+                    border=ft.border.all(1, ft.Colors.RED_100),
+                    content=ft.Column(
+                        spacing=6,
+                        controls=[
+                            ft.Text(f"[스포츠 팩트TV] {nd.get('title', '')}{ep_info}", size=13, weight=ft.FontWeight.BOLD),
+                            ft.Text(f"{st_lbl} · {nd.get('created_at', '')}", size=11, color=ft.Colors.BLUE_GREY_700),
+                            ft.Row(spacing=6, wrap=True, controls=n_btns),
+                        ],
+                    ),
+                )
+            )
+        news_draft_queue_col.controls = rows
+        _safe_update()
 
     # --- News Tip Inbox Controls (Sub-tab 3: Isolated News Tab) ---
     news_tip_count_txt = ft.Text("", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.RED_800)
@@ -3793,6 +4494,8 @@ def build_shorts_studio_tab(
         state["news_unlocked"] = False
         _refresh_subtab_labels()
         _refresh_sns_status_badges()
+        _refresh_queue_pacing_summary()
+        _render_upload_history()
         _render_comment_inbox()
         _rebuild_news_lock_view()
         if state.get("active_subtab") == 3:
@@ -3874,7 +4577,10 @@ def build_shorts_studio_tab(
                     pw_input.value = ""
                     _refresh_subtab_labels()
                     _refresh_sns_status_badges()
+                    _refresh_queue_pacing_summary()
+                    _render_news_draft_queue()
                     _render_news_tips()
+                    _render_upload_history()
                     _render_comment_inbox()
                     if len(subtab_panels) > 3:
                         subtab_host.content = subtab_panels[3]
@@ -3945,7 +4651,10 @@ def build_shorts_studio_tab(
                     state["news_unlocked"] = True
                     _refresh_subtab_labels()
                     _refresh_sns_status_badges()
+                    _refresh_queue_pacing_summary()
+                    _render_news_draft_queue()
                     _render_news_tips()
+                    _render_upload_history()
                     _render_comment_inbox()
                     if len(subtab_panels) > 3:
                         subtab_host.content = subtab_panels[3]
@@ -4008,6 +4717,7 @@ def build_shorts_studio_tab(
             if state.get("news_unlocked"):
                 subtab_host.content = subtab_panels[3]
                 _refresh_sns_status_badges()
+                _render_news_draft_queue()
                 _render_news_tips()
             else:
                 _rebuild_news_lock_view()
@@ -4146,7 +4856,7 @@ def build_shorts_studio_tab(
                                 ],
                             ),
                         ),
-                        ft.Row(spacing=10, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[reel_drive_sw, reel_drive_parts_dd, reel_autosched_sw, reel_autodel_sw]),
+                        ft.Row(spacing=10, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[reel_drive_sw, reel_drive_parts_dd, reel_autosched_sw, reel_autopopup_sw, reel_autodel_sw]),
                         ft.Row(
                             spacing=10,
                             wrap=True,
@@ -4265,27 +4975,38 @@ def build_shorts_studio_tab(
             _build_section_card(
                 "⚡ 빠른 시작 (도장 숏츠 제작)",
                 "자동 블로그 글은 유튜브 전용으로, 밴드·도장 직접 제작 숏츠는 유튜브·인스타·페북 3곳 모두 올릴 수 있습니다.",
-                ft.Row(
+                ft.Column(
                     spacing=8,
-                    wrap=True,
                     controls=[
-                        ft.ElevatedButton(
-                            text="📝 블로그 정보글 → 숏츠 기획 (유튜브)",
-                            icon=ft.Icons.ARTICLE,
-                            bgcolor=ft.Colors.TEAL_700,
-                            color=ft.Colors.WHITE,
-                            on_click=_open_blog_to_shorts_dialog,
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[
+                                ft.ElevatedButton(
+                                    text="📝 블로그 정보글 → 숏츠 기획 (유튜브)",
+                                    icon=ft.Icons.ARTICLE,
+                                    bgcolor=ft.Colors.TEAL_700,
+                                    color=ft.Colors.WHITE,
+                                    on_click=_open_blog_to_shorts_dialog,
+                                ),
+                                ft.OutlinedButton(
+                                    text="🌙 오늘 밴드 사진 → 숏츠 초안",
+                                    on_click=_on_build_band_digest_now,
+                                ),
+                                ft.ElevatedButton(
+                                    text="🎬 도장 숏츠 새 창 에디터",
+                                    icon=ft.Icons.OPEN_IN_NEW,
+                                    bgcolor=ft.Colors.INDIGO_700,
+                                    color=ft.Colors.WHITE,
+                                    on_click=_on_open_editor_window,
+                                ),
+                            ],
                         ),
-                        ft.OutlinedButton(
-                            text="🌙 오늘 밴드 사진 → 숏츠 초안",
-                            on_click=_on_build_band_digest_now,
-                        ),
-                        ft.ElevatedButton(
-                            text="🖥️ 넓은 새 창 에디터 열기",
-                            icon=ft.Icons.OPEN_IN_NEW,
-                            bgcolor=ft.Colors.INDIGO_700,
-                            color=ft.Colors.WHITE,
-                            on_click=_on_open_editor_window,
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[shorts_autosched_tab_sw, shorts_autopopup_tab_sw],
                         ),
                     ],
                 ),
@@ -4567,6 +5288,41 @@ def build_shorts_studio_tab(
                         ),
                         news_progress_bar,
                         news_status_text,
+                        ft.Divider(height=6, color=ft.Colors.RED_100),
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[news_autosched_tab_sw, news_autopopup_tab_sw],
+                        ),
+                    ],
+                ),
+            ),
+            _build_section_card(
+                "🗓️ 뉴스 전용 업로드 대기 · 예약함 (스포츠 팩트TV 전용)",
+                "도장 대기함과 완전히 분리되어 있으며, 스포츠 팩트TV 전용 딜레이 시간에 맞춰 순서대로 자동 발행됩니다.",
+                ft.Column(
+                    spacing=8,
+                    controls=[
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[
+                                ft.ElevatedButton(
+                                    text="🗓️ 뉴스 대기 전부 순서 예약",
+                                    icon=ft.Icons.SCHEDULE_SEND,
+                                    bgcolor=ft.Colors.RED_700,
+                                    color=ft.Colors.WHITE,
+                                    on_click=_on_schedule_all_news_pending,
+                                ),
+                                ft.OutlinedButton(
+                                    text="🔄 뉴스 대기함 새로고침",
+                                    height=34,
+                                    on_click=lambda _: (_render_news_draft_queue(), _notify("뉴스 대기함을 새로고침했습니다.")),
+                                ),
+                            ],
+                        ),
+                        news_draft_queue_col,
                     ],
                 ),
             ),
@@ -4637,6 +5393,50 @@ def build_shorts_studio_tab(
                                     on_click=_open_meta_connect_dialog,
                                 ),
                             ],
+                        ),
+                    ],
+                ),
+            ),
+            _build_section_card(
+                "🛡️ 카테고리별 검수·자동 업로드 & 플랫폼별 예약 딜레이",
+                "도장 숏츠·현장 릴스·뉴스 각각 '확인 후 직접 등록' vs '검수 없이 자동 예약'을 따로 고르고, 채널별 업로드 간격(딜레이)을 독립 설정합니다.",
+                ft.Column(
+                    spacing=10,
+                    controls=[
+                        ft.Text("1) 카테고리별 승인 · 자동 창 열기 정책", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_GREY_900),
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Text("🎬 도장 숏츠", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.INDIGO_900, width=105),
+                                shorts_mode_dd,
+                                shorts_autopopup_sw,
+                            ],
+                        ),
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Text("📸 현장 릴스", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.PINK_900, width=105),
+                                reel_mode_dd,
+                                reel_autopopup_settings_sw,
+                            ],
+                        ),
+                        news_policy_row,
+                        ft.Divider(height=6, color=ft.Colors.BLUE_GREY_50),
+                        ft.Text(
+                            "2) 플랫폼·채널별 업로드 예약 딜레이 시간 (각 채널이 서로 방해하지 않고 독립 간격 적용)",
+                            size=12,
+                            weight=ft.FontWeight.BOLD,
+                            color=ft.Colors.BLUE_GREY_900,
+                        ),
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[delay_dd_yt, delay_dd_yt_news, delay_dd_ig, delay_dd_fb],
                         ),
                     ],
                 ),
@@ -4734,6 +5534,33 @@ def build_shorts_studio_tab(
             )
         )
 
+    btn_top_shorts_editor = ft.ElevatedButton(
+        text="🎬 숏츠 새 창",
+        icon=ft.Icons.OPEN_IN_NEW,
+        bgcolor=ft.Colors.INDIGO_700,
+        color=ft.Colors.WHITE,
+        height=34,
+        on_click=_on_open_editor_window,
+    )
+    btn_top_reel_editor = ft.ElevatedButton(
+        text="📸 릴스 새 창",
+        icon=ft.Icons.OPEN_IN_NEW,
+        bgcolor=ft.Colors.PINK_700,
+        color=ft.Colors.WHITE,
+        height=34,
+        on_click=_on_open_reel_editor_window,
+    )
+    btn_top_news_editor = ft.ElevatedButton(
+        text="📰 뉴스 새 창",
+        icon=ft.Icons.OPEN_IN_NEW,
+        bgcolor=ft.Colors.RED_700,
+        color=ft.Colors.WHITE,
+        height=34,
+        visible=bool(state.get("news_unlocked")),
+        on_click=_on_news_open_editor,
+    )
+    news_only_controls.append(btn_top_news_editor)
+
     top_header_and_nav = ft.Container(
         padding=ft.padding.symmetric(horizontal=14, vertical=10),
         bgcolor=ft.Colors.TEAL_50,
@@ -4767,14 +5594,9 @@ def build_shorts_studio_tab(
                             spacing=6,
                             wrap=True,
                             controls=[
-                                ft.ElevatedButton(
-                                    text="🖥️ 새 창 에디터",
-                                    icon=ft.Icons.OPEN_IN_NEW,
-                                    bgcolor=ft.Colors.INDIGO_700,
-                                    color=ft.Colors.WHITE,
-                                    height=34,
-                                    on_click=_on_open_editor_window,
-                                ),
+                                btn_top_shorts_editor,
+                                btn_top_reel_editor,
+                                btn_top_news_editor,
                                 ft.OutlinedButton(
                                     text="📂 완성 폴더",
                                     icon=ft.Icons.FOLDER_OPEN,
@@ -4790,20 +5612,28 @@ def build_shorts_studio_tab(
         ),
     )
 
-    # Record pre-existing needs_setup IDs at startup so restarting never spams popups
+    # Record pre-existing draft IDs at startup so restarting never spams auto-popup editor windows
     try:
+        _boot_queue = load_draft_queue()
         state["seen_needs_setup_ids"] = {
             str(d.get("draft_id") or "")
-            for d in load_draft_queue()
+            for d in _boot_queue
             if d.get("status") == "needs_setup" and d.get("draft_id")
+        }
+        state["seen_auto_popup_ids"] = {
+            str(d.get("draft_id") or "")
+            for d in _boot_queue
+            if d.get("draft_id")
         }
     except Exception:
         state["seen_needs_setup_ids"] = set()
+        state["seen_auto_popup_ids"] = set()
 
     # Initial population
     _refresh_sns_status_badges()
     _refresh_queue_pacing_summary()
     _render_draft_queue()
+    _render_news_draft_queue()
     _render_upload_history()
     _render_comment_inbox()
     subtab_host.content = subtab_panels[0]
@@ -4850,10 +5680,12 @@ def build_shorts_studio_tab(
                     if cur_sigs["queue"] != prev_sigs["queue"]:
                         prev_sigs["queue"] = cur_sigs["queue"]
                         _render_draft_queue()
+                        _render_news_draft_queue()
                         try:
+                            live_q = load_draft_queue()
                             new_setup = [
                                 str(d.get("draft_id") or "")
-                                for d in load_draft_queue()
+                                for d in live_q
                                 if d.get("status") == "needs_setup"
                                 and d.get("draft_id")
                                 and str(d.get("draft_id") or "") not in state["seen_needs_setup_ids"]
@@ -4861,8 +5693,10 @@ def build_shorts_studio_tab(
                             if new_setup:
                                 for sid in new_setup:
                                     state["seen_needs_setup_ids"].add(sid)
+                                    state["seen_auto_popup_ids"].add(sid)
+                                mark_draft_popup_shown(new_setup)
                                 _notify(
-                                    "⚙️ 구글 드라이브에 커스텀 설정이 필요한 새 영상이 감지되어 편집창을 엽니다!",
+                                    "⚙️ 구글 드라이브에 커스텀 설정이 필요한 새 영상이 감지되어 릴스 편집창을 엽니다!",
                                     ft.Colors.PINK_700,
                                 )
                                 launch_shorts_editor_window(
@@ -4870,6 +5704,44 @@ def build_shorts_studio_tab(
                                     page=pg,
                                     editor_mode="reel",
                                 )
+                            else:
+                                pols = get_track_publish_policies()
+                                opened_one = False
+                                for d in live_q:
+                                    did_v = str(d.get("draft_id") or "").strip()
+                                    if not did_v or did_v in state["seen_auto_popup_ids"]:
+                                        continue
+                                    state["seen_auto_popup_ids"].add(did_v)
+                                    if (
+                                        opened_one
+                                        or d.get("status") != "pending_approval"
+                                        or bool(d.get("editor_popup_shown"))
+                                        or was_draft_popup_shown(did_v)
+                                    ):
+                                        continue
+                                    src_v = str(d.get("source_type") or "").strip().lower()
+                                    if src_v in ("field_reel", "drive_reel"):
+                                        tr_key = "reel"
+                                    elif src_v == "news":
+                                        if not state.get("news_unlocked"):
+                                            continue
+                                        tr_key = "news"
+                                    elif src_v in ("blog", "band_daily"):
+                                        tr_key = "shorts"
+                                    else:
+                                        continue
+                                    tr_pol = pols.get(tr_key, {})
+                                    if tr_pol.get("upload_mode") == "review" and tr_pol.get("auto_open_editor", True):
+                                        mark_draft_popup_shown([did_v])
+                                        tr_lbl = {"shorts": "도장 숏츠", "reel": "현장 릴스", "news": "뉴스"}[tr_key]
+                                        tr_col = {"shorts": ft.Colors.INDIGO_700, "reel": ft.Colors.PINK_700, "news": ft.Colors.RED_700}[tr_key]
+                                        _notify(f"🪟 새 [{tr_lbl}] 초안이 도착해 전용 편집창을 엽니다!", tr_col)
+                                        launch_shorts_editor_window(
+                                            draft_id=did_v,
+                                            page=pg,
+                                            editor_mode=tr_key,
+                                        )
+                                        opened_one = True
                         except Exception:
                             pass
                     if cur_sigs["history"] != prev_sigs["history"]:

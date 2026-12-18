@@ -146,11 +146,17 @@ def get_reel_drive_settings(settings_path: Optional[str] = None) -> Dict[str, An
         folder = discover_default_reel_drive_folder()
     parent_exists = bool(folder and os.path.isdir(os.path.dirname(folder.rstrip("/\\"))))
     default_enabled = bool(folder and (os.path.isdir(folder) or parent_exists))
+    raw_pols = data.get("track_publish_policies") if isinstance(data.get("track_publish_policies"), dict) else {}
+    reel_pol = raw_pols.get("reel") if isinstance(raw_pols.get("reel"), dict) else {}
+    if "reel_drive_auto_schedule" in data:
+        eff_auto_sched = bool(data.get("reel_drive_auto_schedule", False))
+    else:
+        eff_auto_sched = str(reel_pol.get("upload_mode") or "").strip().lower() == "auto_schedule"
     return {
         "folder": folder,
         "enabled": bool(data.get("reel_drive_watch_enabled", default_enabled)),
         "auto_delete": bool(data.get("reel_drive_auto_delete", False)),
-        "auto_schedule": bool(data.get("reel_drive_auto_schedule", False)),
+        "auto_schedule": eff_auto_sched,
         "max_parts": max(1, min(3, int(data.get("reel_drive_max_parts", 1) or 1))),
         "stability_sec": max(0, min(300, int(data.get("reel_drive_stability_sec", 25) or 25))),
         "platforms": _normalize_reel_platforms(data.get("reel_drive_platforms")),
@@ -178,6 +184,13 @@ def save_reel_drive_settings(
         updates["reel_drive_auto_delete"] = bool(auto_delete)
     if auto_schedule is not None:
         updates["reel_drive_auto_schedule"] = bool(auto_schedule)
+        cur_data = load_sns_automation_settings(settings_path=settings_path)
+        cur_pols = dict(cur_data.get("track_publish_policies") or {}) if isinstance(cur_data.get("track_publish_policies"), dict) else {}
+        cur_reel = dict(cur_pols.get("reel") or {}) if isinstance(cur_pols.get("reel"), dict) else {}
+        cur_reel["upload_mode"] = "auto_schedule" if bool(auto_schedule) else "review"
+        cur_reel.setdefault("auto_open_editor", True)
+        cur_pols["reel"] = cur_reel
+        updates["track_publish_policies"] = cur_pols
     if max_parts is not None:
         updates["reel_drive_max_parts"] = max(1, min(3, int(max_parts)))
     if stability_sec is not None:

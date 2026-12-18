@@ -861,6 +861,7 @@ def approve_and_publish_draft(
     on_progress: Optional[Callable[[int, int, str], None]] = None,
     already_claimed: bool = False,
     history_path: Optional[str] = None,
+    expected_total_platforms: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Render MP4 if missing, publish approved draft to selected SNS platforms, and update queue status."""
     eff_qpath = os.path.abspath(queue_path) if queue_path else _get_draft_queue_path()
@@ -892,6 +893,21 @@ def approve_and_publish_draft(
         target = dict(target_live)
 
     sb = ShortsStoryboard.from_dict(target.get("storyboard") or {})
+    is_news_draft = (
+        str(target.get("source_type") or "").strip().lower() == "news"
+        or str(getattr(sb, "theme", "") or "").strip().lower() == "news"
+    )
+    req_plats_pre = [str(p).strip().lower() for p in (platforms or ()) if str(p).strip()]
+    if is_news_draft:
+        if not req_plats_pre or any(p != "youtube_news" for p in req_plats_pre):
+            if not already_claimed:
+                _commit_draft_fields({"status": cur_status or "pending_approval"})
+            raise ValueError("뉴스 초안은 뉴스 전용 유튜브(youtube_news)로만 업로드할 수 있습니다.")
+    elif "youtube_news" in req_plats_pre:
+        if not already_claimed:
+            _commit_draft_fields({"status": cur_status or "pending_approval"})
+        raise ValueError("도장 초안은 뉴스 전용 유튜브(youtube_news)로 업로드할 수 없습니다.")
+
     mp4_path = str(target.get("output_mp4") or "").strip()
     thumb_path = str(target.get("thumbnail_path") or "").strip()
     rendered_bgm = str(target.get("rendered_bgm_path") or "").strip()
@@ -930,6 +946,7 @@ def approve_and_publish_draft(
             "config_path": config_path,
             "draft_id": draft_id,
             "bgm_path": eff_bgm_path,
+            "source_type": str(target.get("source_type") or "").strip(),
         }
         if on_progress is not None:
             pub_kwargs["on_progress"] = on_progress
@@ -943,10 +960,36 @@ def approve_and_publish_draft(
         pub_res = publish_video_to_platforms(**pub_kwargs)
         req_plats = [str(p).strip().lower() for p in (platforms or ()) if str(p).strip()]
         prev_succ = [str(p).strip().lower() for p in (target.get("succeeded_platforms") or []) if str(p).strip()]
+        prev_fail = (
+            [str(p).strip().lower() for p in (target.get("failed_platforms") or []) if str(p).strip()]
+            if expected_total_platforms is not None
+            else []
+        )
         now_succ = [str(p).strip().lower() for p in (pub_res.get("succeeded") or []) if str(p).strip()]
         now_fail = [str(p).strip().lower() for p in (pub_res.get("failed") or []) if str(p).strip()]
         merged_succ = sorted(set(prev_succ) | set(now_succ))
-        rem_plats = [p for p in (now_fail or req_plats) if p not in set(merged_succ)]
+        merged_succ_set = set(merged_succ)
+        merged_fail = [p for p in dict.fromkeys(prev_fail + now_fail) if p not in merged_succ_set]
+        merged_fail_set = set(merged_fail)
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+        plat_pub_at = dict(target.get("platform_published_at") or {}) if isinstance(target.get("platform_published_at"), dict) else {}
+        for sp in now_succ:
+            plat_pub_at[sp] = now_iso
+
+        all_expected = [
+            str(p).strip().lower()
+            for p in (expected_total_platforms or req_plats)
+            if str(p).strip()
+        ]
+        still_scheduled = [p for p in all_expected if p not in merged_succ_set and p not in merged_fail_set]
+        unpub_all = [p for p in dict.fromkeys(all_expected + merged_fail) if p not in merged_succ_set]
+
+        prev_err = str(target.get("last_error") or "").strip()
+        new_err = "; ".join(pub_res.get("failure_msgs") or []).strip()
+        if new_err and prev_err and new_err not in prev_err:
+            combined_err = f"{prev_err} | {new_err}"
+        else:
+            combined_err = new_err or prev_err
 
         updates: Dict[str, Any] = {
             "output_mp4": mp4_path,
@@ -954,21 +997,39 @@ def approve_and_publish_draft(
             "rendered_bgm_path": eff_bgm_path,
             "publish_results": pub_res,
             "succeeded_platforms": merged_succ,
-            "remaining_platforms": rem_plats,
+            "failed_platforms": merged_fail,
+            "remaining_platforms": unpub_all,
+            "platform_published_at": plat_pub_at,
         }
-        if pub_res.get("succeeded") and not pub_res.get("failed"):
+        if now_succ and not merged_fail and not still_scheduled:
             updates["status"] = "published"
-            updates["published_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            updates["published_at"] = now_iso
             updates["remaining_platforms"] = []
+            updates["failed_platforms"] = []
             updates["last_error"] = ""
-        elif (pub_res.get("succeeded") or prev_succ) and rem_plats:
+        elif still_scheduled:
+            updates["status"] = "scheduled"
+            updates["failed_platforms"] = merged_fail
+            updates["remaining_platforms"] = unpub_all
+            updates["last_error"] = combined_err if merged_fail else ""
+            plat_sched_map = target.get("platform_scheduled_at") if isinstance(target.get("platform_scheduled_at"), dict) else {}
+            next_slots = [str(plat_sched_map.get(p) or "").strip() for p in still_scheduled if str(plat_sched_map.get(p) or "").strip()]
+            if next_slots:
+                next_earliest = min(next_slots)
+                updates["scheduled_publish_at"] = next_earliest
+                updates["_platform_sched_base"] = next_earliest
+        elif merged_succ and merged_fail:
             updates["status"] = "partial_failed"
-            updates["last_error"] = "; ".join(pub_res.get("failure_msgs") or ["일부 플랫폼 업로드 실패"])
+            updates["failed_platforms"] = merged_fail
+            updates["remaining_platforms"] = unpub_all
+            updates["last_error"] = combined_err or "일부 플랫폼 업로드 실패"
         else:
             updates["status"] = "failed"
-            updates["last_error"] = "; ".join(pub_res.get("failure_msgs") or ["업로드 실패"])
+            updates["failed_platforms"] = merged_fail or list(req_plats)
+            updates["remaining_platforms"] = unpub_all or list(req_plats)
+            updates["last_error"] = combined_err or "업로드 실패"
         _commit_draft_fields(updates)
-        if bool(pub_res.get("succeeded")) and not bool(pub_res.get("failed")):
+        if updates.get("status") == "published" and not is_news_draft:
             try:
                 remove_managed_output_artifacts(
                     mp4_path=mp4_path,
@@ -1001,17 +1062,48 @@ def approve_and_publish_draft(
         return pub_res
     except Exception as exc:
         prev_succ_err = [str(p).strip().lower() for p in (target.get("succeeded_platforms") or []) if str(p).strip()]
-        prev_rem_err = [str(p).strip().lower() for p in (target.get("remaining_platforms") or []) if str(p).strip()]
+        prev_succ_set = set(prev_succ_err)
+        prev_fail_err = [str(p).strip().lower() for p in (target.get("failed_platforms") or []) if str(p).strip()]
+        all_exp_err = [
+            str(p).strip().lower()
+            for p in (expected_total_platforms or target.get("scheduled_platforms") or req_plats_pre)
+            if str(p).strip()
+        ]
+        merged_fail_err = [p for p in dict.fromkeys(prev_fail_err + req_plats_pre) if p not in prev_succ_set]
+        still_sched_err = (
+            [p for p in all_exp_err if p not in prev_succ_set and p not in set(merged_fail_err)]
+            if expected_total_platforms is not None
+            else []
+        )
+        computed_rem_err = [p for p in dict.fromkeys(all_exp_err + merged_fail_err) if p not in prev_succ_set]
+        prev_rem_err = [
+            str(p).strip().lower()
+            for p in (target.get("remaining_platforms") or [])
+            if str(p).strip() and str(p).strip().lower() not in prev_succ_set
+        ]
+        final_rem_err = computed_rem_err or prev_rem_err
+        prev_err_msg = str(target.get("last_error") or "").strip()
+        exc_msg = str(exc)
+        comb_err_msg = f"{prev_err_msg} | {exc_msg}" if (prev_err_msg and exc_msg not in prev_err_msg) else exc_msg
         err_updates: Dict[str, Any] = {
             "output_mp4": mp4_path,
             "thumbnail_path": thumb_path,
-            "status": "partial_failed" if (prev_succ_err and prev_rem_err) else "failed",
-            "last_error": str(exc),
+            "failed_platforms": merged_fail_err,
+            "remaining_platforms": final_rem_err,
+            "last_error": comb_err_msg,
         }
         if prev_succ_err:
             err_updates["succeeded_platforms"] = prev_succ_err
-        if prev_rem_err:
-            err_updates["remaining_platforms"] = prev_rem_err
+        if still_sched_err:
+            err_updates["status"] = "scheduled"
+            plat_sched_map = target.get("platform_scheduled_at") if isinstance(target.get("platform_scheduled_at"), dict) else {}
+            next_slots = [str(plat_sched_map.get(p) or "").strip() for p in still_sched_err if str(plat_sched_map.get(p) or "").strip()]
+            if next_slots:
+                next_earliest = min(next_slots)
+                err_updates["scheduled_publish_at"] = next_earliest
+                err_updates["_platform_sched_base"] = next_earliest
+        else:
+            err_updates["status"] = "partial_failed" if (prev_succ_err and final_rem_err) else "failed"
         _commit_draft_fields(err_updates)
         raise
 

@@ -209,7 +209,12 @@ def _save_band_pool(data: Dict[str, Any], pool_path: Optional[str] = None) -> No
         os.replace(tmp, path)
 
 
-def _cleanup_old_stage_dirs(stage_root: str, keep_days: int = 3, queue_path: Optional[str] = None) -> None:
+def _cleanup_old_stage_dirs(
+    stage_root: str,
+    keep_days: int = 3,
+    queue_path: Optional[str] = None,
+    preserve_entry: str = "",
+) -> None:
     if not stage_root or not os.path.isdir(stage_root):
         return
     protected_dirs: set[str] = set()
@@ -224,6 +229,8 @@ def _cleanup_old_stage_dirs(stage_root: str, keep_days: int = 3, queue_path: Opt
     cutoff = (datetime.now() - timedelta(days=max(1, int(keep_days)))).strftime("%Y-%m-%d")
     try:
         for entry in os.listdir(stage_root):
+            if preserve_entry and entry == preserve_entry:
+                continue
             full = os.path.join(stage_root, entry)
             if not os.path.isdir(full):
                 continue
@@ -267,9 +274,9 @@ def record_band_field_media(
 
     day_key = (date_str or _today_str()).strip()
     root_dir = os.path.abspath(stage_root) if stage_root else _get_daily_stage_root()
+    _cleanup_old_stage_dirs(root_dir, keep_days=3, preserve_entry=day_key)
     day_dir = os.path.join(root_dir, day_key)
     os.makedirs(day_dir, exist_ok=True)
-    _cleanup_old_stage_dirs(root_dir, keep_days=3)
 
     with _POOL_LOCK:
         pool = _load_band_pool(pool_path=pool_path)
@@ -443,6 +450,26 @@ def build_daily_band_digest_draft(
             queue_path=queue_path,
         )
 
+        try:
+            from modules.sns.publish_scheduler import get_track_publish_policies, schedule_drafts_in_order
+
+            shorts_pol = get_track_publish_policies(settings_path=settings_path).get("shorts", {})
+            if shorts_pol.get("upload_mode") == "auto_schedule" and draft_entry.get("draft_id"):
+                sched_res = schedule_drafts_in_order(
+                    draft_ids=[draft_entry["draft_id"]],
+                    platforms=None,
+                    youtube_privacy="public",
+                    queue_path=queue_path,
+                    settings_path=settings_path,
+                    auto_route_by_source=True,
+                    start_daemon=(queue_path is None),
+                )
+                if sched_res:
+                    draft_entry["status"] = "scheduled"
+                    draft_entry["scheduled_publish_at"] = sched_res[0].get("scheduled_publish_at", "")
+        except Exception as sched_err:
+            print(f"[Step 2] [TwoTrack] 밴드 숏츠 자동 예약 건너뜀: {sched_err}")
+
         with _POOL_LOCK:
             pool = _load_band_pool(pool_path=pool_path)
             day_entry = pool.get(day_key) if isinstance(pool.get(day_key), dict) else {}
@@ -556,6 +583,7 @@ def on_informative_blog_published(
     shared_illustration_path: str = "",
     stage_root: Optional[str] = None,
     target_duration_sec: Optional[float] = None,
+    settings_path: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Auto-generate 1..2 ~40s Shorts approval drafts right after an informative Naver blog post succeeds."""
     if is_field_post or is_detection_mode:
@@ -573,7 +601,7 @@ def on_informative_blog_published(
             eff_target_dur = (
                 float(target_duration_sec)
                 if target_duration_sec is not None
-                else float(get_auto_shorts_target_duration())
+                else float(get_auto_shorts_target_duration(settings_path=settings_path))
             )
             plan = plan_blog_to_shorts(
                 title=clean_title or "우리 아이 바른 성장 정보",
@@ -594,6 +622,32 @@ def on_informative_blog_published(
             print(
                 f"[Step 2] [TwoTrack] 정보성 블로그 숏츠 초안 {len(created)}건 승인대기함 등록 완료 (상태: 성공)"
             )
+            if created:
+                try:
+                    from modules.sns.publish_scheduler import get_track_publish_policies, schedule_drafts_in_order
+
+                    shorts_pol = get_track_publish_policies(settings_path=settings_path).get("shorts", {})
+                    if shorts_pol.get("upload_mode") == "auto_schedule":
+                        sched_res = schedule_drafts_in_order(
+                            draft_ids=[str(d.get("draft_id") or "") for d in created if d.get("draft_id")],
+                            platforms=None,
+                            youtube_privacy="public",
+                            queue_path=queue_path,
+                            settings_path=settings_path,
+                            auto_route_by_source=True,
+                            start_daemon=(queue_path is None),
+                        )
+                        if sched_res:
+                            slot_by_id = {str(r.get("draft_id") or ""): r for r in sched_res}
+                            for d_ent in created:
+                                r_info = slot_by_id.get(str(d_ent.get("draft_id") or ""))
+                                if r_info:
+                                    d_ent["status"] = "scheduled"
+                                    d_ent["scheduled_publish_at"] = str(r_info.get("scheduled_publish_at") or "")
+                            plan["auto_scheduled"] = True
+                            plan["scheduled_results"] = sched_res
+                except Exception as sched_err:
+                    print(f"[Step 2] [TwoTrack] 블로그 숏츠 자동 예약 건너뜀: {sched_err}")
             if created and callable(on_completed):
                 try:
                     on_completed(created, plan)
@@ -621,6 +675,7 @@ def get_pending_shorts_summary(
         d
         for d in load_draft_queue(queue_path=queue_path)
         if d.get("status") in ("pending_approval", "scheduled", "publishing", "failed", "partial_failed")
+        and str(d.get("source_type") or "").strip().lower() != "news"
     ]
     # Keep same-series episodes ordered ascending (1부 -> 2부) while preserving newest-first group order
     series_first_idx: Dict[str, int] = {}

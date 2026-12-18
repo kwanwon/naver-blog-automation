@@ -7063,6 +7063,753 @@ class TestShortsEngine(unittest.TestCase):
         self.assertTrue(any("AI 하이라이트 자동 구성 & 영상 만들기" in t for t in found_texts))
         self.assertTrue(any("드라이브에 새 영상이 들어왔습니다" in t for t in found_texts))
 
+    def test_per_platform_independent_delays_staggered_publish_and_news_lane(self) -> None:
+        from datetime import datetime, timedelta
+        import random
+        from unittest.mock import patch
+        from modules.sns.blog_to_shorts import approve_and_publish_draft, enqueue_shorts_draft, load_draft_queue, save_draft_queue
+        from modules.sns.models import SceneItem, ShortsStoryboard
+        from modules.sns.publish_scheduler import (
+            get_auto_publish_settings,
+            maybe_run_scheduled_sns_publish,
+            save_auto_publish_settings,
+            schedule_drafts_in_order,
+            schedule_news_drafts_in_order,
+        )
+
+        q_p = os.path.join(self.tmp_dir, "stagger_q.json")
+        s_p = os.path.join(self.tmp_dir, "stagger_s.json")
+        h_p = os.path.join(self.tmp_dir, "stagger_h.json")
+        out_dir = os.path.join(self.tmp_dir, "sns_outputs")
+        os.makedirs(out_dir, exist_ok=True)
+        mp4_1 = os.path.join(out_dir, "reel_1.mp4")
+        mp4_2 = os.path.join(out_dir, "reel_2.mp4")
+        mp4_n1 = os.path.join(out_dir, "news_1.mp4")
+        mp4_n2 = os.path.join(out_dir, "news_2.mp4")
+        for p in (mp4_1, mp4_2, mp4_n1, mp4_n2):
+            with open(p, "wb") as f:
+                f.write(b"0" * 512)
+
+        # 1) Save 4 independent platform delays and verify roundtrip
+        saved = save_auto_publish_settings(
+            platform_delays={"youtube": 180, "youtube_news": 45, "instagram": 60, "facebook": 30},
+            settings_path=s_p,
+        )
+        self.assertEqual(saved["platform_delays"], {"youtube": 180, "youtube_news": 45, "instagram": 60, "facebook": 30})
+        self.assertEqual(get_auto_publish_settings(settings_path=s_p)["platform_delays"]["youtube_news"], 45)
+
+        sb1 = ShortsStoryboard(title="릴스 1", theme="reel", scenes=[SceneItem(media_path=mp4_1, media_type="video", duration=3.0)])
+        sb2 = ShortsStoryboard(title="릴스 2", theme="reel", scenes=[SceneItem(media_path=mp4_2, media_type="video", duration=3.0)])
+        sbn1 = ShortsStoryboard(title="뉴스 1", theme="news", scenes=[SceneItem(media_path=mp4_n1, media_type="video", duration=3.0)])
+        sbn2 = ShortsStoryboard(title="뉴스 2", theme="news", scenes=[SceneItem(media_path=mp4_n2, media_type="video", duration=3.0)])
+
+        d1 = enqueue_shorts_draft(sb1, source_type="field_reel", output_mp4=mp4_1, queue_path=q_p)
+        d2 = enqueue_shorts_draft(sb2, source_type="field_reel", output_mp4=mp4_2, queue_path=q_p)
+        dn1 = enqueue_shorts_draft(sbn1, source_type="news", output_mp4=mp4_n1, queue_path=q_p)
+        dn2 = enqueue_shorts_draft(sbn2, source_type="news", output_mp4=mp4_n2, queue_path=q_p)
+
+        # Fix created_at ascending order
+        q_all = load_draft_queue(queue_path=q_p)
+        for it, ts in zip(
+            [next(x for x in q_all if x["draft_id"] == did) for did in (d1["draft_id"], d2["draft_id"], dn1["draft_id"], dn2["draft_id"])],
+            ["2026-12-18T09:00:00", "2026-12-18T09:01:00", "2026-12-18T09:02:00", "2026-12-18T09:03:00"],
+        ):
+            it["created_at"] = ts
+        save_draft_queue(q_all, queue_path=q_p)
+
+        base_now = datetime(2026, 12, 18, 10, 0, 0)
+        res_dojang = schedule_drafts_in_order(
+            draft_ids=[d1["draft_id"], d2["draft_id"]],
+            platforms=["youtube", "instagram", "facebook"],
+            queue_path=q_p,
+            settings_path=s_p,
+            history_path=h_p,
+            now=base_now,
+            rng=random.Random(11),
+            start_daemon=False,
+            first_slot_immediate=True,
+        )
+        res_news = schedule_news_drafts_in_order(
+            draft_ids=[dn1["draft_id"], dn2["draft_id"]],
+            youtube_privacy="unlisted",
+            queue_path=q_p,
+            settings_path=s_p,
+            history_path=h_p,
+            now=base_now,
+            rng=random.Random(11),
+            start_daemon=False,
+            first_slot_immediate=True,
+        )
+        self.assertEqual(len(res_dojang), 2)
+        self.assertEqual(len(res_news), 2)
+
+        # News lane is completely independent of Dojang YouTube!
+        t_dn1 = datetime.strptime(res_news[0]["scheduled_publish_at"], "%Y-%m-%dT%H:%M:%S")
+        t_dn2 = datetime.strptime(res_news[1]["scheduled_publish_at"], "%Y-%m-%dT%H:%M:%S")
+        self.assertEqual(t_dn1, datetime(2026, 12, 18, 10, 2, 0))
+        self.assertGreaterEqual((t_dn2 - t_dn1).total_seconds() / 60.0, 45.0)
+
+        # Draft 2 staggers facebook (+30m) < instagram (+60m) < youtube (+180m)
+        by_did = {r["draft_id"]: r for r in res_dojang}
+        p1 = {k: datetime.strptime(v, "%Y-%m-%dT%H:%M:%S") for k, v in by_did[d1["draft_id"]]["platform_scheduled_at"].items()}
+        p2 = {k: datetime.strptime(v, "%Y-%m-%dT%H:%M:%S") for k, v in by_did[d2["draft_id"]]["platform_scheduled_at"].items()}
+        self.assertGreaterEqual((p2["facebook"] - p1["facebook"]).total_seconds() / 60.0, 30.0)
+        self.assertGreaterEqual((p2["instagram"] - p1["instagram"]).total_seconds() / 60.0, 60.0)
+        self.assertGreaterEqual((p2["youtube"] - p1["youtube"]).total_seconds() / 60.0, 180.0)
+        self.assertLess(p2["facebook"], p2["instagram"])
+        self.assertLess(p2["instagram"], p2["youtube"])
+
+        # Hard isolation: news cannot publish to Dojang, Dojang cannot publish to youtube_news
+        with self.assertRaises(ValueError):
+            approve_and_publish_draft(dn1["draft_id"], platforms=["youtube"], queue_path=q_p)
+        with self.assertRaises(ValueError):
+            approve_and_publish_draft(d1["draft_id"], platforms=["youtube_news"], queue_path=q_p)
+
+        # Mark d1 published at 10:02 and remove news drafts so we test staggered execution on d2
+        q_cur = [it for it in load_draft_queue(queue_path=q_p) if it["draft_id"] in (d1["draft_id"], d2["draft_id"])]
+        for it in q_cur:
+            if it["draft_id"] == d1["draft_id"]:
+                it["status"] = "published"
+                it["published_at"] = "2026-12-18T10:02:00"
+                it["succeeded_platforms"] = ["facebook", "instagram", "youtube"]
+                it["platform_published_at"] = {
+                    "facebook": "2026-12-18T10:02:00",
+                    "instagram": "2026-12-18T10:02:00",
+                    "youtube": "2026-12-18T10:02:00",
+                }
+        save_draft_queue(q_cur, queue_path=q_p)
+
+        published_batches: list[list[str]] = []
+
+        def _fake_dispatch(**kwargs):
+            plats = list(kwargs.get("platforms") or [])
+            published_batches.append(plats)
+            return {
+                "succeeded": plats,
+                "failed": [],
+                "results": {p: {"url": f"https://example.com/{p}"} for p in plats},
+                "success_msgs": [f"{p} ok" for p in plats],
+                "failure_msgs": [],
+            }
+
+        with (
+            patch("modules.sns.blog_to_shorts.publish_video_to_platforms", side_effect=_fake_dispatch),
+            patch("modules.sns.blog_to_shorts.remove_managed_output_artifacts", return_value=0) as mock_rm,
+        ):
+            # Tick 1 (after FB slot, before IG slot): ONLY facebook publishes; d2 stays 'scheduled' & MP4 preserved!
+            r_fb = maybe_run_scheduled_sns_publish(
+                now=p2["facebook"] + timedelta(minutes=1),
+                queue_path=q_p,
+                settings_path=s_p,
+                history_path=h_p,
+            )
+            self.assertIsNotNone(r_fb)
+            self.assertEqual(r_fb["platforms"], ["facebook"])
+            d2_after_fb = next(x for x in load_draft_queue(queue_path=q_p) if x["draft_id"] == d2["draft_id"])
+            self.assertEqual(d2_after_fb["status"], "scheduled")
+            self.assertEqual(d2_after_fb["succeeded_platforms"], ["facebook"])
+            self.assertTrue(os.path.isfile(mp4_2))
+            self.assertEqual(mock_rm.call_count, 0)
+
+            # Tick 2 (after IG slot, before YT slot): ONLY instagram publishes; d2 still 'scheduled'!
+            r_ig = maybe_run_scheduled_sns_publish(
+                now=p2["instagram"] + timedelta(minutes=1),
+                queue_path=q_p,
+                settings_path=s_p,
+                history_path=h_p,
+            )
+            self.assertIsNotNone(r_ig)
+            self.assertEqual(r_ig["platforms"], ["instagram"])
+            d2_after_ig = next(x for x in load_draft_queue(queue_path=q_p) if x["draft_id"] == d2["draft_id"])
+            self.assertEqual(d2_after_ig["status"], "scheduled")
+            self.assertEqual(d2_after_ig["succeeded_platforms"], ["facebook", "instagram"])
+            self.assertEqual(mock_rm.call_count, 0)
+
+            # Tick 3 (after YT slot): ONLY youtube publishes -> ALL 3 done -> 'published' & cleanup triggered!
+            r_yt = maybe_run_scheduled_sns_publish(
+                now=p2["youtube"] + timedelta(minutes=1),
+                queue_path=q_p,
+                settings_path=s_p,
+                history_path=h_p,
+            )
+            self.assertIsNotNone(r_yt)
+            self.assertEqual(r_yt["platforms"], ["youtube"])
+            d2_after_yt = next(x for x in load_draft_queue(queue_path=q_p) if x["draft_id"] == d2["draft_id"])
+            self.assertEqual(d2_after_yt["status"], "published")
+            self.assertEqual(d2_after_yt["succeeded_platforms"], ["facebook", "instagram", "youtube"])
+            self.assertEqual(mock_rm.call_count, 1)
+
+        self.assertEqual(published_batches, [["facebook"], ["instagram"], ["youtube"]])
+
+    def test_per_track_publish_policies_and_auto_popup_gating(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from modules.sns.blog_to_shorts import load_draft_queue
+        from modules.sns.publish_scheduler import get_track_publish_policies, save_track_publish_policy
+        from modules.sns.reel_drive_watcher import get_reel_drive_settings, save_reel_drive_settings
+        from modules.sns.shorts_editor_window import open_blog_shorts_series_popup
+        from modules.sns.two_track_automator import on_informative_blog_published
+
+        s_p = os.path.join(self.tmp_dir, "policy_settings.json")
+        q_p = os.path.join(self.tmp_dir, "policy_queue.json")
+        stage_d = os.path.join(self.tmp_dir, "policy_stage")
+        img = _create_synthetic_image(os.path.join(self.tmp_dir, "pol_img.jpg"), (1080, 1080), (40, 90, 140))
+
+        # 1) Defaults: all 3 tracks in 'review' mode with auto_open_editor=True
+        pol0 = get_track_publish_policies(settings_path=s_p)
+        for tr in ("shorts", "reel", "news"):
+            self.assertEqual(pol0[tr]["upload_mode"], "review")
+            self.assertTrue(pol0[tr]["auto_open_editor"])
+
+        # 2) Bidirectional sync between 'reel' policy and reel_drive_watcher.auto_schedule
+        save_track_publish_policy("reel", upload_mode="auto_schedule", auto_open_editor=False, settings_path=s_p)
+        self.assertTrue(get_reel_drive_settings(settings_path=s_p)["auto_schedule"])
+        save_reel_drive_settings(auto_schedule=False, settings_path=s_p)
+        pol_after = get_track_publish_policies(settings_path=s_p)
+        self.assertEqual(pol_after["reel"]["upload_mode"], "review")
+        self.assertFalse(pol_after["reel"]["auto_open_editor"])
+
+        # 3) shorts auto_schedule -> on_informative_blog_published auto-schedules & popup skips modal
+        save_track_publish_policy("shorts", upload_mode="auto_schedule", settings_path=s_p)
+        cb_records: list = []
+        with patch("modules.sns.visual_cards.get_visual_cards_dir", return_value=os.path.join(self.tmp_dir, "vcards_pol")):
+            on_informative_blog_published(
+                "아이 집중력 향상 운동",
+                "1. 코어 운동으로 바른 자세를 만듭니다.\n2. 매일 10분 균형 훈련을 합니다.",
+                image_paths=[img],
+                is_field_post=False,
+                voice_style="none",
+                use_ai=False,
+                queue_path=q_p,
+                async_run=False,
+                on_completed=lambda created, plan: cb_records.append((created, plan)),
+                stage_root=stage_d,
+                settings_path=s_p,
+            )
+        self.assertEqual(len(cb_records), 1)
+        created, plan = cb_records[0]
+        self.assertTrue(plan.get("auto_scheduled"))
+        q_items = load_draft_queue(queue_path=q_p)
+        self.assertTrue(all(it.get("status") == "scheduled" for it in q_items))
+
+        fake_page = MagicMock()
+        fake_page.overlay = []
+        # auto_scheduled skips modal popup cleanly
+        self.assertIsNone(open_blog_shorts_series_popup(fake_page, created, plan, settings_path=s_p))
+
+        # review mode with auto_open_editor=False also skips modal popup cleanly
+        save_track_publish_policy("shorts", upload_mode="review", auto_open_editor=False, settings_path=s_p)
+        self.assertIsNone(open_blog_shorts_series_popup(fake_page, created, {"reason": "test"}, settings_path=s_p))
+
+    def test_three_independent_editor_buttons_and_locked_news_hiding(self) -> None:
+        from unittest.mock import patch
+        import flet as ft
+        from modules.sns.shorts_studio_ui import build_shorts_studio_tab
+
+        class _StubPage:
+            def __init__(self) -> None:
+                self.overlay: list = []
+
+            def open(self, _ctrl) -> None:
+                pass
+
+            def close(self, _ctrl) -> None:
+                pass
+
+            def update(self) -> None:
+                pass
+
+            def set_clipboard(self, _txt: str) -> None:
+                pass
+
+        mock_status = {
+            "youtube": {"connected": True, "expired": False, "label": "연결됨 (라이온체육관)"},
+            "youtube_news": {"connected": True, "expired": False, "label": "연결됨 (스포츠 팩트TV)"},
+            "instagram": {"connected": True, "expired": False, "label": "연결됨 (@kwanwonl)"},
+            "facebook": {"connected": True, "expired": False, "label": "연결됨 (라이온 Masters)"},
+        }
+
+        def _collect_visible(root: ft.Control) -> tuple[list[str], list[str], list[str]]:
+            texts: list[str] = []
+            buttons: list[str] = []
+            dd_labels: list[str] = []
+
+            def _walk(ctrl: object) -> None:
+                if ctrl is None or getattr(ctrl, "visible", True) is False:
+                    return
+                if isinstance(ctrl, ft.Text) and ctrl.value:
+                    texts.append(str(ctrl.value))
+                if isinstance(ctrl, (ft.OutlinedButton, ft.ElevatedButton, ft.TextButton)) and getattr(ctrl, "text", None):
+                    buttons.append(str(ctrl.text))
+                if isinstance(ctrl, ft.Dropdown) and getattr(ctrl, "label", None):
+                    dd_labels.append(str(ctrl.label))
+                content = getattr(ctrl, "content", None)
+                if content is not None:
+                    _walk(content)
+                for child in (getattr(ctrl, "controls", None) or []):
+                    _walk(child)
+
+            _walk(root)
+            return texts, buttons, dd_labels
+
+        # 1) Unlocked (admin): all 3 top editor buttons + all 4 platform delay dropdowns visible
+        with (
+            patch("modules.sns.shorts_studio_ui.is_news_tab_unlocked_on_machine", return_value=True),
+            patch("modules.sns.shorts_studio_ui.get_connection_status", return_value=mock_status),
+        ):
+            ctrl_u: dict = {}
+            root_u = build_shorts_studio_tab(_StubPage(), controller=ctrl_u, start_background_tasks=False)  # type: ignore[arg-type]
+            ctrl_u["select_subtab"](4)
+            _, btns_u, dds_u = _collect_visible(root_u)
+            self.assertIn("🎬 숏츠 새 창", btns_u)
+            self.assertIn("📸 릴스 새 창", btns_u)
+            self.assertIn("📰 뉴스 새 창", btns_u)
+            self.assertIn("🎬 도장 유튜브 (라이온합기도)", dds_u)
+            self.assertIn("📺 뉴스 유튜브 (스포츠 팩트TV)", dds_u)
+            self.assertIn("📸 인스타그램 딜레이", dds_u)
+            self.assertIn("📘 페이스북 딜레이", dds_u)
+
+        # 2) Locked (distributed user): Shorts & Reel editors visible, News editor & 스포츠 팩트TV strictly hidden
+        with (
+            patch("modules.sns.shorts_studio_ui.is_news_tab_unlocked_on_machine", return_value=False),
+            patch("modules.sns.shorts_studio_ui.get_connection_status", return_value=mock_status),
+        ):
+            ctrl_l: dict = {}
+            root_l = build_shorts_studio_tab(_StubPage(), controller=ctrl_l, start_background_tasks=False)  # type: ignore[arg-type]
+            ctrl_l["select_subtab"](4)
+            _, btns_l, dds_l = _collect_visible(root_l)
+            self.assertIn("🎬 숏츠 새 창", btns_l)
+            self.assertIn("📸 릴스 새 창", btns_l)
+            self.assertNotIn("📰 뉴스 새 창", btns_l)
+            self.assertIn("🎬 도장 유튜브 (라이온합기도)", dds_l)
+            self.assertNotIn("📺 뉴스 유튜브 (스포츠 팩트TV)", dds_l)
+            self.assertNotIn("뉴스 · 제보 발행 방식", dds_l)
+
+    def test_staggered_lane_failure_keeps_later_lanes_alive_and_series_per_platform_gating(self) -> None:
+        from datetime import datetime, timedelta
+        import random
+        from unittest.mock import patch
+        from modules.sns.blog_to_shorts import (
+            approve_and_publish_draft,
+            enqueue_shorts_draft,
+            load_draft_queue,
+            save_draft_queue,
+        )
+        from modules.sns.models import SceneItem, ShortsStoryboard
+        from modules.sns.publish_scheduler import (
+            _has_unpublished_earlier_episode,
+            maybe_run_scheduled_sns_publish,
+            save_auto_publish_settings,
+            schedule_drafts_in_order,
+        )
+
+        q_p = os.path.join(self.tmp_dir, "stag_fail_q.json")
+        s_p = os.path.join(self.tmp_dir, "stag_fail_s.json")
+        h_p = os.path.join(self.tmp_dir, "stag_fail_h.json")
+        img = _create_synthetic_image(os.path.join(self.tmp_dir, "sf_img.jpg"), (900, 1600), (40, 60, 90))
+        mp4_1 = os.path.join(self.tmp_dir, "sf_1.mp4")
+        mp4_2 = os.path.join(self.tmp_dir, "sf_2.mp4")
+        for mp in (mp4_1, mp4_2):
+            with open(mp, "wb") as f:
+                f.write(b"fake-mp4-data")
+
+        save_auto_publish_settings(
+            enabled=True,
+            daily_limit=5,
+            event_mode=False,
+            platform_delays={"facebook": 30, "instagram": 60, "youtube": 180, "youtube_news": 45},
+            settings_path=s_p,
+        )
+        base_dt = datetime(2026, 12, 18, 10, 0, 0)
+
+        sb_ep1 = ShortsStoryboard(
+            title="전국체전 이서율 1부 #Shorts",
+            series_name="전국체전 이서율",
+            episode_number=1,
+            total_episodes=2,
+            scenes=[SceneItem(media_path=img, media_type="image", duration=3.0, caption="1부", order=0)],
+            outro=OutroConfig(enabled=False),
+        )
+        sb_ep2 = ShortsStoryboard(
+            title="전국체전 이서율 2부 #Shorts",
+            series_name="전국체전 이서율",
+            episode_number=2,
+            total_episodes=2,
+            scenes=[SceneItem(media_path=img, media_type="image", duration=3.0, caption="2부", order=0)],
+            outro=OutroConfig(enabled=False),
+        )
+        d1 = enqueue_shorts_draft(sb_ep1, source_type="studio", output_mp4=mp4_1, queue_path=q_p)
+        d2 = enqueue_shorts_draft(sb_ep2, source_type="studio", output_mp4=mp4_2, queue_path=q_p)
+
+        # Schedule d1 & d2 across facebook/instagram/youtube
+        schedule_drafts_in_order(
+            draft_ids=[d1["draft_id"], d2["draft_id"]],
+            platforms=["facebook", "instagram", "youtube"],
+            queue_path=q_p,
+            settings_path=s_p,
+            history_path=h_p,
+            now=base_dt,
+            rng=random.Random(11),
+            start_daemon=False,
+            first_slot_immediate=True,
+        )
+
+        # Force deterministic staggered slots on d1: FB @ 10:30, IG @ 11:00, YT @ 13:00
+        q_cur = load_draft_queue(queue_path=q_p)
+        for it in q_cur:
+            if it["draft_id"] == d1["draft_id"]:
+                it["platform_scheduled_at"] = {
+                    "facebook": "2026-12-18T10:30:00",
+                    "instagram": "2026-12-18T11:00:00",
+                    "youtube": "2026-12-18T13:00:00",
+                }
+                it["scheduled_publish_at"] = "2026-12-18T10:30:00"
+                it["_platform_sched_base"] = "2026-12-18T10:30:00"
+            elif it["draft_id"] == d2["draft_id"]:
+                it["platform_scheduled_at"] = {
+                    "facebook": "2026-12-18T11:30:00",
+                    "instagram": "2026-12-18T12:15:00",
+                    "youtube": "2026-12-18T16:30:00",
+                }
+                it["scheduled_publish_at"] = "2026-12-18T11:30:00"
+                it["_platform_sched_base"] = "2026-12-18T11:30:00"
+        save_draft_queue(q_cur, queue_path=q_p)
+
+        def _fake_dispatch(**kwargs):
+            plats = list(kwargs.get("platforms") or [])
+            if plats == ["facebook"]:
+                return {
+                    "succeeded": [],
+                    "failed": ["facebook"],
+                    "results": {"facebook": {"error": "FB 일시 오류"}},
+                    "success_msgs": [],
+                    "failure_msgs": ["페이스북 ❌ (FB 일시 오류)"],
+                }
+            return {
+                "succeeded": plats,
+                "failed": [],
+                "results": {p: {"url": f"https://example.com/{p}"} for p in plats},
+                "success_msgs": [f"{p} ok" for p in plats],
+                "failure_msgs": [],
+            }
+
+        with (
+            patch("modules.sns.blog_to_shorts.publish_video_to_platforms", side_effect=_fake_dispatch),
+            patch("modules.sns.blog_to_shorts.remove_managed_output_artifacts", return_value=0) as mock_rm,
+        ):
+            # 1) At 10:31 FB fails -> d1 MUST remain 'scheduled' for IG & YT, with failed_platforms=['facebook']
+            r_fb = maybe_run_scheduled_sns_publish(
+                now=datetime(2026, 12, 18, 10, 31, 0),
+                queue_path=q_p,
+                settings_path=s_p,
+                history_path=h_p,
+            )
+            self.assertIsNotNone(r_fb)
+            d1_after_fb = next(x for x in load_draft_queue(queue_path=q_p) if x["draft_id"] == d1["draft_id"])
+            self.assertEqual(d1_after_fb["status"], "scheduled")
+            self.assertEqual(d1_after_fb["failed_platforms"], ["facebook"])
+            self.assertIn("facebook", d1_after_fb["remaining_platforms"])
+            self.assertEqual(d1_after_fb["scheduled_publish_at"], "2026-12-18T11:00:00")
+
+            # 2) At 10:32 FB must NOT be spam-retried in a loop
+            r_noop = maybe_run_scheduled_sns_publish(
+                now=datetime(2026, 12, 18, 10, 32, 0),
+                queue_path=q_p,
+                settings_path=s_p,
+                history_path=h_p,
+            )
+            self.assertIsNone(r_noop)
+
+            # 3) At 11:01 IG runs & succeeds -> d1 STILL 'scheduled' for YT, remaining_platforms has facebook+youtube (NOT empty!)
+            r_ig = maybe_run_scheduled_sns_publish(
+                now=datetime(2026, 12, 18, 11, 1, 0),
+                queue_path=q_p,
+                settings_path=s_p,
+                history_path=h_p,
+            )
+            self.assertIsNotNone(r_ig)
+            self.assertEqual(r_ig["platforms"], ["instagram"])
+            d1_after_ig = next(x for x in load_draft_queue(queue_path=q_p) if x["draft_id"] == d1["draft_id"])
+            self.assertEqual(d1_after_ig["status"], "scheduled")
+            self.assertEqual(d1_after_ig["succeeded_platforms"], ["instagram"])
+            self.assertEqual(d1_after_ig["failed_platforms"], ["facebook"])
+            self.assertEqual(set(d1_after_ig["remaining_platforms"]), {"facebook", "youtube"})
+            self.assertEqual(mock_rm.call_count, 0)
+
+            # 4) Series per-platform gating: d1 succeeded on IG while still 'scheduled' for YT
+            #    -> d2 IG MUST NOT be blocked, while d2 YT MUST still be blocked!
+            q_live = load_draft_queue(queue_path=q_p)
+            d2_live = next(x for x in q_live if x["draft_id"] == d2["draft_id"])
+            self.assertFalse(_has_unpublished_earlier_episode(d2_live, q_live, target_platforms=["instagram"]))
+            self.assertTrue(_has_unpublished_earlier_episode(d2_live, q_live, target_platforms=["youtube"]))
+
+            # 5) At 13:01 YT runs & succeeds -> all lanes attempted, FB had failed -> final status 'partial_failed'
+            r_yt = maybe_run_scheduled_sns_publish(
+                now=datetime(2026, 12, 18, 13, 1, 0),
+                queue_path=q_p,
+                settings_path=s_p,
+                history_path=h_p,
+            )
+            self.assertIsNotNone(r_yt)
+            self.assertEqual(r_yt["platforms"], ["youtube"])
+            d1_after_yt = next(x for x in load_draft_queue(queue_path=q_p) if x["draft_id"] == d1["draft_id"])
+            self.assertEqual(d1_after_yt["status"], "partial_failed")
+            self.assertEqual(d1_after_yt["succeeded_platforms"], ["instagram", "youtube"])
+            self.assertEqual(d1_after_yt["remaining_platforms"], ["facebook"])
+            self.assertEqual(mock_rm.call_count, 0)
+
+        # 6) Manual retry of remaining_platforms=['facebook'] succeeds -> 'published'
+        with (
+            patch(
+                "modules.sns.blog_to_shorts.publish_video_to_platforms",
+                return_value={
+                    "succeeded": ["facebook"],
+                    "failed": [],
+                    "results": {"facebook": {"url": "https://fb.example/ok"}},
+                    "success_msgs": ["페이스북 ✅"],
+                    "failure_msgs": [],
+                },
+            ),
+            patch("modules.sns.blog_to_shorts.remove_managed_output_artifacts", return_value=1),
+        ):
+            approve_and_publish_draft(d1["draft_id"], platforms=["facebook"], queue_path=q_p)
+        d1_done = next(x for x in load_draft_queue(queue_path=q_p) if x["draft_id"] == d1["draft_id"])
+        self.assertEqual(d1_done["status"], "published")
+        self.assertEqual(d1_done["succeeded_platforms"], ["facebook", "instagram", "youtube"])
+        self.assertEqual(d1_done["remaining_platforms"], [])
+        self.assertEqual(d1_done["failed_platforms"], [])
+
+        # 7) Stale 'publishing' recovery (>30 min) with succeeded_platforms=['facebook'] & empty remaining_platforms
+        #    MUST restore remaining_platforms=['instagram', 'youtube'] and status='partial_failed'
+        q_stale = load_draft_queue(queue_path=q_p)
+        for it in q_stale:
+            if it["draft_id"] == d2["draft_id"]:
+                it["status"] = "publishing"
+                it["publishing_started_at"] = "2026-12-18T10:00:00"
+                it["succeeded_platforms"] = ["facebook"]
+                it["remaining_platforms"] = []
+                it["scheduled_platforms"] = ["facebook", "instagram", "youtube"]
+        save_draft_queue(q_stale, queue_path=q_p)
+        maybe_run_scheduled_sns_publish(
+            now=datetime(2026, 12, 18, 11, 0, 0),
+            queue_path=q_p,
+            settings_path=s_p,
+            history_path=h_p,
+        )
+        d2_rec = next(x for x in load_draft_queue(queue_path=q_p) if x["draft_id"] == d2["draft_id"])
+        self.assertEqual(d2_rec["status"], "partial_failed")
+        self.assertEqual(d2_rec["remaining_platforms"], ["instagram", "youtube"])
+
+    def test_news_hashtag_series_isolation_dialog_label_and_cross_process_popup_dedup(self) -> None:
+        from datetime import datetime
+        import random
+        from unittest.mock import patch
+        import flet as ft
+        from modules.sns.blog_to_shorts import enqueue_shorts_draft, load_draft_queue
+        from modules.sns.models import SceneItem, ShortsStoryboard
+        from modules.sns.publish_scheduler import (
+            _has_unpublished_earlier_episode,
+            schedule_drafts_in_order,
+            schedule_news_drafts_in_order,
+        )
+        from modules.sns.shorts_editor_window import (
+            _SNS_DIALOG_LABELS,
+            build_shorts_editor_view,
+            is_news_editor_item,
+            launch_shorts_editor_window,
+            show_upload_result_dialog,
+            was_draft_popup_shown,
+        )
+        from modules.sns.sns_dispatcher import (
+            _DIVERSE_TAG_POOL,
+            diversify_hashtags_against_history,
+            publish_video_to_platforms,
+        )
+
+        # 1) News hashtags must NEVER be diversified with Dojang kids tags
+        h_p = os.path.join(self.tmp_dir, "news_tag_hist.json")
+        mp4_n = os.path.join(self.tmp_dir, "news_vid.mp4")
+        with open(mp4_n, "wb") as f:
+            f.write(b"fake-news-mp4")
+        news_tags = ["합기도", "전국체전", "스포츠팩트TV", "뉴스", "Shorts"]
+        kids_pool_set = {t.lower() for t in _DIVERSE_TAG_POOL}
+        with patch(
+            "modules.sns.sns_dispatcher.upload_youtube_short",
+            return_value={"platform": "youtube", "url": "https://youtube.com/shorts/NEWS1"},
+        ):
+            for _ in range(3):
+                res_n = publish_video_to_platforms(
+                    video_path=mp4_n,
+                    platforms=["youtube_news"],
+                    title="합기도 뉴스 브리핑 #Shorts",
+                    hashtags=news_tags,
+                    history_path=h_p,
+                    source_type="news",
+                )
+                self.assertFalse(res_n["hashtags_diversified"])
+                self.assertEqual(res_n["hashtags"], news_tags)
+                self.assertFalse(any(t.lower() in kids_pool_set for t in res_n["hashtags"]))
+
+        out_news_direct, changed_news_direct = diversify_hashtags_against_history(
+            news_tags, history_path=h_p, source_type="news"
+        )
+        self.assertFalse(changed_news_direct)
+        self.assertEqual(out_news_direct, news_tags)
+
+        # 2) Shared series_name between News and Dojang MUST stay strictly isolated
+        q_p = os.path.join(self.tmp_dir, "shared_series_q.json")
+        s_p = os.path.join(self.tmp_dir, "shared_series_s.json")
+        img = _create_synthetic_image(os.path.join(self.tmp_dir, "ss_img.jpg"), (900, 1600), (50, 70, 90))
+        sb_news_1 = ShortsStoryboard(
+            title="전국합기도대회 뉴스 1부",
+            theme="news",
+            series_name="전국합기도대회",
+            episode_number=1,
+            total_episodes=2,
+            scenes=[SceneItem(media_path=img, media_type="image", duration=3.0, caption="뉴스1", order=0)],
+            outro=OutroConfig(enabled=False),
+        )
+        sb_news_2 = ShortsStoryboard(
+            title="전국합기도대회 뉴스 2부",
+            theme="news",
+            series_name="전국합기도대회",
+            episode_number=2,
+            total_episodes=2,
+            scenes=[SceneItem(media_path=img, media_type="image", duration=3.0, caption="뉴스2", order=0)],
+            outro=OutroConfig(enabled=False),
+        )
+        sb_dojang_1 = ShortsStoryboard(
+            title="전국합기도대회 도장 1부",
+            theme="action",
+            series_name="전국합기도대회",
+            episode_number=1,
+            total_episodes=2,
+            scenes=[SceneItem(media_path=img, media_type="image", duration=3.0, caption="도장1", order=0)],
+            outro=OutroConfig(enabled=False),
+        )
+        sb_dojang_2 = ShortsStoryboard(
+            title="전국합기도대회 도장 2부",
+            theme="action",
+            series_name="전국합기도대회",
+            episode_number=2,
+            total_episodes=2,
+            scenes=[SceneItem(media_path=img, media_type="image", duration=3.0, caption="도장2", order=0)],
+            outro=OutroConfig(enabled=False),
+        )
+        dn1 = enqueue_shorts_draft(sb_news_1, source_type="news", queue_path=q_p)
+        dn2 = enqueue_shorts_draft(sb_news_2, source_type="news", queue_path=q_p)
+        dd1 = enqueue_shorts_draft(sb_dojang_1, source_type="studio", queue_path=q_p)
+        dd2 = enqueue_shorts_draft(sb_dojang_2, source_type="studio", queue_path=q_p)
+
+        self.assertTrue(is_news_editor_item(dn1))
+        self.assertFalse(is_news_editor_item(dd1))
+
+        # Schedule News EP.02 first, then schedule Dojang EP.01 -> News EP.02 MUST NOT be pulled into Dojang schedule!
+        base_dt = datetime(2026, 12, 18, 10, 0, 0)
+        schedule_news_drafts_in_order(
+            draft_ids=[dn2["draft_id"]],
+            queue_path=q_p,
+            settings_path=s_p,
+            history_path=h_p,
+            now=base_dt,
+            rng=random.Random(1),
+            start_daemon=False,
+        )
+        res_dojang = schedule_drafts_in_order(
+            draft_ids=[dd1["draft_id"]],
+            platforms=["youtube"],
+            queue_path=q_p,
+            settings_path=s_p,
+            history_path=h_p,
+            now=base_dt,
+            rng=random.Random(2),
+            start_daemon=False,
+        )
+        self.assertEqual([r["draft_id"] for r in res_dojang], [dd1["draft_id"]])
+
+        # Unpublished News EP.01 MUST NOT block Dojang EP.02 (and vice versa)
+        q_mix = load_draft_queue(queue_path=q_p)
+        for it in q_mix:
+            if it["draft_id"] == dd1["draft_id"]:
+                it["status"] = "published"
+        dd2_item = next(x for x in q_mix if x["draft_id"] == dd2["draft_id"])
+        self.assertFalse(_has_unpublished_earlier_episode(dd2_item, q_mix, target_platforms=["youtube"]))
+
+        # Editor opening Dojang EP.01 MUST NOT load News siblings sharing the same series_name
+        class _MiniPage:
+            def __init__(self):
+                self.overlay = []
+                self.opened = []
+                self.title = ""
+
+            def open(self, ctrl):
+                self.opened.append(ctrl)
+
+            def close(self, _ctrl):
+                pass
+
+            def update(self):
+                pass
+
+        mp = _MiniPage()
+        editor_root = build_shorts_editor_view(
+            mp,  # type: ignore[arg-type]
+            draft_id=dd1["draft_id"],
+            queue_path=q_p,
+            editor_mode="shorts",
+        )
+        # Collect visible text to confirm news title did NOT sneak into Dojang editor
+        collected_txt: list[str] = []
+
+        def _walk_txt(c: object) -> None:
+            if c is None:
+                return
+            if isinstance(c, ft.Text) and c.value:
+                collected_txt.append(str(c.value))
+            if isinstance(c, (ft.OutlinedButton, ft.ElevatedButton, ft.TextButton)) and getattr(c, "text", None):
+                collected_txt.append(str(c.text))
+            if getattr(c, "content", None) is not None:
+                _walk_txt(c.content)
+            for ch in (getattr(c, "controls", None) or []):
+                _walk_txt(ch)
+
+        _walk_txt(editor_root)
+        self.assertFalse(any("뉴스" in t and "전국합기도대회" in t for t in collected_txt))
+
+        # 3) youtube_news dialog label uses Korean channel label, not raw 'youtube_news'
+        self.assertIn("youtube_news", _SNS_DIALOG_LABELS)
+        self.assertIn("스포츠 팩트TV", _SNS_DIALOG_LABELS["youtube_news"])
+        dlg = show_upload_result_dialog(
+            mp,  # type: ignore[arg-type]
+            "[뉴스 채널] 합기도 뉴스",
+            pub_res={
+                "succeeded": ["youtube_news"],
+                "failed": [],
+                "results": {"youtube_news": {"url": "https://youtube.com/shorts/NEWS1"}},
+            },
+        )
+        self.assertIsNotNone(dlg)
+        dlg_txt: list[str] = []
+        _walk_txt(dlg.content)
+        # Check collected via local walk
+        def _walk_dlg(c: object) -> None:
+            if c is None:
+                return
+            if isinstance(c, ft.Text) and c.value:
+                dlg_txt.append(str(c.value))
+            if getattr(c, "content", None) is not None:
+                _walk_dlg(c.content)
+            for ch in (getattr(c, "controls", None) or []):
+                _walk_dlg(ch)
+        _walk_dlg(dlg.content)
+        self.assertTrue(any("스포츠 팩트TV" in t for t in dlg_txt))
+        self.assertFalse(any("youtube_news" in t for t in dlg_txt))
+
+        # 4) Cross-process popup dedup: launch_shorts_editor_window marks draft_id as shown
+        with patch("modules.sns.shorts_editor_window.subprocess.Popen") as mock_popen:
+            launch_shorts_editor_window(draft_id="draft_dedup_999", editor_mode="reel")
+            mock_popen.assert_called_once()
+        self.assertTrue(was_draft_popup_shown("draft_dedup_999"))
+
 
 if __name__ == "__main__":
     unittest.main()

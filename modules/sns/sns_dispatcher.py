@@ -17,8 +17,10 @@ from modules.sns.youtube_uploader import upload_youtube_short
 from utils.path_utils import get_app_data_dir
 
 _SUPPORTED_SNS = ("youtube", "instagram", "facebook")
+_ALL_PUBLISH_PLATFORMS = ("youtube", "youtube_news", "instagram", "facebook")
 _PLATFORM_LABELS = {
     "youtube": "유튜브 숏츠",
+    "youtube_news": "뉴스 유튜브 (스포츠 팩트TV)",
     "instagram": "인스타 릴스",
     "facebook": "페이스북",
 }
@@ -145,11 +147,23 @@ def _format_social_caption(title: str, description: str, hashtags: Optional[Sequ
     return "\n\n".join(parts)[:2200]
 
 
+def _is_news_history_entry(entry: Dict[str, Any]) -> bool:
+    """Return True if an upload history record belongs to isolated News YouTube (never Dojang)."""
+    if str(entry.get("source_type") or "").strip().lower() == "news":
+        return True
+    plats = [str(p).strip().lower() for p in (entry.get("platforms") or []) if str(p).strip()]
+    if plats == ["youtube_news"]:
+        return True
+    succ = [str(p).strip().lower() for p in (entry.get("succeeded") or []) if str(p).strip()]
+    return "youtube_news" in succ
+
+
 def diversify_hashtags_against_history(
     hashtags: Sequence[str],
     history_path: Optional[str] = None,
     max_overlap_ratio: float = 0.70,
     lookback: int = 3,
+    source_type: str = "",
 ) -> Tuple[List[str], bool]:
     """Prevent copy-paste hashtag spam by rotating overlapping tags when >=70% match recent uploads."""
     clean: List[str] = []
@@ -163,11 +177,16 @@ def diversify_hashtags_against_history(
         if len(clean) >= 10:
             break
 
+    if str(source_type or "").strip().lower() == "news":
+        return clean, False
+
     if len(clean) < 2:
         return clean, False
 
     all_recent = load_upload_history(limit=30, history_path=history_path)
-    recent_entries = [e for e in all_recent if e.get("succeeded")][: max(1, int(lookback or 3))]
+    recent_entries = [
+        e for e in all_recent if e.get("succeeded") and not _is_news_history_entry(e)
+    ][: max(1, int(lookback or 3))]
     recent_tag_sets: List[set[str]] = []
     tag_freq: Dict[str, int] = {}
     for entry in recent_entries:
@@ -230,6 +249,7 @@ def publish_video_to_platforms(
     record_history: bool = True,
     bgm_path: str = "",
     diversify_tags: bool = True,
+    source_type: str = "",
 ) -> Dict[str, Any]:
     """Publish a 9:16 MP4 video across selected SNS platforms with per-platform error isolation."""
     if not video_path or not os.path.isfile(video_path):
@@ -238,10 +258,12 @@ def publish_video_to_platforms(
     ordered: List[str] = []
     for raw_p in (platforms or []):
         p = str(raw_p or "").strip().lower()
-        if p in _SUPPORTED_SNS and p not in ordered:
+        if p in _ALL_PUBLISH_PLATFORMS and p not in ordered:
             ordered.append(p)
     if not ordered:
         raise ValueError("업로드할 SNS 플랫폼(유튜브/인스타/페북)을 1개 이상 선택해주세요.")
+    if "youtube_news" in ordered and any(p != "youtube_news" for p in ordered):
+        raise ValueError("뉴스 유튜브와 도장 SNS 채널은 동시에 업로드할 수 없습니다.")
 
     eff_hist_path = history_path or (
         os.path.join(os.path.dirname(os.path.abspath(config_path)), "sns_upload_history.json")
@@ -249,11 +271,13 @@ def publish_video_to_platforms(
         else None
     )
     clean_tags = [str(t).strip().lstrip("#") for t in (hashtags or []) if str(t).strip()]
+    is_news_publish = (str(source_type or "").strip().lower() == "news") or (ordered == ["youtube_news"])
     was_diversified = False
-    if diversify_tags and clean_tags:
+    if diversify_tags and clean_tags and not is_news_publish:
         clean_tags, was_diversified = diversify_hashtags_against_history(
             clean_tags,
             history_path=eff_hist_path,
+            source_type=source_type,
         )
         if was_diversified:
             print(f"[Step 1] [SNSDispatcher] 해시태그 복붙 방지 자동 변형 적용 ({', '.join(clean_tags[:6])})")
@@ -288,6 +312,17 @@ def publish_video_to_platforms(
                     privacy_status=youtube_privacy,
                     thumbnail_path=thumbnail_path,
                     config_path=config_path,
+                )
+            elif plat == "youtube_news":
+                res = upload_youtube_short(
+                    video_path=video_path,
+                    title=title,
+                    description=caption_full,
+                    tags=clean_tags,
+                    privacy_status=youtube_privacy,
+                    thumbnail_path=thumbnail_path,
+                    config_path=config_path,
+                    account="news",
                 )
             elif plat == "instagram":
                 res = upload_instagram_reel(
@@ -349,6 +384,7 @@ def publish_video_to_platforms(
                     "video_path": str(video_path or ""),
                     "video_name": os.path.basename(str(video_path or "")),
                     "draft_id": str(draft_id or "").strip(),
+                    "source_type": str(source_type or ("news" if ordered == ["youtube_news"] else "")).strip(),
                     "hashtags": list(clean_tags),
                     "bgm_path": str(bgm_path or ""),
                     "platforms": list(ordered),
