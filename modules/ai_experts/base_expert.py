@@ -140,11 +140,10 @@ class BaseAIExpert:
         self.selected_models = []
         self.current_model_index = 0
         self.model = ""
+        self.api_key = ""
+        self.openai_client = None
         self.gemini_api_key = ""
         self.custom_prompt = {}
-        
-        # 앱 시작 시 최초 설정 1회 로드 (이후에는 각 generate 호출 시 _reload_all_settings로 갱신)
-        self._reload_all_settings()
         
         # OpenAI 초기화는 처음 1회만 (API 키 변경 등은 재시작 필요)
         try:
@@ -179,6 +178,9 @@ class BaseAIExpert:
             logger.error(f"OpenAI 클라이언트 초기화 중 오류 발생: {str(e)}")
             self.use_dummy = True
         
+        # 앱 시작 시 최초 설정 1회 로드 (이후에는 각 generate 호출 시 _reload_all_settings로 갱신)
+        self._reload_all_settings()
+        
         self._print_usage_status()
 
     def _reload_all_settings(self):
@@ -195,7 +197,7 @@ class BaseAIExpert:
         self.selected_models = []
         ordered_models = Config.resolve_selected_models(
             original_models,
-            has_openai=bool(self.api_key),
+            has_openai=bool(getattr(self, 'api_key', '') or self.settings.get('api_key', '') or Config.GPT_API_KEY),
             has_gemini=bool(self.settings.get('gemini_api_key', '') or Config.GEMINI_API_KEY),
         )
         for m in ordered_models:
@@ -1116,6 +1118,8 @@ class BaseAIExpert:
         cache_key: str = "",
     ) -> str:
         """Unified OpenAI Chat call supporting GPT-6 reasoning effort & prompt cache keys."""
+        if not getattr(self, "openai_client", None):
+            raise ValueError("OpenAI 클라이언트가 초기화되지 않았습니다.")
         eff_model = Config.migrate_legacy_model(model_name)
         return Config.call_openai_chat_sdk(
             client=self.openai_client,

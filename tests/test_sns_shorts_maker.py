@@ -8565,6 +8565,51 @@ class TestShortsEngine(unittest.TestCase):
         self.assertIsNotNone(tv_res)
         self.assertIn("json", _json.dumps(captured_oai_reel.get("messages", []), ensure_ascii=False).lower())
 
+        # 9) AIHandler / BaseAIExpert startup init order across all 4 key configurations
+        from modules.ai_handler import AIHandler
+        from modules.ai_experts.base_expert import BaseAIExpert
+
+        fake_oai_client = object()
+        def _init_handler_with(settings_dict, env_gpt="", env_gemini=""):
+            with (
+                patch.object(BaseAIExpert, "_load_settings", return_value=dict(settings_dict)),
+                patch.object(BaseAIExpert, "_load_api_key_from_file", return_value=None),
+                patch.object(BaseAIExpert, "_load_custom_prompt", return_value={}),
+                patch.object(BaseAIExpert, "_print_usage_status", return_value=None),
+                patch("modules.ai_experts.base_expert.OpenAI", return_value=fake_oai_client),
+                patch.object(Config, "GPT_API_KEY", env_gpt),
+                patch.object(Config, "GEMINI_API_KEY", env_gemini),
+            ):
+                return AIHandler(use_dummy=False)
+
+        # 9-a) Both OpenAI + Gemini keys present
+        h_both = _init_handler_with({"selected_models": ["gpt-6-luna"], "api_key": "sk-test", "gemini_api_key": "g-test"})
+        self.assertEqual(h_both.blog_expert.api_key, "sk-test")
+        self.assertIsNotNone(h_both.blog_expert.openai_client)
+        self.assertEqual(h_both.selected_models[0], "gpt-6-luna")
+        self.assertIn("gemini-3.5-flash-lite", h_both.selected_models)
+
+        # 9-b) Gemini-only (no OpenAI key)
+        h_gem = _init_handler_with({"selected_models": ["gemini-3.5-flash-lite"], "api_key": "", "gemini_api_key": "g-test"})
+        self.assertEqual(h_gem.blog_expert.api_key, "")
+        self.assertIsNone(h_gem.blog_expert.openai_client)
+        self.assertEqual(h_gem.selected_models[0], "gemini-3.5-flash-lite")
+        with self.assertRaises(ValueError):
+            h_gem.blog_expert._call_openai_chat("gpt-6-luna", "sys", "usr")
+
+        # 9-c) OpenAI-only
+        h_oai = _init_handler_with({"selected_models": ["gpt-6-luna"], "api_key": "sk-test", "gemini_api_key": ""})
+        self.assertEqual(h_oai.selected_models[0], "gpt-6-luna")
+        self.assertIsNotNone(h_oai.band_expert.openai_client)
+
+        # 9-d) No keys at all
+        h_none = _init_handler_with({"selected_models": [], "api_key": "", "gemini_api_key": ""})
+        self.assertTrue(h_none.blog_expert.use_dummy)
+        self.assertEqual(h_none.blog_expert.api_key, "")
+        self.assertIsNone(h_none.blog_expert.openai_client)
+        self.assertIsNone(h_none.cafe_expert.openai_client)
+        self.assertIsNone(h_none.social_expert.openai_client)
+
 
 if __name__ == "__main__":
     unittest.main()

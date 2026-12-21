@@ -1,9 +1,8 @@
 {
-  "version": "1.2.256",
-  "date": "2026-12-21",
+  "version": "1.2.257",
+  "date": "2026-12-22",
   "changes": [
-    "전체 AI 모델 Option A 최신 세대 최적화 (주력 gpt-6-luna · 고난도 gpt-6.1-terra · 영상/음성/폴백 gemini-3.5-flash-lite · 고난도 폴백 gemini-helium · 이미지 gemini-3.1-flash-lite-image · 유료 성우 gemini-3.8-flash-lite-tts)",
-    "종료 예정 구모델(gemini-2.5-flash·gpt-4o-mini·gemini-3.1-flash-lite 등) 자동 마이그레이션 및 프롬프트 캐싱·추론 강도 분기·장문 입력 안전 상한 적용",
-    "인스타·현장 릴스 AI 감독/카피 JSON 호환 및 제3자 얼굴 보호 프라이버시 우선 라우팅 안정화"
+    "v1.2.256 실행 직후 종료 오류 수정 (BaseAIExpert 초기화 시 API 키 로드 순서 보정 및 AI 핸들러 부팅 안정화)",
+    "OpenAI 전용·Gemini 전용·듀얼 키·무키 4가지 환경 부팅 회귀 테스트 추가"
   ]
 }
