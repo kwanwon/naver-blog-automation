@@ -7966,11 +7966,31 @@ class TestShortsEngine(unittest.TestCase):
                     for y in range(0, 480, 2):
                         px[x, y] = ((x * 7 + fi * 19) % 256, (y * 5 + fi * 13) % 256, ((x + y) * 3) % 256)
             big_frames[0].save(big_gif, save_all=True, append_images=big_frames[1:], duration=100, loop=0)
+            big_gif2 = os.path.join(m_dir, "거북목_바른자세_움짤2.gif")
+            big_frames[0].save(big_gif2, save_all=True, append_images=big_frames[1:], duration=100, loop=0)
 
             picked = pick_dojo_motion_clips(topic="거북목 예방", max_clips=2, dedicated_only=True)
             self.assertIn(os.path.abspath(big_gif), picked)
 
-            # Default include_motion_clips=None automatically mixes curated clips from sns_motion_clips/
+            # Short video (<=33s, e.g. 30s) mixes exactly 1 motion clip cut per part
+            plan_30 = plan_blog_to_shorts(
+                title="초등학생 거북목 예방과 바른 자세 습관",
+                body="거북목 예방은 바른 자세와 꾸준한 전신 운동이 중요합니다. " * 25,
+                media_paths=[photo_p],
+                voice_style="none",
+                use_ai=False,
+                allow_ai_illustration=False,
+                include_reaction_stickers=False,
+                include_stock_videos=False,
+                target_duration_sec=30.0,
+                visual_budget_path=os.path.join(self.tmp_dir, "mbudget_30.json"),
+            )
+            motion_cnt_30 = sum(
+                1 for sc in plan_30["storyboards"][0].scenes if sc.media_type == "video" and sc.media_path.endswith(".gif")
+            )
+            self.assertEqual(motion_cnt_30, 1)
+
+            # Default 40s (>33s) mixes 2 motion clip cuts per part when 2+ clips exist
             plan_default = plan_blog_to_shorts(
                 title="초등학생 거북목 예방과 바른 자세 습관",
                 body="거북목 예방은 바른 자세와 꾸준한 전신 운동이 중요합니다. " * 25,
@@ -7980,11 +8000,13 @@ class TestShortsEngine(unittest.TestCase):
                 allow_ai_illustration=False,
                 include_reaction_stickers=False,
                 include_stock_videos=False,
+                target_duration_sec=40.0,
                 visual_budget_path=os.path.join(self.tmp_dir, "mbudget_default.json"),
             )
-            self.assertTrue(
-                any(sc.media_type == "video" and sc.media_path.endswith(".gif") for sc in plan_default["storyboards"][0].scenes)
+            motion_cnt_40 = sum(
+                1 for sc in plan_default["storyboards"][0].scenes if sc.media_type == "video" and sc.media_path.endswith(".gif")
             )
+            self.assertEqual(motion_cnt_40, 2)
 
             # Explicit include_motion_clips=False disables motion clip mixing
             plan_off = plan_blog_to_shorts(

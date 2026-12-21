@@ -1151,6 +1151,22 @@ def build_shorts_studio_tab(
 
         threading.Thread(target=_bg, daemon=True).start()
 
+    def _on_connect_dojang_yt_click(_e=None) -> None:
+        existing_secret = str(
+            get_youtube_config(account="dojang").get("client_secret_path")
+            or get_youtube_config(account="news").get("client_secret_path")
+            or ""
+        ).strip()
+        if existing_secret and os.path.isfile(existing_secret):
+            _apply_picked_yt_secret([existing_secret])
+            return
+        _pick_files(
+            _apply_picked_yt_secret,
+            prompt="구글 클라우드 client_secret.json 파일을 선택하세요",
+            allowed_extensions=["json"],
+            allow_multiple=False,
+        )
+
     # --- Output / Preview Controls (Shared across Studio & Reel tabs) ---
     progress_bar = ft.ProgressBar(value=0, visible=False, color=ft.Colors.TEAL_600)
     status_text = ft.Text(
@@ -5549,12 +5565,7 @@ def build_shorts_studio_tab(
                             controls=[
                                 ft.OutlinedButton(
                                     text="🔗 유튜브 연결 (client_secret.json)",
-                                    on_click=lambda _: _pick_files(
-                                        _apply_picked_yt_secret,
-                                        prompt="구글 클라우드 client_secret.json 파일을 선택하세요",
-                                        allowed_extensions=["json"],
-                                        allow_multiple=False,
-                                    ),
+                                    on_click=_on_connect_dojang_yt_click,
                                 ),
                                 btn_news_yt_settings_connect,
                                 ft.OutlinedButton(

@@ -803,6 +803,7 @@ def plan_blog_to_shorts(
             canonical_series_name = series_title
     theme = "series" if n_parts > 1 else "kids"
 
+    desired_motion_cuts = 1 if eff_target <= 33.0 else 2
     motion_clips: List[str] = []
     if include_motion_clips is not False:
         has_existing_motion = any(detect_media_type(p) == "video" for p in resolved_media if os.path.isfile(p))
@@ -810,7 +811,7 @@ def plan_blog_to_shorts(
             try:
                 motion_clips = pick_dojo_motion_clips(
                     topic=series_title,
-                    max_clips=max(2, n_parts * 2),
+                    max_clips=max(2, n_parts * desired_motion_cuts),
                     exclude_paths=resolved_media,
                     dedicated_only=True,
                 )
@@ -907,7 +908,7 @@ def plan_blog_to_shorts(
         motion_slot_map: Dict[int, str] = {}
         if motion_clips:
             avail_slots = [s_i for s_i in (1, 3, 4) if s_i < scenes_per_part and s_i not in card_map]
-            max_mix = min(2, len(avail_slots), len(motion_clips))
+            max_mix = min(desired_motion_cuts, len(avail_slots), len(motion_clips))
             for slot_i in avail_slots[:max_mix]:
                 motion_slot_map[slot_i] = motion_clips[motion_cursor % len(motion_clips)]
                 motion_cursor += 1

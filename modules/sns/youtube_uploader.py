@@ -82,7 +82,7 @@ def connect_youtube_account(
     if ca_certs and not prev_req_ca:
         os.environ["REQUESTS_CA_BUNDLE"] = ca_certs
     try:
-        oauth_prompt = "select_account consent" if is_news else "consent"
+        oauth_prompt = "select_account consent"
         creds = flow.run_local_server(port=0, prompt=oauth_prompt, timeout_seconds=180)
     finally:
         if ca_certs and prev_req_ca is None:
