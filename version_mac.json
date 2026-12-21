@@ -1,8 +1,9 @@
 {
-  "version": "1.2.255",
+  "version": "1.2.256",
   "date": "2026-12-21",
   "changes": [
-    "블로그 자동 숏츠 영상 길이에 따라 움직이는 도장 클립(sns_motion_clips) 자동 1컷(30초 이하) / 2컷(40~55초) 조절 적용",
-    "SNS 설정 도장 유튜브 연결 버튼 클릭 시 저장된 client_secret.json 자동 재사용(불필요한 파인더·탐색기 창 방지) 및 채널 계정 선택 화면 항상 표시"
+    "전체 AI 모델 Option A 최신 세대 최적화 (주력 gpt-6-luna · 고난도 gpt-6.1-terra · 영상/음성/폴백 gemini-3.5-flash-lite · 고난도 폴백 gemini-helium · 이미지 gemini-3.1-flash-lite-image · 유료 성우 gemini-3.8-flash-lite-tts)",
+    "종료 예정 구모델(gemini-2.5-flash·gpt-4o-mini·gemini-3.1-flash-lite 등) 자동 마이그레이션 및 프롬프트 캐싱·추론 강도 분기·장문 입력 안전 상한 적용",
+    "인스타·현장 릴스 AI 감독/카피 JSON 호환 및 제3자 얼굴 보호 프라이버시 우선 라우팅 안정화"
   ]
 }

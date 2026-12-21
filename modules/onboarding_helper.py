@@ -1344,9 +1344,12 @@ def open_onboarding_wizard(
         ai_settings = deobfuscate_dict_fields(_read_json_safe(ai_path))
         if gemini_key:
             ai_settings["gemini_api_key"] = gemini_key
-        models = list(ai_settings.get("selected_models") or [])
-        if "gemini-3.1-flash-lite" not in models:
-            models.insert(0, "gemini-3.1-flash-lite")
+        from config.config import Config
+        models = Config.resolve_selected_models(
+            list(ai_settings.get("selected_models") or []),
+            has_openai=bool((ai_settings.get("api_key") or "").strip() or Config.GPT_API_KEY),
+            has_gemini=bool(gemini_key or Config.GEMINI_API_KEY),
+        )
         ai_settings["selected_models"] = models
         ai_settings["last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1373,7 +1376,10 @@ def open_onboarding_wizard(
                 pass
         if gemini_key:
             env_map["GEMINI_API_KEY"] = gemini_key
-        env_map.setdefault("GEMINI_MODEL", "gemini-3.1-flash-lite")
+        env_map.setdefault("GEMINI_MODEL", Config.get_model("fallback_gemini"))
+        env_map.setdefault("AI_MODEL_MAIN", Config.get_model("main"))
+        env_map.setdefault("AI_MODEL_FAST", Config.get_model("fast"))
+        env_map.setdefault("AI_MODEL_HIGH", Config.get_model("high"))
         try:
             with open(env_path, "w", encoding="utf-8") as ef:
                 for k_env, v_env in env_map.items():

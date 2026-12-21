@@ -40,9 +40,6 @@ class AIGenerator:
 
         gpt_settings, user_settings = self._load_settings()
         api_key = gpt_settings.get('gemini_api_key', '')
-        
-        if not api_key:
-            raise ValueError("Gemini API Key is not set in AI settings. Please check your UI configuration.")
 
         # Resolve gym background contexts
         gym_name = user_settings.get('gym_name', user_settings.get('dojang_name', '체육관'))
@@ -127,34 +124,49 @@ class AIGenerator:
 
 위 뉴스를 활용하여, 유익하고 신선한 관점의 블로그 칼럼 포스팅을 작성해 주세요."""
 
+        from config.config import Config
+
+        gemini_key = (api_key or Config.get_env_setting("GEMINI_API_KEY", "")).strip()
+        openai_key = (gpt_settings.get("api_key", "") or Config.get_env_setting("OPENAI_API_KEY", "")).strip()
+        if not gemini_key and not openai_key:
+            raise ValueError("AI API Key (OpenAI or Gemini) is not set in AI settings.")
+
         try:
-            import google.generativeai as genai
-            genai.configure(api_key=api_key)
-            model = genai.GenerativeModel("models/gemini-1.5-flash") # Stable & fast model
-            
-            response = model.generate_content(
-                f"{system_message}\n\n{user_prompt}",
-                generation_config={"temperature": 0.7, "max_output_tokens": 4096, "top_p": 0.9},
-                request_options={"timeout": 60}
-            )
-            
             result_text = ""
-            if hasattr(response, "text") and response.text:
-                result_text = response.text
-            elif hasattr(response, "candidates"):
-                parts = []
-                for cand in getattr(response, "candidates", []):
-                    content = getattr(cand, "content", None)
-                    if content:
-                        for part in getattr(content, "parts", []):
-                            txt = getattr(part, "text", None)
-                            if txt:
-                                parts.append(txt)
-                if parts:
-                    result_text = "\n".join(parts)
+            # Option A primary: OpenAI gpt-6-luna (low effort + prompt caching)
+            if openai_key:
+                try:
+                    result_text = Config.call_openai_chat_rest(
+                        api_key=openai_key,
+                        model=Config.get_model("main"),
+                        messages=[
+                            {"role": "system", "content": system_message},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        max_tokens=4096,
+                        temperature=0.7,
+                        reasoning_effort="low",
+                        prompt_cache_key="lion_news_blog",
+                        timeout=60,
+                    )
+                except Exception as oai_err:
+                    print(f"[Warn] [AIGenerator] OpenAI primary failed, falling back to Gemini: {oai_err}")
+
+            # Option A fallback: Gemini 3.5 Flash-Lite (replaces retired gemini-1.5-flash)
+            if not result_text and gemini_key:
+                result_text = Config.call_gemini_rest(
+                    api_key=gemini_key,
+                    model=Config.get_model("fallback_gemini"),
+                    user_parts=[{"text": user_prompt}],
+                    system_instruction=system_message,
+                    temperature=0.7,
+                    max_output_tokens=4096,
+                    thinking_level="minimal",
+                    timeout=60,
+                )
 
             if not result_text:
-                raise ValueError("Gemini returned empty response.")
+                raise ValueError("AI returned empty response.")
 
             # Parse [제목], [본문] and [검색어]
             title = ""

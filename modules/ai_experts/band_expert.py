@@ -523,12 +523,15 @@ class BandExpert(BaseAIExpert):
             try:
                 provider = Config.AI_MODELS.get(model_name, {}).get("provider", "openai")
                 if provider == "openai":
-                    resp = self.openai_client.chat.completions.create(
-                        model=model_name,
-                        messages=[{"role": "system", "content": system_message}, {"role": "user", "content": base_prompt}],
-                        temperature=0.7, max_tokens=max_tokens
+                    raw_content = self._call_openai_chat(
+                        model_name=model_name,
+                        system_message=system_message,
+                        user_prompt=base_prompt,
+                        max_tokens=max_tokens,
+                        temperature=0.7,
+                        reasoning_effort="low",
+                        cache_key="lion_band",
                     )
-                    raw_content = resp.choices[0].message.content.strip()
                 elif provider == "gemini":
                     raw_content = self._generate_with_gemini(model_name, system_message, base_prompt)
                 else: continue

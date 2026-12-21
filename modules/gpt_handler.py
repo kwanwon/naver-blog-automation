@@ -122,46 +122,26 @@ class GPTHandler:
 
         self._dbg = _dbg
         
-        # 모델 선택 로드
-        self.selected_models = self.settings.get('selected_models', [])
-        
-        # 삭제된/미지원 모델 정리 및 Google 3.1 최우선 정렬
-        original_models = self.selected_models
-        legacy_gemini = {
-            "gemini-2.0-flash", "gemini-2.0-flash-lite",
-            "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro",
-            "models/gemini-2.0-flash", "models/gemini-2.0-flash-lite"
-        }
-        migrated_models = []
-        for m in original_models:
-            if m in legacy_gemini:
-                m = "gemini-3.1-flash-lite"
-            if m not in migrated_models:
-                migrated_models.append(m)
-
-        gemini_list = [m for m in migrated_models if "gemini" in m.lower()]
-        openai_list = [m for m in migrated_models if "gemini" not in m.lower()]
-        if not gemini_list:
-            gemini_list = [Config.GEMINI_MODEL]
-        if not openai_list:
-            openai_list = ["gpt-4o-mini"]
-        ordered_models = gemini_list + openai_list
-
+        # 모델 선택 로드 및 Option A 중앙 라우터 마이그레이션
+        original_models = self.settings.get('selected_models', [])
+        ordered_models = Config.resolve_selected_models(
+            original_models,
+            has_openai=bool(self.settings.get('api_key') or Config.GPT_API_KEY),
+            has_gemini=bool(self.settings.get('gemini_api_key') or Config.GEMINI_API_KEY),
+        )
         self.selected_models = []
         for m in ordered_models:
-            if m in Config.AI_MODELS:
-                self.selected_models.append(m)
-            else:
+            if m not in Config.AI_MODELS:
                 inferred_provider = "gemini" if "gemini" in m.lower() else "openai"
                 Config.AI_MODELS[m] = {
                     "provider": inferred_provider,
                     "name": m,
                     "manual_add": True
                 }
-                self.selected_models.append(m)
                 logger.warning(f"⚠️ 설정에 없는 모델 '{m}'이 감지되었습니다. 임시로 {inferred_provider} 공급자로 등록합니다.")
+            self.selected_models.append(m)
         if not self.selected_models:
-            self.selected_models = [Config.GEMINI_MODEL, "gpt-4o-mini"]
+            self.selected_models = [Config.get_model("main"), Config.get_model("fallback_gemini")]
         self.current_model_index = 0
         self.model = self.selected_models[0]
         import inspect
@@ -729,20 +709,19 @@ class GPTHandler:
             logger.info(f"모델 시도 {step+1}/{total}: {model_name} ({provider})")
             try:
                 if provider == "openai":
-                    # OpenAI 최신 SDK 사용
-                    resp = self.openai_client.chat.completions.create(
+                    # Option A 중앙 라우터 (GPT-6 reasoning effort / prompt cache key 호환)
+                    content = Config.call_openai_chat_sdk(
+                        client=self.openai_client,
                         model=model_name,
                         messages=[
                             {"role": "system", "content": system_message},
-                            {"role": "user", "content": user_prompt}
+                            {"role": "user", "content": user_prompt},
                         ],
-                        temperature=0.7,
                         max_tokens=2000,
-                        top_p=0.9,
-                        frequency_penalty=0.5,
-                        presence_penalty=0.5
+                        temperature=0.7,
+                        reasoning_effort="low",
+                        prompt_cache_key="lion_gpt_handler",
                     )
-                    content = resp.choices[0].message.content.strip()
                 elif provider == "gemini":
                     content = self._generate_with_gemini(model_name, system_message, user_prompt, api_key=gemini_api_key)
                 else:
@@ -1351,37 +1330,36 @@ class GPTHandler:
         if not target_api_key:
             raise ValueError("Gemini API 키가 설정되지 않았습니다.")
             
-        # 🟢 [모델 버전 긴급 패치] 구버전 및 종료된 gemini 모델을 gemini-3.1-flash-lite로 강제 치환
-        if model_name in ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "models/gemini-2.0-flash", "models/gemini-2.0-flash-lite"]:
-            model_name = "gemini-3.1-flash-lite"
-    
-        # [System] 날짜 정보 자동 주입 (시점 오류 방지)
+        # Auto-migrate retired/shutting-down Gemini models via central router
+        model_name = Config.migrate_legacy_model(model_name)
+
+        # Keep system_instruction stable for implicit caching; inject date in user_prompt
         current_date_str = datetime.now().strftime("%Y년 %m월 %d일")
-        date_instruction = f"\n\n[System: 시점 고정]\n오늘은 {current_date_str}입니다. 글의 시점은 반드시 오늘({current_date_str})을 기준으로 작성되어야 합니다. 과거 데이터(2024년 등)에 얽매이지 말고 현재 시점에 맞춰 서술하세요."
+        date_instruction = (
+            f"[System: 시점 고정]\n오늘은 {current_date_str}입니다. "
+            f"글의 시점은 반드시 오늘({current_date_str})을 기준으로 작성되어야 합니다. "
+            "과거 데이터(2024년 등)에 얽매이지 말고 현재 시점에 맞춰 서술하세요.\n\n"
+        )
+        eff_user_prompt = f"{date_instruction}{user_prompt}"
 
-        full_system = f"{system_message}{date_instruction}" if system_message else date_instruction
-        prompt_text = f"{full_system}\n\n{user_prompt}"
-
-        # 1. Google Generative AI 네이티브 SDK 호출 시도
+        # 1. Gemini v1beta REST (replaces EOL google-generativeai SDK)
         try:
-            import google.generativeai as genai
-            genai.configure(api_key=target_api_key)
-            model = genai.GenerativeModel(model_name)
-            response = model.generate_content(
-                prompt_text,
-                generation_config={
-                    "temperature": 0.7,
-                    "max_output_tokens": 8192,
-                    "top_p": 0.9,
-                }
+            content = Config.call_gemini_rest(
+                api_key=target_api_key,
+                model=model_name,
+                user_parts=[{"text": eff_user_prompt}],
+                system_instruction=system_message or "",
+                temperature=0.7,
+                max_output_tokens=8192,
+                thinking_level="minimal",
+                timeout=60,
             )
-            content = self._extract_gemini_text(response)
             if content and content.strip():
                 return content.strip()
-        except Exception as native_err:
-            logger.warning(f"⚠️ [GPTHandler] Gemini 네이티브 SDK 호출 실패, OpenAI 호환 엔드포인트 폴백 시도: {native_err}")
+        except Exception as rest_err:
+            logger.warning(f"⚠️ [GPTHandler] Gemini REST 호출 실패, OpenAI 호환 엔드포인트 폴백 시도: {rest_err}")
 
-        # 2. OpenAI SDK 호환 Google AI Studio 엔드포인트 폴백 호출 (https://generativelanguage.googleapis.com/v1beta/openai/)
+        # 2. OpenAI SDK 호환 Google AI Studio 엔드포인트 폴백 호출
         try:
             if OpenAI:
                 client = OpenAI(
@@ -1389,17 +1367,17 @@ class GPTHandler:
                     base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
                     timeout=60.0
                 )
-                resp = client.chat.completions.create(
+                return Config.call_openai_chat_sdk(
+                    client=client,
                     model=model_name,
                     messages=[
-                        {"role": "system", "content": full_system},
-                        {"role": "user", "content": user_prompt}
+                        {"role": "system", "content": system_message or ""},
+                        {"role": "user", "content": eff_user_prompt},
                     ],
+                    max_tokens=4000,
                     temperature=0.7,
-                    max_tokens=4000
+                    reasoning_effort="none",
                 )
-                if resp.choices and resp.choices[0].message and resp.choices[0].message.content:
-                    return resp.choices[0].message.content.strip()
         except Exception as openai_compat_err:
             logger.error(f"❌ [GPTHandler] Gemini OpenAI 호환 엔드포인트 호출도 실패: {openai_compat_err}")
             raise openai_compat_err
@@ -1695,17 +1673,19 @@ class GPTHandler:
             
             try:
                 if provider == "openai":
-                    resp = self.openai_client.chat.completions.create(
+                    effort = "medium" if model_name == Config.get_model("high") else ("none" if max_tokens <= 400 else "low")
+                    content = Config.call_openai_chat_sdk(
+                        client=self.openai_client,
                         model=model_name,
                         messages=[
                             {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_text}
+                            {"role": "user", "content": user_text},
                         ],
-                        temperature=0.8,
                         max_tokens=max_tokens,
-                        top_p=0.9
+                        temperature=0.8,
+                        reasoning_effort=effort,
+                        prompt_cache_key="lion_gpt_reply",
                     )
-                    content = resp.choices[0].message.content.strip()
                 elif provider == "gemini":
                     # Flash-Lite 등 쿼터 에러 대응
                     content = self._generate_with_gemini(model_name, system_prompt, user_text)

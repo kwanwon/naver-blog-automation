@@ -1731,9 +1731,10 @@ class TestShortsEngine(unittest.TestCase):
 
         self.assertIn("gemini_story", VALID_VOICES)
         self.assertIn("gemini_bright_f", VALID_VOICES)
-        self.assertEqual(VOICE_PROFILES["gemini_story"]["model"], "gemini-3.8-flash-tts")
-        self.assertEqual(VOICE_PROFILES["gemini_bright_f"]["model"], "gemini-3.8-flash-tts")
-        self.assertIn("gemini-3.1-flash-tts-preview", VOICE_PROFILES["gemini_story"]["fallback_models"])
+        self.assertEqual(VOICE_PROFILES["gemini_story"]["model"], "gemini-3.8-flash-lite-tts")
+        self.assertEqual(VOICE_PROFILES["gemini_bright_f"]["model"], "gemini-3.8-flash-lite-tts")
+        self.assertIn("gemini-3.8-flash-tts", VOICE_PROFILES["gemini_story"]["fallback_models"])
+        self.assertNotIn("gemini-3.1-flash-tts-preview", VOICE_PROFILES["gemini_story"]["fallback_models"])
 
         for gem_key in ("gemini_news", "gemini_story", "gemini_bright_f"):
             self.assertNotIn("prompt_prefix", VOICE_PROFILES[gem_key])
@@ -1782,7 +1783,8 @@ class TestShortsEngine(unittest.TestCase):
 
         def _fake_fb_post(url, json=None, **_kw):
             fallback_calls.append((url, json))
-            if "gemini-3.8-flash-tts" in url:
+            first_part = (((json or {}).get("contents") or [{}])[0].get("parts") or [{}])[0]
+            if "gemini-3.8-flash-lite-tts" in url and "speechMetadata" in first_part:
                 err_resp = MagicMock()
                 err_resp.status_code = 400
                 err_resp.text = "Speech metadata is not supported for this model."
@@ -4200,7 +4202,10 @@ class TestShortsEngine(unittest.TestCase):
                 ensure_ascii=False,
             )
 
-        with patch("modules.sns.news_researcher._gemini_generate_content", side_effect=_fake_audit_gem):
+        with (
+            patch("modules.sns.news_researcher._resolve_api_keys", return_value=("fake_k", "")),
+            patch("modules.sns.news_researcher._gemini_generate_content", side_effect=_fake_audit_gem),
+        ):
             aud_res = audit_series_facts({"episodes": five_eps}, source_text="공식 자료", gemini_key="fake_k")
         self.assertEqual(len(aud_res["episodes"]), 5)
         self.assertEqual(batch_calls, [3, 2])
@@ -5275,8 +5280,10 @@ class TestShortsEngine(unittest.TestCase):
         fake_resp.json.return_value = {
             "candidates": [{
                 "content": {
-                    "parts": [{
-                        "text": _json.dumps({
+                    "parts": [
+                        {"thought": True, "text": "internal video reasoning..."},
+                        {
+                            "text": _json.dumps({
                             "event_category": "sparring_competition",
                             "highlights": [
                                 {
@@ -5308,7 +5315,8 @@ class TestShortsEngine(unittest.TestCase):
                             "finish_sec": 18.0,
                             "scene_summary": "청·홍 선수가 메치기와 얼굴 발차기를 주고받는 대련 경기",
                         })
-                    }]
+                        },
+                    ]
                 }
             }]
         }
@@ -5329,10 +5337,12 @@ class TestShortsEngine(unittest.TestCase):
         call_url = mock_post.call_args.args[0]
         call_headers = mock_post.call_args.kwargs.get("headers") or {}
         call_json = mock_post.call_args.kwargs.get("json") or {}
-        self.assertIn("gemini-2.5-flash", call_url)
+        self.assertIn("gemini-3.5-flash-lite", call_url)
+        self.assertNotIn("gemini-2.5-flash", call_url)
         self.assertNotIn("?key=", call_url)
         self.assertEqual(call_headers.get("x-goog-api-key"), "fake-key-123")
         self.assertEqual(call_json["generationConfig"]["mediaResolution"], "MEDIA_RESOLUTION_LOW")
+        self.assertEqual(call_json["generationConfig"]["thinkingConfig"]["thinkingLevel"], "low")
 
         # 4) _build_cuts_from_directed_highlights preserves pre-roll (~0.35s) & action_tag without +/-3s drifting
         cuts = _build_cuts_from_directed_highlights(v_20, nv["highlights"], total_dur=20.0, max_segments=4)
@@ -8362,6 +8372,198 @@ class TestShortsEngine(unittest.TestCase):
             ig_idx = next(i for i, v in enumerate(texts_4_rep) if "최신 인스타 댓글" in v)
             yt_idx = next(i for i, v in enumerate(texts_4_rep) if "옛날 댓글" in v)
             self.assertLess(ig_idx, yt_idx)
+
+    def test_option_a_model_router_migration_caching_and_fallbacks(self):
+        import json as _json
+        import os as _os
+        from unittest.mock import MagicMock, patch
+        from config.config import Config
+        from modules.sns import news_researcher as nr
+
+        # 1) Legacy/retired/shutting-down ID migration
+        self.assertEqual(Config.migrate_legacy_model("gemini-1.5-flash"), "gemini-3.5-flash-lite")
+        self.assertEqual(Config.migrate_legacy_model("gemini-2.5-flash"), "gemini-3.5-flash-lite")
+        self.assertEqual(Config.migrate_legacy_model("gemini-3.1-flash-lite"), "gemini-3.5-flash-lite")
+        self.assertEqual(Config.migrate_legacy_model("gemini-2.5-flash-image"), "gemini-3.1-flash-lite-image")
+        self.assertEqual(Config.migrate_legacy_model("gemini-3.1-flash-tts-preview"), "gemini-3.8-flash-lite-tts")
+        self.assertEqual(Config.migrate_legacy_model("gpt-4o-mini"), "gpt-6-luna")
+        self.assertEqual(Config.migrate_legacy_model("gpt-3.5-turbo"), "gpt-6-luna")
+        self.assertEqual(Config.migrate_legacy_model("gpt-4o"), "gpt-6.1-terra")
+        self.assertEqual(Config.migrate_legacy_model("gemini-4-hydrogen"), "gemini-helium")
+
+        # 2) OpenAI GPT-6 kwargs: max_completion_tokens, reasoning_effort, temperature omission when effort != none
+        kw_none = Config.build_openai_chat_kwargs(
+            "gpt-6-luna", [{"role": "user", "content": "hi"}], max_tokens=200, temperature=0.7, reasoning_effort="none", prompt_cache_key="k1"
+        )
+        self.assertIn("max_completion_tokens", kw_none)
+        self.assertNotIn("max_tokens", kw_none)
+        self.assertEqual(kw_none["reasoning_effort"], "none")
+        self.assertEqual(kw_none["temperature"], 0.7)
+        self.assertEqual(kw_none["prompt_cache_key"], "k1")
+
+        kw_low = Config.build_openai_chat_kwargs(
+            "gpt-6-luna", [{"role": "user", "content": "hi"}], max_tokens=500, temperature=0.7, reasoning_effort="low", prompt_cache_key="k2"
+        )
+        self.assertIn("max_completion_tokens", kw_low)
+        self.assertNotIn("temperature", kw_low)
+        self.assertEqual(kw_low["reasoning_effort"], "low")
+        self.assertGreaterEqual(kw_low["max_completion_tokens"], 2048)
+
+        # 3) Gemini REST uses thinkingConfig.thinkingLevel (never thinkingBudget) and filters thought: True parts
+        fake_gem_resp = MagicMock()
+        fake_gem_resp.ok = True
+        fake_gem_resp.status_code = 200
+        fake_gem_resp.json.return_value = {
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"text": "internal thought", "thought": True},
+                        {"text": '{"ok": true}'},
+                    ]
+                }
+            }]
+        }
+        with patch("requests.post", return_value=fake_gem_resp) as mock_gem_post:
+            out_txt = Config.call_gemini_rest(
+                api_key="fake_g",
+                model="gemini-3.5-flash-lite",
+                user_parts=[{"text": "ping"}],
+                system_instruction="sys",
+                thinking_level="low",
+                response_mime_type="application/json",
+            )
+        self.assertEqual(out_txt, '{"ok": true}')
+        sent_cfg = mock_gem_post.call_args.kwargs["json"]["generationConfig"]
+        self.assertEqual(sent_cfg["thinkingConfig"], {"thinkingLevel": "low"})
+        self.assertNotIn("thinkingBudget", sent_cfg)
+        self.assertEqual(mock_gem_post.call_args.kwargs["headers"]["x-goog-api-key"], "fake_g")
+
+        # 4) News context indexer preserves key legal/evidence section when > 32,000 chars
+        filler = "\n=== 일반 잡담 ===\n" + ("무관한 내용 " * 6000)
+        evidence = "\n=== 징계 결정서 ===\n공식 규정 제12조 위반 및 소청 결정 사항 확인\n"
+        huge_doc = "사건 개요\n" + filler + evidence
+        self.assertGreater(len(huge_doc), 32000)
+        indexed = nr._select_relevant_case_context(huge_doc, max_chars=32000)
+        self.assertLessEqual(len(indexed), 32000)
+        self.assertIn("징계 결정서", indexed)
+        self.assertIn("사건 개요", indexed)
+
+        # 5) News Pass-1 + Pass-2 share identical system source prefix & prompt_cache_key on gpt-6.1-terra, fallback to gemini-helium
+        oai_calls = []
+        def _fake_oai_rest(**kw):
+            oai_calls.append(kw)
+            if len(oai_calls) == 1:
+                return _json.dumps({
+                    "series_name": "테스트 사건",
+                    "official_event_name": "전국대회",
+                    "rationale": "근거 충분",
+                    "episodes": [{
+                        "episode_number": 1,
+                        "hook_text": "왜 판정이 바뀌었나?",
+                        "thumbnail_title": "판정 *논란*",
+                        "title": "전국대회 판정 #Shorts",
+                        "episode_summary": "1부 요약",
+                        "ending_cta": "어떻게 보시나요?",
+                        "hashtags": ["합기도", "합기도뉴스"],
+                        "scenes": [{
+                            "scene_type": "card",
+                            "asset_id": "",
+                            "start_sec": 0.0,
+                            "caption": "결정서 확인",
+                            "caption_mode": "summary",
+                            "narration": "공식 결정서를 확인해 보았습니다.",
+                            "fact_source": "결정서 1쪽",
+                            "card": {"kind": "fact_timeline", "kicker": "팩트", "title": "경과", "items": ["접수", "심의"]},
+                        }],
+                    }],
+                }, ensure_ascii=False)
+            raise RuntimeError("simulated OpenAI outage for Pass-2")
+
+        fake_helium_json = _json.dumps({
+            "episodes": [{
+                "episode_number": 1,
+                "hook_text": "왜 판정이 바뀌었나?",
+                "thumbnail_title": "판정 *논란*",
+                "title": "전국대회 판정 #Shorts",
+                "episode_summary": "1부 요약",
+                "ending_cta": "어떻게 보시나요?",
+                "hashtags": ["합기도", "합기도뉴스"],
+                "fact_check_notes": ["✅ 검증 완료"],
+                "scenes": [{
+                    "scene_type": "card",
+                    "asset_id": "",
+                    "start_sec": 0.0,
+                    "caption": "결정서 확인",
+                    "caption_mode": "summary",
+                    "narration": "공식 결정서를 확인해 보았습니다.",
+                    "fact_source": "결정서 1쪽",
+                    "card": {"kind": "fact_timeline", "kicker": "팩트", "title": "경과", "items": ["접수", "심의"]},
+                }],
+            }],
+            "fact_check_summary": ["EP.01: OK"],
+        }, ensure_ascii=False)
+
+        with (
+            patch("modules.sns.news_researcher._resolve_api_keys", return_value=("fake_g", "fake_o")),
+            patch("config.config.Config.call_openai_chat_rest", side_effect=_fake_oai_rest),
+            patch("modules.sns.news_researcher._gemini_generate_content", return_value=fake_helium_json) as mock_gem_fb,
+        ):
+            res = nr.plan_case_storyline(
+                case_info={"summary_text": "공식 결정서 내용 요약", "asset_inventory_text": "", "media_paths": [], "folder": "/tmp/case"},
+                series_name="테스트 사건",
+                target_episodes=1,
+                run_fact_check=True,
+            )
+        self.assertEqual(len(oai_calls), 2)
+        self.assertEqual(oai_calls[0]["model"], "gpt-6.1-terra")
+        self.assertEqual(oai_calls[1]["model"], "gpt-6.1-terra")
+        self.assertEqual(oai_calls[0]["prompt_cache_key"], oai_calls[1]["prompt_cache_key"])
+        self.assertEqual(oai_calls[0]["messages"][0]["content"], oai_calls[1]["messages"][0]["content"])
+        self.assertEqual(mock_gem_fb.call_args.kwargs["model"], "gemini-helium")
+        self.assertEqual(mock_gem_fb.call_args.kwargs["thinking_level"], "medium")
+        self.assertEqual(len(res["storyboards"]), 1)
+
+        # 6) Env var override dynamically switches model selection without code changes
+        with patch.dict(_os.environ, {"AI_MODEL_MAIN": "gpt-6.1-sol", "AI_MODEL_VIDEO": "gemini-helium"}):
+            self.assertEqual(Config.get_model("main"), "gpt-6.1-sol")
+            self.assertEqual(Config.get_model("video"), "gemini-helium")
+
+        # 7) Privacy blur forwards empty api_key (allowing OpenAI primary) and works with OpenAI-only keys
+        from modules.sns import privacy_blur as pb
+        with (
+            patch("modules.sns.privacy_blur.detect_faces_yunet", return_value=[{"id": 1, "box": [10, 10, 30, 30]}]),
+            patch("modules.sns.privacy_blur._resolve_api_keys", return_value=("", "oai_only")),
+            patch("modules.sns.privacy_blur.select_third_party_face_ids", return_value=(True, [1])) as mock_sel,
+        ):
+            pb_res = pb.detect_privacy_regions("dummy.jpg", api_key="")
+        self.assertEqual(mock_sel.call_args.kwargs.get("api_key"), "")
+        self.assertTrue(pb_res["is_public_event_or_has_third_party"])
+        self.assertEqual(len(pb_res["regions"]), 1)
+
+        # 8) Reel vision timeline director sends JSON instruction in messages when OpenAI key is active
+        from modules.sns import reel_editor as re_mod
+        captured_oai_reel = {}
+        def _fake_reel_oai(**kw):
+            captured_oai_reel.update(kw)
+            return _json.dumps({
+                "preset": "action_match",
+                "action_tile_ids": [1, 2],
+                "climax_tile_id": 2,
+                "finish_tile_id": 2,
+                "scene_summary": "대련 장면",
+            })
+        with (
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("", "oai_only")),
+            patch("modules.sns.reel_editor.probe_media", return_value={"duration": 30.0}),
+            patch(
+                "modules.sns.reel_editor._build_timeline_contact_sheets",
+                return_value=([b"fakejpg"], [{"tile_id": 1, "time_sec": 3.0}, {"tile_id": 2, "time_sec": 10.0}]),
+            ),
+            patch("config.config.Config.call_openai_chat_rest", side_effect=_fake_reel_oai),
+        ):
+            tv_res = re_mod.select_action_timestamps_with_vision("dummy.mp4", memo="대련", use_ai=True)
+        self.assertIsNotNone(tv_res)
+        self.assertIn("json", _json.dumps(captured_oai_reel.get("messages", []), ensure_ascii=False).lower())
 
 
 if __name__ == "__main__":

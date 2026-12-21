@@ -641,30 +641,19 @@ class BlogExpert(BaseAIExpert):
         if not selected_model_ids:
             selected_model_ids = ai_settings.get('selected_models', [])
             
-        # 만약 사용자가 아무것도 선택하지 않았다면, 오리지널 기본 모델 리스트로 폴백 (Google 3.1 우선 -> GPT 순)
+        # 만약 사용자가 아무것도 선택하지 않았다면 Option A 기본 모델 리스트 사용
         if not selected_model_ids:
-            selected_model_ids = ["gemini-3.1-flash-lite", "gpt-4o-mini", "gpt-4o"]
-            
-        legacy_gemini_set = {
-            "gemini-2.0-flash", "gemini-2.0-flash-lite",
-            "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro",
-            "models/gemini-2.0-flash", "models/gemini-2.0-flash-lite"
-        }
-        normalized_ids = []
-        for mid in selected_model_ids:
-            if mid in legacy_gemini_set:
-                mid = "gemini-3.1-flash-lite"
-            if mid not in normalized_ids:
-                normalized_ids.append(mid)
+            selected_model_ids = [Config.get_model("main"), Config.get_model("fallback_gemini")]
 
-        # Google 3.1 버전을 항상 최우선(1순위)으로 배치하고, 문제 시 GPT로 폴백
-        gemini_ids = [m for m in normalized_ids if "gemini" in m.lower()]
-        openai_ids = [m for m in normalized_ids if "gemini" not in m.lower()]
-        if not gemini_ids:
-            gemini_ids = ["gemini-3.1-flash-lite"]
-        if not openai_ids:
-            openai_ids = ["gpt-4o-mini"]
-        ordered_model_ids = gemini_ids + openai_ids
+        gemini_key_eff = self.gemini_api_key
+        if post_type_config and post_type_config.get("gemini_api_key"):
+            gemini_key_eff = post_type_config.get("gemini_api_key")
+
+        ordered_model_ids = Config.resolve_selected_models(
+            selected_model_ids,
+            has_openai=bool(self.api_key),
+            has_gemini=bool(gemini_key_eff),
+        )
 
         models_to_use = []
         for mid in ordered_model_ids:
@@ -678,9 +667,7 @@ class BlogExpert(BaseAIExpert):
             if provider == "openai" and not self.api_key:
                 continue
                 
-            gemini_key = self.gemini_api_key
-            if post_type_config and post_type_config.get("gemini_api_key"):
-                gemini_key = post_type_config.get("gemini_api_key")
+            gemini_key = gemini_key_eff
             
             if provider == "gemini" and not gemini_key:
                 continue
@@ -689,12 +676,15 @@ class BlogExpert(BaseAIExpert):
                 logger.info(f"🔄 [BlogExpert] Generating content using model: {model_name} (Priority: {model_idx + 1})")
                 
                 if provider == "openai":
-                    resp = self.openai_client.chat.completions.create(
-                        model=model_name,
-                        messages=[{"role": "system", "content": system_message}, {"role": "user", "content": base_prompt}],
-                        temperature=0.7, max_tokens=3200
+                    content = self._call_openai_chat(
+                        model_name=model_name,
+                        system_message=system_message,
+                        user_prompt=base_prompt,
+                        max_tokens=3200,
+                        temperature=0.7,
+                        reasoning_effort="low",
+                        cache_key="lion_blog",
                     )
-                    content = resp.choices[0].message.content.strip()
                 elif provider == "gemini":
                     content = self._generate_with_gemini(model_name, system_message, base_prompt, api_key=gemini_key)
                 else: continue

@@ -53,13 +53,29 @@ def _load_dotenv_values_safe() -> Dict[str, str]:
     return values
 
 
-def get_gemini_model(default: str = "gemini-3.1-flash-lite") -> str:
-    """Resolve active Gemini model from env or .env with safe non-retired default."""
+def get_ai_model(tier: str = "main") -> str:
+    """Resolve active Option A model ID for a logical tier from env/.env via central Config."""
+    from config.config import Config
+
+    return Config.get_model(tier)
+
+
+def get_gemini_model(default: str = "gemini-3.5-flash-lite") -> str:
+    """Resolve active Gemini model from env or .env with safe non-retired Option A migration."""
+    from config.config import Config
+
     dotenv_map = _load_dotenv_values_safe()
-    raw = (os.getenv("GEMINI_MODEL") or dotenv_map.get("GEMINI_MODEL") or default or "").strip()
-    if not raw or raw == "gemini-2.5-flash":
-        return default
-    return raw
+    raw = (
+        os.getenv("GEMINI_MODEL")
+        or os.getenv("AI_MODEL_FALLBACK_GEMINI")
+        or dotenv_map.get("GEMINI_MODEL")
+        or dotenv_map.get("AI_MODEL_FALLBACK_GEMINI")
+        or default
+        or ""
+    ).strip()
+    if not raw:
+        return Config.migrate_legacy_model(default)
+    return Config.migrate_legacy_model(raw)
 
 
 def _resolve_api_keys() -> Tuple[str, str]:
@@ -405,7 +421,7 @@ class ShortsCopywriter:
 }}"""
 
     def _call_gemini_rest(self, prompt: str, frame_bytes: List[bytes], model_name: str) -> str:
-        import requests
+        from config.config import Config
 
         parts: List[Dict[str, Any]] = []
         for raw in frame_bytes:
@@ -417,62 +433,24 @@ class ShortsCopywriter:
             })
         parts.append({"text": prompt})
 
-        resp = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-            headers={"x-goog-api-key": self.gemini_api_key},
-            json={
-                "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": {
-                    "temperature": 0.6,
-                    "maxOutputTokens": 2400,
-                    "responseMimeType": "application/json",
-                },
-            },
+        return Config.call_gemini_rest(
+            api_key=self.gemini_api_key,
+            model=model_name,
+            user_parts=parts,
+            temperature=0.6,
+            max_output_tokens=2400,
+            thinking_level="minimal",
+            response_mime_type="application/json",
             timeout=45,
         )
-        if not resp.ok:
-            raise RuntimeError(f"Gemini REST HTTP {resp.status_code}: {resp.text[:200]}")
-        cands = resp.json().get("candidates") or []
-        if not cands:
-            raise RuntimeError("Gemini REST returned no candidates.")
-        res_parts = ((cands[0].get("content") or {}).get("parts") or [])
-        non_thought = [
-            str(p.get("text") or "")
-            for p in res_parts
-            if isinstance(p, dict) and not p.get("thought") and p.get("text")
-        ]
-        all_txt = [str(p.get("text") or "") for p in res_parts if isinstance(p, dict) and p.get("text")]
-        return "".join(non_thought or all_txt).strip()
 
     def _call_gemini(self, prompt: str, frame_bytes: List[bytes]) -> str:
         model_name = get_gemini_model()
-        try:
-            import google.generativeai as genai
-
-            genai.configure(api_key=self.gemini_api_key)
-            model = genai.GenerativeModel(model_name)
-
-            contents: List[Any] = [prompt]
-            for raw in frame_bytes:
-                img = Image.open(io.BytesIO(raw))
-                img.load()
-                contents.append(img)
-
-            response = model.generate_content(
-                contents,
-                generation_config={"temperature": 0.6, "max_output_tokens": 2400},
-                request_options={"timeout": 45},
-            )
-            txt = (getattr(response, "text", "") or "").strip()
-            if txt:
-                return txt
-        except Exception as grpc_err:
-            print(f"[Step 2] [ShortsCopywriter] Gemini SDK 호출 실패 -> REST 폴백 시도: {grpc_err}")
-
         return self._call_gemini_rest(prompt, frame_bytes, model_name)
 
     def _call_openai(self, prompt: str, frame_bytes: List[bytes]) -> str:
         from openai import OpenAI
+        from config.config import Config
 
         client = OpenAI(api_key=self.openai_api_key, timeout=45.0)
         user_content: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
@@ -483,16 +461,19 @@ class ShortsCopywriter:
                 "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"},
             })
 
-        resp = client.chat.completions.create(
-            model="gpt-4o-mini",
+        return Config.call_openai_chat_sdk(
+            client=client,
+            model=get_ai_model("main"),
             messages=[
                 {"role": "system", "content": "Always reply with valid JSON only."},
                 {"role": "user", "content": user_content},
             ],
-            temperature=0.6,
             max_tokens=2400,
+            temperature=0.6,
+            reasoning_effort="low",
+            response_format={"type": "json_object"},
+            prompt_cache_key="lion_shorts_copy",
         )
-        return (resp.choices[0].message.content or "").strip()
 
     def parse_response_json(
         self,
@@ -542,18 +523,7 @@ class ShortsCopywriter:
             next_episode_hint=next_episode_hint,
         )
 
-        if self.gemini_api_key:
-            try:
-                print(f"[Step 1] [ShortsCopywriter] Gemini 비전 카피 생성 시도 (이미지 {len(frame_bytes)}장, 테마 {theme}) (상태: 시도)")
-                raw = self._call_gemini(prompt, frame_bytes)
-                result = self.parse_response_json(
-                    raw, scene_count=count, memo=memo, dojang_name=dojang_name, theme=theme
-                )
-                print("[Step 2] [ShortsCopywriter] Gemini 카피 생성 완료 (상태: 성공)")
-                return result
-            except Exception as gem_err:
-                print(f"[Step 2] [ShortsCopywriter] Gemini 카피 생성 실패, 폴백 확인: {gem_err} (상태: 실패)")
-
+        # Option A: OpenAI gpt-6-luna primary (non-training + low cost), Gemini 3.5 Flash-Lite fallback
         if self.openai_api_key:
             try:
                 print(f"[Step 1] [ShortsCopywriter] OpenAI 비전 카피 생성 시도 (이미지 {len(frame_bytes)}장, 테마 {theme}) (상태: 시도)")
@@ -564,7 +534,19 @@ class ShortsCopywriter:
                 print("[Step 2] [ShortsCopywriter] OpenAI 카피 생성 완료 (상태: 성공)")
                 return result
             except Exception as oai_err:
-                print(f"[Step 2] [ShortsCopywriter] OpenAI 카피 생성 실패, 오프라인 기본값 사용: {oai_err} (상태: 실패)")
+                print(f"[Step 2] [ShortsCopywriter] OpenAI 카피 생성 실패, Gemini 폴백 확인: {oai_err} (상태: 실패)")
+
+        if self.gemini_api_key:
+            try:
+                print(f"[Step 1] [ShortsCopywriter] Gemini 비전 카피 생성 시도 (이미지 {len(frame_bytes)}장, 테마 {theme}) (상태: 시도)")
+                raw = self._call_gemini(prompt, frame_bytes)
+                result = self.parse_response_json(
+                    raw, scene_count=count, memo=memo, dojang_name=dojang_name, theme=theme
+                )
+                print("[Step 2] [ShortsCopywriter] Gemini 카피 생성 완료 (상태: 성공)")
+                return result
+            except Exception as gem_err:
+                print(f"[Step 2] [ShortsCopywriter] Gemini 카피 생성 실패, 오프라인 기본값 사용: {gem_err} (상태: 실패)")
 
         print("[Step 2] [ShortsCopywriter] 오프라인 기본 자막 생성 사용 (상태: 성공)")
         return _build_fallback_copy(scene_count=count, memo=memo, dojang_name=dojang_name, theme=theme)

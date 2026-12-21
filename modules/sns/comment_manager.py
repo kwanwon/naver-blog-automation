@@ -348,8 +348,9 @@ def _classify_with_gemini(
     recent_replies: Optional[Sequence[str]] = None,
     hint_priority: str = "",
 ) -> Optional[Dict[str, Any]]:
+    from config.config import Config
+
     model_name = get_gemini_model()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
     prompt = _build_comment_ai_prompt(
         text,
         author,
@@ -359,22 +360,16 @@ def _classify_with_gemini(
         hint_priority=hint_priority,
     )
     try:
-        resp = requests.post(
-            url,
-            headers={"x-goog-api-key": gemini_key},
-            json={
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0.65, "maxOutputTokens": 400, "responseMimeType": "application/json"},
-            },
+        raw = Config.call_gemini_rest(
+            api_key=gemini_key,
+            model=model_name,
+            user_parts=[{"text": prompt}],
+            temperature=0.65,
+            max_output_tokens=400,
+            thinking_level="minimal",
+            response_mime_type="application/json",
             timeout=15,
         )
-        if not resp.ok:
-            return None
-        candidates = resp.json().get("candidates") or []
-        if not candidates:
-            return None
-        cand = (candidates[0].get("content") or {}).get("parts") or []
-        raw = str((cand[0] if cand else {}).get("text") or "").strip()
         return _parse_ai_triage_json(raw)
     except Exception:
         return None
@@ -389,6 +384,9 @@ def _classify_with_openai(
     recent_replies: Optional[Sequence[str]] = None,
     hint_priority: str = "",
 ) -> Optional[Dict[str, Any]]:
+    from config.config import Config
+    from modules.sns.sns_copywriter import get_ai_model
+
     prompt = _build_comment_ai_prompt(
         text,
         author,
@@ -398,24 +396,17 @@ def _classify_with_openai(
         hint_priority=hint_priority,
     )
     try:
-        resp = requests.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"},
-            json={
-                "model": "gpt-4o-mini",
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.65,
-                "max_tokens": 300,
-                "response_format": {"type": "json_object"},
-            },
+        raw = Config.call_openai_chat_rest(
+            api_key=openai_key,
+            model=get_ai_model("fast"),
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=300,
+            temperature=0.65,
+            reasoning_effort="none",
+            response_format={"type": "json_object"},
+            prompt_cache_key="lion_comment_triage",
             timeout=15,
         )
-        if not resp.ok:
-            return None
-        choices = resp.json().get("choices") or []
-        if not choices:
-            return None
-        raw = str(((choices[0].get("message") or {}).get("content")) or "").strip()
         return _parse_ai_triage_json(raw)
     except Exception:
         return None
@@ -457,27 +448,27 @@ def classify_comment(
 
     has_red_kw = any(kw in clean for kw in RED_KEYWORDS)
 
-    # 2. AI pass (Gemini primary, OpenAI fallback) for BOTH green & red so every reply is tailored
+    # 2. AI pass (Option A: OpenAI gpt-6-luna fast primary, Gemini 3.5 Flash-Lite fallback)
     if use_ai:
         gem_key, openai_key = _resolve_api_keys()
         hint_prio = "red" if has_red_kw else ""
         ai_res: Optional[Dict[str, Any]] = None
-        if gem_key:
-            ai_res = _classify_with_gemini(
-                clean,
-                author,
-                platform,
-                gem_key,
-                video_title=video_title,
-                recent_replies=recent_replies,
-                hint_priority=hint_prio,
-            )
-        if ai_res is None and openai_key:
+        if openai_key:
             ai_res = _classify_with_openai(
                 clean,
                 author,
                 platform,
                 openai_key,
+                video_title=video_title,
+                recent_replies=recent_replies,
+                hint_priority=hint_prio,
+            )
+        if ai_res is None and gem_key:
+            ai_res = _classify_with_gemini(
+                clean,
+                author,
+                platform,
+                gem_key,
                 video_title=video_title,
                 recent_replies=recent_replies,
                 hint_priority=hint_prio,

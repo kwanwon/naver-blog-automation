@@ -391,8 +391,14 @@ def _generate_training_pool(ai_handler, month: int, gym_profile: dict, age_categ
   "금": [ ... ]
 }}
 """
-    # 사용자가 체크한 모델 목록 가져오기 (없으면 기본값)
-    models_to_use = ai_handler.selected_models if hasattr(ai_handler, 'selected_models') and ai_handler.selected_models else ["gpt-4o-mini"]
+    # Option A: structured monthly JSON prefers high tier (gpt-6.1-terra -> main -> gemini-helium)
+    from config.config import Config
+    models_to_use = [Config.get_model("high"), Config.get_model("main"), Config.get_model("high_fallback")]
+    if hasattr(ai_handler, 'selected_models') and ai_handler.selected_models:
+        for m in ai_handler.selected_models:
+            m_mig = Config.migrate_legacy_model(m)
+            if m_mig not in models_to_use:
+                models_to_use.append(m_mig)
     
     # 선택된 모델들을 순회하며 재시도 (최대 모델 수 x 3회 반복)
     max_attempts = len(models_to_use) * 3

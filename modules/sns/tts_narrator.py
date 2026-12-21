@@ -59,37 +59,37 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
     },
     "gemini_story": {
         "engine": "gemini",
-        "model": "gemini-3.8-flash-tts",
-        "fallback_models": ["gemini-3.1-flash-tts-preview"],
+        "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
+        "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
         "voice": "Puck",
         "tempo": 1.08,
         "speech_style": "energetic, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, lively pitch variation, never flat or robotic",
         "fallback": "hyunsu_bright",
-        "label": "⚡ 활기찬 쇼츠 크리에이터 (Gemini 3.8 · 선택/약 20원)",
+        "label": "⚡ 활기찬 쇼츠 크리에이터 (Gemini 3.8 Lite · 선택/약 12원)",
     },
     "gemini_news": {
         "engine": "gemini",
-        "model": "gemini-3.8-flash-tts",
-        "fallback_models": ["gemini-3.1-flash-tts-preview"],
+        "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
+        "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
         "voice": "Charon",
         "tempo": 1.10,
         "speech_style": "sharp, urgent, fast-paced investigative news YouTuber voice with crisp punchy emphasis",
         "fallback": "hyunsu_news",
-        "label": "🔥 뉴스·탐사 초실사 성우 (Gemini 3.8 · 선택/약 20원)",
+        "label": "🔥 뉴스·탐사 초실사 성우 (Gemini 3.8 Lite · 선택/약 12원)",
     },
     "gemini_bright_f": {
         "engine": "gemini",
-        "model": "gemini-3.8-flash-tts",
-        "fallback_models": ["gemini-3.1-flash-tts-preview"],
+        "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
+        "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
         "voice": "Kore",
         "tempo": 1.08,
         "speech_style": "bright, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, crisp conversational rhythm, never flat or robotic",
         "fallback": "female_bright",
-        "label": "✨ 밝고 통통 튀는 여성 성우 (Gemini 3.8 · 선택/약 20원)",
+        "label": "✨ 밝고 통통 튀는 여성 성우 (Gemini 3.8 Lite · 선택/약 12원)",
     },
     "openai_news": {
         "engine": "openai",
-        "model": "gpt-4o-mini-tts",
+        "model": os.getenv("OPENAI_TTS_MODEL", ""),
         "voice": "onyx",
         "speed": 1.18,
         "instructions": (
@@ -98,11 +98,11 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
             "and energetic forward momentum. Never sound robotic or slow."
         ),
         "fallback": "gemini_news",
-        "label": "🎙️ OpenAI 뉴스 성우 (크레딧 충전 시 · 자동 폴백)",
+        "label": "🎙️ 뉴스 성우 (자동 전환 → Gemini 3.8 Lite / 무료)",
     },
     "openai_story": {
         "engine": "openai",
-        "model": "gpt-4o-mini-tts",
+        "model": os.getenv("OPENAI_TTS_MODEL", ""),
         "voice": "coral",
         "speed": 1.16,
         "instructions": (
@@ -111,7 +111,7 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
             "upbeat energy, zero stiff announcer tone."
         ),
         "fallback": "gemini_bright_f",
-        "label": "🎙️ OpenAI 대화체 성우 (크레딧 충전 시 · 자동 폴백)",
+        "label": "🎙️ 대화체 성우 (자동 전환 → Gemini 3.8 Lite / 무료)",
     },
     "none": {
         "engine": "none",
@@ -390,7 +390,7 @@ def _gemini_tts_save(text: str, out_mp3: str, profile: Dict[str, Any]) -> None:
     if not gemini_key:
         raise RuntimeError("Gemini API key is not configured.")
 
-    primary_model = str(profile.get("model") or "gemini-3.8-flash-tts")
+    primary_model = str(profile.get("model") or os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"))
     candidate_models = [primary_model]
     for fb_m in profile.get("fallback_models") or []:
         m_str = str(fb_m or "").strip()
@@ -549,17 +549,21 @@ def _gemini_tts_save(text: str, out_mp3: str, profile: Dict[str, Any]) -> None:
 
 
 def _openai_tts_save(text: str, out_mp3: str, profile: Dict[str, Any]) -> None:
-    """Optional OpenAI gpt-4o-mini-tts save when credits are available."""
+    """Optional OpenAI TTS save; auto-falls back when OPENAI_TTS_MODEL is unset or retired (2027-01-06)."""
     from openai import OpenAI
 
     from modules.sns.sns_copywriter import _resolve_api_keys
+
+    model = str(os.getenv("OPENAI_TTS_MODEL") or profile.get("model") or "").strip()
+    retired_tts = {"", "tts-1", "tts-1-hd", "gpt-4o-mini-tts", "gpt-4o-mini-tts-2025-12-15"}
+    if model.lower() in retired_tts:
+        raise RuntimeError("OpenAI legacy TTS endpoints (tts-1 / gpt-4o-mini-tts) are deprecated; falling back.")
 
     _, openai_key = _resolve_api_keys()
     if not openai_key:
         raise RuntimeError("OpenAI API key is not configured.")
 
     client = OpenAI(api_key=openai_key, timeout=30.0)
-    model = str(profile.get("model") or "gpt-4o-mini-tts")
     voice = str(profile.get("voice") or "onyx")
     speed = float(profile.get("speed") or 1.15)
     instructions = str(profile.get("instructions") or "").strip()

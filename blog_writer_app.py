@@ -3263,7 +3263,7 @@ class BlogWriterApp:
                         # 로그 기록
                         self.add_model_usage_log(
                             topic=topic,
-                            model=result.get('model', 'gpt-4o-mini'),
+                            model=result.get('model', Config.get_model('main')),
                             status="성공" if (reservation_success and publish_success) else "실패",
                             reason=f"블로그 예약({res_time})",
                             target="네이버 블로그",
@@ -3375,7 +3375,7 @@ class BlogWriterApp:
 
                         self.add_model_usage_log(
                             topic=topic,
-                            model=result.get('model', 'gpt-4o-mini'),
+                            model=result.get('model', Config.get_model('main')),
                             status="성공" if success else "실패",
                             reason=f"블로그 예약({reservation_time})",
                             target="네이버 블로그",
@@ -3626,7 +3626,7 @@ class BlogWriterApp:
                 duration = time.time() - start_time
                 self.add_model_usage_log(
                     topic=topic,
-                    model=result.get('model', 'gpt-4o-mini'),
+                    model=result.get('model', Config.get_model('main')),
                     status="성공" if success else "실패",
                     reason="밴드 자동 업로드" if success else ("밴드 예약 설정 실패" if reservation_time else "밴드 업로드 실패"),
                     target="네이버 밴드",
@@ -3692,7 +3692,7 @@ class BlogWriterApp:
                 duration = time.time() - start_time
                 self.add_model_usage_log(
                     topic=topic,
-                    model=result.get('model', 'gpt-4o-mini'),
+                    model=result.get('model', Config.get_model('main')),
                     status="성공" if success else "실패",
                     reason="카페 자동 업로드" if success else "카페 업로드 실패",
                     target="네이버 카페",
@@ -7906,7 +7906,10 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                         env_map['OPENAI_API_KEY'] = api_key_field.value.strip()
                     if gemini_api_key_field.value:
                         env_map['GEMINI_API_KEY'] = gemini_api_key_field.value.strip()
-                    env_map.setdefault('GEMINI_MODEL', 'gemini-3.1-flash-lite')
+                    env_map.setdefault('GEMINI_MODEL', Config.get_model('fallback_gemini'))
+                    env_map.setdefault('AI_MODEL_MAIN', Config.get_model('main'))
+                    env_map.setdefault('AI_MODEL_FAST', Config.get_model('fast'))
+                    env_map.setdefault('AI_MODEL_HIGH', Config.get_model('high'))
                     with open(env_file_path, 'w', encoding='utf-8') as f:
                         for k_env, v_env in env_map.items():
                             f.write(f"{k_env}={v_env}\n")
@@ -7977,19 +7980,13 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                         idle_instructions.value = settings.get('idle_instructions', '')
                         promotional_ratio.value = str(settings.get('promotional_ratio', '3'))
                         informational_ratio.value = settings.get('informational_ratio', '7')
-                        # 모델 선택 복원 (Windows / Mac 구버전 제미나이 모델 자동 마이그레이션)
+                        # 모델 선택 복원 (Windows / Mac 구버전 모델 자동 마이그레이션 · Option A)
                         raw_selected = settings.get('selected_models', [])
-                        legacy_gemini = {
-                            "gemini-2.0-flash", "gemini-2.0-flash-lite",
-                            "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"
-                        }
-                        selected_models = []
-                        for m in raw_selected:
-                            m_mapped = "gemini-3.1-flash-lite" if m in legacy_gemini else m
-                            if m_mapped not in selected_models:
-                                selected_models.append(m_mapped)
-                        if not any("gemini" in m.lower() for m in selected_models):
-                            selected_models.insert(0, "gemini-3.1-flash-lite")
+                        selected_models = Config.resolve_selected_models(
+                            raw_selected,
+                            has_openai=bool(settings.get('api_key') or Config.GPT_API_KEY),
+                            has_gemini=bool(settings.get('gemini_api_key') or Config.GEMINI_API_KEY),
+                        )
                         for mid, cb in model_checkboxes.items():
                             cb.value = mid in selected_models
                         gemini_api_key_field.value = settings.get('gemini_api_key', '')
@@ -11275,7 +11272,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 duration = time.time() - start_time
                 self.add_model_usage_log(
                     topic=selected_topic,
-                    model=result.get('model', 'gpt-4o-mini'),
+                    model=result.get('model', Config.get_model('main')),
                     status="성공",
                     target=f"밴드({time_type_labels.get(selected_time_type, '오후형')})",
                     duration_sec=duration
@@ -12415,7 +12412,7 @@ Outro (Actionable Tip): 오늘 밤 아이에게 해줄 수 있는 작은 격려�
                 duration = time.time() - start_time
                 self.add_model_usage_log(
                     topic=selected_topic,
-                    model=result.get('model', 'gpt-4o-mini'),
+                    model=result.get('model', Config.get_model('main')),
                     status="성공",
                     target="카페",
                     duration_sec=duration

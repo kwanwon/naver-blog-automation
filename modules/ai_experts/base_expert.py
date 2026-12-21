@@ -190,44 +190,26 @@ class BaseAIExpert:
         # 1. 설정 동기화
         self.settings = self._load_settings()
         
-        # 2. 모델 목록 동기화 및 자동 마이그레이션 (Windows / Mac 구버전 설정 완벽 대응)
+        # 2. 모델 목록 동기화 및 자동 마이그레이션 (Option A 중앙 라우터)
         original_models = self.settings.get('selected_models', [])
-        migrated_models = []
-        legacy_gemini_models = {
-            "gemini-2.0-flash", "gemini-2.0-flash-lite",
-            "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro",
-            "models/gemini-2.0-flash", "models/gemini-2.0-flash-lite"
-        }
-        for m in original_models:
-            if m in legacy_gemini_models:
-                m = "gemini-3.1-flash-lite"
-            if m not in migrated_models:
-                migrated_models.append(m)
-
-        # Google 3.1 모델을 최우선(1순위)으로 배치하고, 문제 시 GPT로 폴백되도록 정렬
-        gemini_list = [m for m in migrated_models if "gemini" in m.lower()]
-        openai_list = [m for m in migrated_models if "gemini" not in m.lower()]
-        if not gemini_list:
-            gemini_list = [Config.GEMINI_MODEL]
-        if not openai_list:
-            openai_list = ["gpt-4o-mini"]
-        ordered_models = gemini_list + openai_list
-
         self.selected_models = []
+        ordered_models = Config.resolve_selected_models(
+            original_models,
+            has_openai=bool(self.api_key),
+            has_gemini=bool(self.settings.get('gemini_api_key', '') or Config.GEMINI_API_KEY),
+        )
         for m in ordered_models:
-            if m in Config.AI_MODELS:
-                self.selected_models.append(m)
-            else:
+            if m not in Config.AI_MODELS:
                 inferred_provider = "gemini" if "gemini" in m.lower() else "openai"
                 Config.AI_MODELS[m] = {
                     "provider": inferred_provider,
                     "name": m,
                     "manual_add": True
                 }
-                self.selected_models.append(m)
-                
+            self.selected_models.append(m)
+
         if not self.selected_models:
-            self.selected_models = [Config.GEMINI_MODEL, "gpt-4o-mini"]
+            self.selected_models = [Config.get_model("main"), Config.get_model("fallback_gemini")]
             
         # 3. 인덱스 및 키 동기화 (항상 0번 인덱스인 Google 3.1부터 최우선 시도)
         self.current_model_index = 0
@@ -300,26 +282,14 @@ class BaseAIExpert:
                     raw_loaded = json.load(f)
                     loaded_settings = deobfuscate_dict_fields(raw_loaded)
                 
-                # Windows / Mac 구버전 selected_models 자동 마이그레이션 및 1순위 정렬
+                # Windows / Mac 구버전 selected_models 자동 마이그레이션 및 Option A 1순위 정렬
                 raw_models = loaded_settings.get('selected_models', [])
                 if raw_models:
-                    legacy_set = {
-                        "gemini-2.0-flash", "gemini-2.0-flash-lite",
-                        "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro",
-                        "models/gemini-2.0-flash", "models/gemini-2.0-flash-lite"
-                    }
-                    cleaned = []
-                    for m in raw_models:
-                        m_new = "gemini-3.1-flash-lite" if m in legacy_set else m
-                        if m_new not in cleaned:
-                            cleaned.append(m_new)
-                    g_models = [m for m in cleaned if "gemini" in m.lower()]
-                    o_models = [m for m in cleaned if "gemini" not in m.lower()]
-                    if not g_models:
-                        g_models = ["gemini-3.1-flash-lite"]
-                    if not o_models:
-                        o_models = ["gpt-4o-mini"]
-                    final_models = g_models + o_models
+                    final_models = Config.resolve_selected_models(
+                        raw_models,
+                        has_openai=bool(loaded_settings.get('api_key') or Config.GPT_API_KEY),
+                        has_gemini=bool(loaded_settings.get('gemini_api_key') or Config.GEMINI_API_KEY),
+                    )
                     if final_models != raw_models:
                         loaded_settings['selected_models'] = final_models
                         raw_loaded['selected_models'] = final_models
@@ -1135,6 +1105,31 @@ class BaseAIExpert:
 
         return result
 
+    def _call_openai_chat(
+        self,
+        model_name: str,
+        system_message: str,
+        user_prompt: str,
+        max_tokens: int = 3200,
+        temperature: float = 0.7,
+        reasoning_effort: str = "low",
+        cache_key: str = "",
+    ) -> str:
+        """Unified OpenAI Chat call supporting GPT-6 reasoning effort & prompt cache keys."""
+        eff_model = Config.migrate_legacy_model(model_name)
+        return Config.call_openai_chat_sdk(
+            client=self.openai_client,
+            model=eff_model,
+            messages=[
+                {"role": "system", "content": system_message},
+                {"role": "user", "content": user_prompt},
+            ],
+            max_tokens=max_tokens,
+            temperature=temperature,
+            reasoning_effort=reasoning_effort,
+            prompt_cache_key=cache_key,
+        )
+
     def _generate_with_gemini(
         self,
         model_name: str,
@@ -1142,40 +1137,44 @@ class BaseAIExpert:
         user_prompt: str,
         api_key: str = None,
         include_date_instruction: bool = True,
+        thinking_level: str = "minimal",
     ) -> str:
         target_api_key = api_key if api_key else self.gemini_api_key
         if not target_api_key:
             raise ValueError("Gemini API 키가 설정되지 않았습니다.")
-            
-        # 🟢 [모델 버전 긴급 패치] 구버전 및 종료된 gemini 모델을 gemini-3.1-flash-lite로 강제 치환
-        if model_name in ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "models/gemini-2.0-flash", "models/gemini-2.0-flash-lite"]:
-            model_name = "gemini-3.1-flash-lite"
-        
+
+        # Auto-migrate retired/shutting-down Gemini models via central router
+        model_name = Config.migrate_legacy_model(model_name)
+
+        # Keep system_instruction stable for implicit prompt caching; place date in user_prompt
         if include_date_instruction:
             current_date_str = datetime.now().strftime("%Y년 %m월 %d일")
-            date_instruction = f"\n\n[System: 시점 고정]\n오늘은 {current_date_str}입니다. 글의 시점은 반드시 오늘({current_date_str})을 기준으로 작성되어야 합니다."
-            full_system = f"{system_message}{date_instruction}" if system_message else date_instruction
-        else:
-            full_system = system_message or ""
-        prompt_text = f"{full_system}\n\n{user_prompt}" if full_system else user_prompt
-
-        # 1. Google Generative AI 네이티브 SDK 호출 시도
-        try:
-            import google.generativeai as genai
-            genai.configure(api_key=target_api_key)
-            model = genai.GenerativeModel(model_name)
-            response = model.generate_content(
-                prompt_text,
-                generation_config={"temperature": 0.7, "max_output_tokens": 8192, "top_p": 0.9},
-                request_options={"timeout": 60}
+            date_instruction = (
+                f"[System: 시점 고정]\n오늘은 {current_date_str}입니다. "
+                f"글의 시점은 반드시 오늘({current_date_str})을 기준으로 작성되어야 합니다.\n\n"
             )
-            content = self._extract_gemini_text(response)
+            eff_user_prompt = f"{date_instruction}{user_prompt}"
+        else:
+            eff_user_prompt = user_prompt
+
+        # 1. Gemini v1beta REST (replaces EOL google-generativeai SDK, supports thinkingLevel & thought filtering)
+        try:
+            content = Config.call_gemini_rest(
+                api_key=target_api_key,
+                model=model_name,
+                user_parts=[{"text": eff_user_prompt}],
+                system_instruction=system_message or "",
+                temperature=0.7,
+                max_output_tokens=8192,
+                thinking_level=thinking_level,
+                timeout=60,
+            )
             if content and content.strip():
                 return content.strip()
-        except Exception as native_err:
-            logger.warning(f"⚠️ [BaseAIExpert] Gemini 네이티브 SDK 호출 실패, OpenAI 호환 엔드포인트 폴백 시도: {native_err}")
+        except Exception as rest_err:
+            logger.warning(f"⚠️ [BaseAIExpert] Gemini REST 호출 실패, OpenAI 호환 엔드포인트 폴백 시도: {rest_err}")
 
-        # 2. OpenAI SDK 호환 Google AI Studio 엔드포인트 폴백 호출 (https://generativelanguage.googleapis.com/v1beta/openai/)
+        # 2. OpenAI SDK 호환 Google AI Studio 엔드포인트 폴백 호출
         try:
             if OpenAI:
                 client = OpenAI(
@@ -1183,17 +1182,17 @@ class BaseAIExpert:
                     base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
                     timeout=60.0
                 )
-                resp = client.chat.completions.create(
+                return Config.call_openai_chat_sdk(
+                    client=client,
                     model=model_name,
                     messages=[
-                        {"role": "system", "content": full_system},
-                        {"role": "user", "content": user_prompt}
+                        {"role": "system", "content": system_message or ""},
+                        {"role": "user", "content": eff_user_prompt},
                     ],
+                    max_tokens=4000,
                     temperature=0.7,
-                    max_tokens=4000
+                    reasoning_effort="none",
                 )
-                if resp.choices and resp.choices[0].message and resp.choices[0].message.content:
-                    return resp.choices[0].message.content.strip()
         except Exception as openai_compat_err:
             logger.error(f"❌ [BaseAIExpert] Gemini OpenAI 호환 엔드포인트 호출도 실패: {openai_compat_err}")
             raise openai_compat_err

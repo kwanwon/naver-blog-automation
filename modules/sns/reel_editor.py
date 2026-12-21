@@ -1041,10 +1041,13 @@ def direct_reel_video_with_gemini(
             ],
         }
 
-        cfg_model = get_gemini_model()
-        model_chain = ["gemini-2.5-flash"]
-        if cfg_model and cfg_model != "gemini-2.5-flash":
-            model_chain.append(cfg_model)
+        from modules.sns.sns_copywriter import get_ai_model
+
+        primary_vid_model = get_ai_model("video")
+        fallback_vid_model = get_ai_model("high_fallback")
+        model_chain = [primary_vid_model]
+        if fallback_vid_model and fallback_vid_model != primary_vid_model:
+            model_chain.append(fallback_vid_model)
 
         parsed: Optional[Dict[str, Any]] = None
         used_model = ""
@@ -1069,6 +1072,7 @@ def direct_reel_video_with_gemini(
                             "mediaResolution": "MEDIA_RESOLUTION_LOW",
                             "responseMimeType": "application/json",
                             "responseSchema": response_schema,
+                            "thinkingConfig": {"thinkingLevel": "low"},
                         },
                     },
                     timeout=120,
@@ -1080,7 +1084,13 @@ def direct_reel_video_with_gemini(
                 if not cands:
                     continue
                 txt_parts = (cands[0].get("content") or {}).get("parts") or []
-                raw_json = str((txt_parts[0] if txt_parts else {}).get("text") or "").strip()
+                non_thought = [
+                    str(p.get("text") or "")
+                    for p in txt_parts
+                    if isinstance(p, dict) and not p.get("thought") and p.get("text")
+                ]
+                all_txt = [str(p.get("text") or "") for p in txt_parts if isinstance(p, dict) and p.get("text")]
+                raw_json = "\n".join(non_thought or all_txt).strip()
                 cand_parsed = json.loads(_strip_json_fences(raw_json))
                 if isinstance(cand_parsed, dict) and isinstance(cand_parsed.get("highlights"), list):
                     parsed = cand_parsed
@@ -1286,8 +1296,8 @@ def select_action_timestamps_with_vision(
     """Use Gemini Vision on timestamped contact sheets to pick REAL action moments and reject resting/idle frames."""
     if not use_ai:
         return None
-    api_key, _ = _resolve_api_keys()
-    if not api_key:
+    api_key, openai_key = _resolve_api_keys()
+    if not api_key and not openai_key:
         return None
 
     info = probe_media(video_path)
@@ -1354,29 +1364,56 @@ def select_action_timestamps_with_vision(
     parts.append({"text": prompt})
 
     try:
-        model_name = get_gemini_model()
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        resp = requests.post(
-            url,
-            headers={"x-goog-api-key": api_key},
-            json={
-                "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": {
-                    "temperature": 0.1,
-                    "responseMimeType": "application/json",
-                    "responseSchema": response_schema,
-                },
-            },
-            timeout=45,
-        )
-        if not resp.ok:
-            print(f"[Step 2] [ReelEditor] 비전 타임라인 감독 HTTP {resp.status_code} (로컬 폴백)")
+        from config.config import Config
+        from modules.sns.sns_copywriter import get_ai_model
+
+        raw_json = ""
+        if openai_key:
+            try:
+                content_parts: List[Dict[str, Any]] = [
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(s).decode('ascii')}", "detail": "low"}}
+                    for s in sheets
+                ]
+                content_parts.append({"type": "text", "text": prompt})
+                raw_json = Config.call_openai_chat_rest(
+                    api_key=openai_key,
+                    model=get_ai_model("main"),
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "Return ONLY a valid JSON object with exact keys: "
+                                "preset ('action_match'|'kids_play'|'growth_warm'), "
+                                "action_tile_ids (list of int tile IDs), "
+                                "climax_tile_id (int), finish_tile_id (int), scene_summary (Korean string)."
+                            ),
+                        },
+                        {"role": "user", "content": content_parts},
+                    ],
+                    max_tokens=1000,
+                    temperature=0.1,
+                    reasoning_effort="low",
+                    response_format={"type": "json_object"},
+                    prompt_cache_key="lion_reel_director",
+                    timeout=45,
+                )
+            except Exception as oai_err:
+                print(f"[Step 2] [ReelEditor] OpenAI 비전 타임라인 감독 실패(Gemini 폴백): {oai_err}")
+
+        if not raw_json and api_key:
+            raw_json = Config.call_gemini_rest(
+                api_key=api_key,
+                model=get_gemini_model(),
+                user_parts=parts,
+                temperature=0.1,
+                max_output_tokens=2048,
+                thinking_level="minimal",
+                response_mime_type="application/json",
+                response_schema=response_schema,
+                timeout=45,
+            )
+        if not raw_json:
             return None
-        cands = resp.json().get("candidates") or []
-        if not cands:
-            return None
-        txt_parts = (cands[0].get("content") or {}).get("parts") or []
-        raw_json = str((txt_parts[0] if txt_parts else {}).get("text") or "").strip()
         parsed = json.loads(_strip_json_fences(raw_json))
         if not isinstance(parsed, dict):
             return None
@@ -2085,8 +2122,8 @@ def _analyze_reel_copy_with_vision(
 
     if not use_ai:
         return fallback
-    api_key, _ = _resolve_api_keys()
-    if not api_key:
+    api_key, openai_key = _resolve_api_keys()
+    if not api_key and not openai_key:
         return fallback
 
     frames = _extract_cut_preview_jpegs(cut_plan, max_images=6, max_dim=512) if use_vision else []
@@ -2181,28 +2218,56 @@ def _analyze_reel_copy_with_vision(
     parts.append({"text": prompt})
 
     try:
-        model_name = get_gemini_model()
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        resp = requests.post(
-            url,
-            headers={"x-goog-api-key": api_key},
-            json={
-                "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": {
-                    "temperature": 0.45,
-                    "responseMimeType": "application/json",
-                    "responseSchema": response_schema,
-                },
-            },
-            timeout=35,
-        )
-        if not resp.ok:
+        from config.config import Config
+        from modules.sns.sns_copywriter import get_ai_model
+
+        raw_json = ""
+        if openai_key:
+            try:
+                content_parts: List[Dict[str, Any]] = [
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(f).decode('ascii')}", "detail": "low"}}
+                    for f in frames
+                ]
+                content_parts.append({"type": "text", "text": prompt})
+                raw_json = Config.call_openai_chat_rest(
+                    api_key=openai_key,
+                    model=get_ai_model("main"),
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "Return ONLY a valid JSON object with exact keys: "
+                                "preset ('action_match'|'kids_play'|'growth_warm'), "
+                                "hook_text (string), scene_captions (list of strings), "
+                                "ending_text (string), title (string), caption (string), hashtags (list of strings)."
+                            ),
+                        },
+                        {"role": "user", "content": content_parts},
+                    ],
+                    max_tokens=1200,
+                    temperature=0.45,
+                    reasoning_effort="low",
+                    response_format={"type": "json_object"},
+                    prompt_cache_key="lion_reel_copy",
+                    timeout=35,
+                )
+            except Exception as oai_err:
+                print(f"[Step 2] [ReelEditor] OpenAI 릴스 카피 실패(Gemini 폴백): {oai_err}")
+
+        if not raw_json and api_key:
+            raw_json = Config.call_gemini_rest(
+                api_key=api_key,
+                model=get_gemini_model(),
+                user_parts=parts,
+                temperature=0.45,
+                max_output_tokens=2048,
+                thinking_level="minimal",
+                response_mime_type="application/json",
+                response_schema=response_schema,
+                timeout=35,
+            )
+        if not raw_json:
             return fallback
-        cands = resp.json().get("candidates") or []
-        if not cands:
-            return fallback
-        txt_parts = (cands[0].get("content") or {}).get("parts") or []
-        raw_json = str((txt_parts[0] if txt_parts else {}).get("text") or "").strip()
         parsed = json.loads(_strip_json_fences(raw_json))
         if not isinstance(parsed, dict):
             return fallback

@@ -128,29 +128,52 @@ def extract_text_from_file(file_path: str, openai_client) -> str:
     elif ext in ['png', 'jpg', 'jpeg']:
         print(f"🖼️ 이미지(Vision) 텍스트 추출 중: {file_path}")
         import base64
+        from config.config import Config
         try:
             with open(file_path, "rb") as image_file:
-                base64_image = base64.b64encode(image_file.read()).decode('utf-8')
-            
-            response = openai_client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": "이 이미지에 적힌 모든 행사, 일정, 수련 계획표 텍스트를 하나도 빠짐없이 정확하게 텍스트로 추출해주세요."},
+                raw_img = image_file.read()
+                base64_image = base64.b64encode(raw_img).decode('utf-8')
+            extracted_text = ""
+            if openai_client is not None:
+                try:
+                    extracted_text = Config.call_openai_chat_sdk(
+                        client=openai_client,
+                        model=Config.get_model("main"),
+                        messages=[
                             {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:image/{ext};base64,{base64_image}"
-                                }
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "이 이미지에 적힌 모든 행사, 일정, 수련 계획표 텍스트를 하나도 빠짐없이 정확하게 텍스트로 추출해주세요."},
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {"url": f"data:image/{ext};base64,{base64_image}"}
+                                    }
+                                ]
                             }
-                        ]
-                    }
-                ],
-                max_tokens=4000
-            )
-            extracted_text = response.choices[0].message.content
+                        ],
+                        max_tokens=4000,
+                        temperature=0.0,
+                        reasoning_effort="low",
+                        prompt_cache_key="lion_schedule_ocr",
+                    )
+                except Exception as oai_err:
+                    print(f"⚠️ OpenAI OCR 실패, Gemini 비전 폴백 시도: {oai_err}")
+            if not extracted_text:
+                g_key = Config.get_env_setting("GEMINI_API_KEY", "")
+                if g_key:
+                    mime = "image/png" if ext == "png" else "image/jpeg"
+                    extracted_text = Config.call_gemini_rest(
+                        api_key=g_key,
+                        model=Config.get_model("fallback_gemini"),
+                        user_parts=[
+                            {"inline_data": {"mime_type": mime, "data": base64_image}},
+                            {"text": "이 이미지에 적힌 모든 행사, 일정, 수련 계획표 텍스트를 하나도 빠짐없이 정확하게 텍스트로 추출해주세요."},
+                        ],
+                        temperature=0.0,
+                        max_output_tokens=4000,
+                        thinking_level="minimal",
+                        timeout=60,
+                    )
             print(f"✅ 이미지 텍스트 추출 완료 ({len(extracted_text)}자)")
             return extracted_text
         except Exception as e:
@@ -201,25 +224,30 @@ JSON 형식: [{{"date": "YYYY-MM-DD", "title": "내용1\\n내용2", "location": 
     user_message = f"다음 텍스트에서 모든 일정을 추출해 JSON으로 응답해줘:\n\n{raw_text[:6000]}"
 
     try:
+        from config.config import Config
+        high_models = [Config.get_model("high"), Config.get_model("high_fallback")]
         if ai_handler and hasattr(ai_handler, 'ask'):
-            # AIHandler 사용 (Gemini 등 지원)
+            # Option A: high-accuracy structured JSON tier (gpt-6.1-terra -> gemini-helium)
             raw_response = ai_handler.ask(
                 user_prompt=user_message,
                 system_prompt=system_prompt,
-                max_tokens=4000
+                max_tokens=4000,
+                selected_models=high_models,
             )
         elif openai_client:
-            # 기존 OpenAI 클라이언트 사용
-            response = openai_client.chat.completions.create(
-                model="gpt-4o",
+            raw_response = Config.call_openai_chat_sdk(
+                client=openai_client,
+                model=Config.get_model("high"),
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_message}
                 ],
+                max_tokens=4000,
                 temperature=0.0,
-                response_format={ "type": "json_object" } if mode == "annual" else None
+                reasoning_effort="medium",
+                response_format={"type": "json_object"} if mode == "annual" else None,
+                prompt_cache_key="lion_schedule_parse",
             )
-            raw_response = response.choices[0].message.content
         else:
             print("❌ [AI] 호출 가능한 AI 클라이언트가 없습니다.")
             return []

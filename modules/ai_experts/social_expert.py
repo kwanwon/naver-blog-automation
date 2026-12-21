@@ -52,18 +52,22 @@ class SocialExpert(BaseAIExpert):
             try:
                 provider = Config.AI_MODELS.get(model_name, {}).get("provider", "openai")
                 if provider == "openai":
-                    resp = self.openai_client.chat.completions.create(
-                        model=model_name,
-                        messages=[{"role": "system", "content": system_message}, {"role": "user", "content": base_prompt}],
-                        temperature=0.8, max_tokens=150
+                    content = self._call_openai_chat(
+                        model_name=model_name,
+                        system_message=system_message,
+                        user_prompt=base_prompt,
+                        max_tokens=220,
+                        temperature=0.8,
+                        reasoning_effort="none",
+                        cache_key="lion_social",
                     )
-                    content = resp.choices[0].message.content.strip()
                 elif provider == "gemini":
                     content = self._generate_with_gemini(
                         model_name,
                         system_message,
                         base_prompt,
                         include_date_instruction=False,
+                        thinking_level="minimal",
                     )
                 else: continue
 
@@ -93,32 +97,38 @@ class SocialExpert(BaseAIExpert):
         self._reload_all_settings()
         
         models_to_use = selected_models if selected_models else self.selected_models
-        if not models_to_use: models_to_use = [Config.GEMINI_MODEL, "gpt-4o-mini"]
+        if not models_to_use:
+            models_to_use = [Config.get_model("fast"), Config.get_model("fallback_gemini")]
         effective_system = f"{system_prompt}{ANTI_DATE_REPLY_RULE}"
             
         for step in range(len(models_to_use)):
             if self.stop_event.is_set():
                 return "중단됨"
             model_idx = (self.current_model_index + step) % len(models_to_use)
-            model_name = models_to_use[model_idx]
+            model_name = Config.migrate_legacy_model(models_to_use[model_idx])
             
             if not self._check_daily_limit(model_name): continue
 
             try:
-                provider = Config.AI_MODELS.get(model_name, {}).get("provider", "openai")
+                provider = Config.AI_MODELS.get(model_name, {}).get("provider", "gemini" if "gemini" in model_name.lower() else "openai")
+                effort = "medium" if model_name == Config.get_model("high") else ("none" if max_tokens <= 400 else "low")
                 if provider == "openai":
-                    resp = self.openai_client.chat.completions.create(
-                        model=model_name,
-                        messages=[{"role": "system", "content": effective_system}, {"role": "user", "content": user_text}],
-                        temperature=0.8, max_tokens=max_tokens
+                    content = self._call_openai_chat(
+                        model_name=model_name,
+                        system_message=effective_system,
+                        user_prompt=user_text,
+                        max_tokens=max_tokens,
+                        temperature=0.8,
+                        reasoning_effort=effort,
+                        cache_key="lion_reply",
                     )
-                    content = resp.choices[0].message.content.strip()
                 elif provider == "gemini":
                     content = self._generate_with_gemini(
                         model_name,
                         effective_system,
                         user_text,
                         include_date_instruction=False,
+                        thinking_level="medium" if effort == "medium" else "minimal",
                     )
                 else: continue
 

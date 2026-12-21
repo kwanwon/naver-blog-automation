@@ -565,8 +565,9 @@ def _ai_compress_scenes(
     target_sec: float = 40.0,
 ) -> Optional[List[Dict[str, str]]]:
     gemini_key = _load_gemini_key()
+    gemini_key_eff, openai_key_eff = _resolve_api_keys()
     ordered = storyboard.ordered_scenes()
-    if not gemini_key or not ordered:
+    if not ordered or (not gemini_key and not gemini_key_eff and not openai_key_eff):
         return None
 
     t_int = int(round(float(target_sec or 40.0)))
@@ -639,36 +640,46 @@ def _ai_compress_scenes(
 순수 JSON만 출력:
 {{"scenes": [{{"index": 0, "caption": "짧은 *자막*", "narration": "자연스러운 구어체 대본."}}]}}"""
 
-    model_name = get_gemini_model()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    from config.config import Config
+    from modules.sns.sns_copywriter import get_ai_model
+
+    raw = ""
+    if openai_key_eff:
+        try:
+            raw = Config.call_openai_chat_rest(
+                api_key=openai_key_eff,
+                model=get_ai_model("fast"),
+                messages=[
+                    {"role": "system", "content": "순수 JSON만 출력하세요."},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=2000,
+                temperature=0.55,
+                reasoning_effort="none",
+                response_format={"type": "json_object"},
+                prompt_cache_key="lion_shorts_compress",
+                timeout=30,
+            )
+        except Exception as oai_err:
+            print(f"[Step 2] [ShortsPipeline] OpenAI 대본 압축 실패(Gemini 폴백): {oai_err}")
+
+    if not raw and (gemini_key or gemini_key_eff):
+        model_name = get_gemini_model()
+        try:
+            raw = Config.call_gemini_rest(
+                api_key=gemini_key or gemini_key_eff,
+                model=model_name,
+                user_parts=[{"text": prompt}],
+                temperature=0.55,
+                max_output_tokens=2000,
+                thinking_level="minimal",
+                response_mime_type="application/json",
+                timeout=30,
+            )
+        except Exception as gem_err:
+            print(f"[Step 2] [ShortsPipeline] Gemini 대본 압축 오류: {gem_err}")
+
     try:
-        resp = requests.post(
-            url,
-            headers={"x-goog-api-key": gemini_key},
-            json={
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.55,
-                    "maxOutputTokens": 2000,
-                    "responseMimeType": "application/json",
-                },
-            },
-            timeout=30,
-        )
-        if not resp.ok:
-            print(f"[Step 2] [ShortsPipeline] AI 대본 압축 HTTP 오류({resp.status_code}): {str(resp.text or '')[:160]}")
-            return None
-        cands = resp.json().get("candidates") or []
-        if not cands:
-            return None
-        parts = (cands[0].get("content") or {}).get("parts") or []
-        non_thought_texts = [
-            str(p.get("text") or "")
-            for p in parts
-            if isinstance(p, dict) and not p.get("thought") and p.get("text")
-        ]
-        all_texts = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")]
-        raw = "\n".join(non_thought_texts or all_texts).strip()
         if not raw:
             return None
         parsed = json.loads(_strip_json_fences(raw))

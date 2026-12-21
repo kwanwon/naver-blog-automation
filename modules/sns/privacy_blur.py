@@ -399,18 +399,20 @@ def select_third_party_face_ids(
     faces: Sequence[Dict[str, Any]],
     api_key: str = "",
 ) -> Tuple[bool, List[int]]:
-    """Ask Gemini Vision ONLY which Set-of-Mark face IDs belong to non-Lion third parties."""
+    """Ask Vision AI ONLY which Set-of-Mark face IDs belong to non-Lion third parties (Option A privacy-first)."""
     if not faces:
         return False, []
-    key = (api_key or "").strip()
-    if not key:
-        key, _ = _resolve_api_keys()
-    if not key:
+    forced_gem_key = (api_key or "").strip()
+    gem_key, openai_key = _resolve_api_keys()
+    key = forced_gem_key or gem_key
+    if not key and not openai_key:
         return False, []
+
+    from config.config import Config
+    from modules.sns.sns_copywriter import get_ai_model
 
     b64 = _encode_annotated_som_jpeg(image_path, faces, max_side=1280)
     model_name = get_gemini_model()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
 
     valid_ids = {int(f["id"]) for f in faces}
     id_summary = ", ".join(f"#{f['id']}" for f in faces)
@@ -427,7 +429,8 @@ def select_third_party_face_ids(
         "  - Opposing athletes NOT wearing '라이온' on their dobok/pants (including 2nd/3rd place podium medalists NOT wearing '라이온')\n"
         "  - Identifiable spectators or bystanders at the public venue\n"
         "Rule 3 (PROTECT OUR LION ATHLETES): NEVER include the ID of an athlete wearing '라이온' on their dobok/pants "
-        "(such as the 1st-place center medalist on a podium clearly wearing '라이온')."
+        "(such as the 1st-place center medalist on a podium clearly wearing '라이온').\n"
+        'Reply strictly with JSON: {"is_public_event": true/false, "blur_ids": [1, 2]}'
     )
     response_schema = {
         "type": "OBJECT",
@@ -438,34 +441,50 @@ def select_third_party_face_ids(
         "required": ["is_public_event", "blur_ids"],
     }
 
-    resp = requests.post(
-        url,
-        headers={"x-goog-api-key": key},
-        json={
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [
-                        {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
-                        {"text": prompt},
-                    ],
-                }
+    raw_txt = ""
+    # Option A: OpenAI gpt-6-luna (non-training by default) primary when caller didn't force a Gemini-only key
+    if not forced_gem_key and openai_key:
+        try:
+            raw_txt = Config.call_openai_chat_rest(
+                api_key=openai_key,
+                model=get_ai_model("fast"),
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"}},
+                        ],
+                    }
+                ],
+                max_tokens=200,
+                temperature=0.0,
+                reasoning_effort="none",
+                response_format={"type": "json_object"},
+                prompt_cache_key="lion_privacy_blur",
+                timeout=30,
+            )
+        except Exception as oai_err:
+            print(f"[Warn] [PrivacyBlur] OpenAI 비전 판별 실패, Gemini 폴백 시도: {oai_err}")
+
+    if not raw_txt and key:
+        raw_txt = Config.call_gemini_rest(
+            api_key=key,
+            model=model_name,
+            user_parts=[
+                {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
+                {"text": prompt},
             ],
-            "generationConfig": {
-                "temperature": 0.0,
-                "responseMimeType": "application/json",
-                "responseSchema": response_schema,
-            },
-        },
-        timeout=30,
-    )
-    if not resp.ok:
-        raise RuntimeError(f"Gemini Vision HTTP {resp.status_code}: {resp.text[:200]}")
-    candidates = resp.json().get("candidates") or []
-    if not candidates:
-        raise RuntimeError("Gemini Vision returned empty/safety-blocked candidates")
-    cand = (candidates[0].get("content") or {}).get("parts") or []
-    raw_txt = str((cand[0] if cand else {}).get("text") or "").strip()
+            temperature=0.0,
+            max_output_tokens=400,
+            thinking_level="minimal",
+            response_mime_type="application/json",
+            response_schema=response_schema,
+            timeout=30,
+        )
+
+    if not raw_txt:
+        raise RuntimeError("Vision API returned empty response for privacy face selection")
     parsed = json.loads(_strip_json_fences(raw_txt))
     is_public = bool(parsed.get("is_public_event")) if isinstance(parsed, dict) else False
     if not is_public:
@@ -495,13 +514,12 @@ def detect_privacy_regions(
     if mode == "all_faces":
         return {"is_public_event_or_has_third_party": True, "regions": faces}
 
-    key = (api_key or "").strip()
-    if not key:
-        key, _ = _resolve_api_keys()
-    if not key:
+    forced_key = (api_key or "").strip()
+    gem_key, openai_key = _resolve_api_keys()
+    if not forced_key and not gem_key and not openai_key:
         return {"is_public_event_or_has_third_party": False, "regions": [], "skipped_reason": "no_api_key"}
 
-    is_public, blur_ids = select_third_party_face_ids(image_path, faces, api_key=key)
+    is_public, blur_ids = select_third_party_face_ids(image_path, faces, api_key=forced_key)
     id_set = set(blur_ids)
     chosen = [f for f in faces if int(f.get("id") or 0) in id_set]
     return {

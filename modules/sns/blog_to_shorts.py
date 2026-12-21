@@ -364,12 +364,11 @@ def _call_gemini_blog_parts(
     target_duration_sec: float = 40.0,
     recent_ctas: Optional[Sequence[str]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
-    gemini_key, _ = _resolve_api_keys()
-    if not gemini_key:
+    gemini_key, openai_key = _resolve_api_keys()
+    if not gemini_key and not openai_key:
         return None
 
     model_name = get_gemini_model()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
     dojo = dojang_name or "라이온 체육관"
     part_desc = "1편 완결" if n_parts == 1 else f"총 {n_parts}부작(1부~{n_parts}부)"
     t_sec = max(20.0, min(75.0, float(target_duration_sec or 40.0)))
@@ -483,35 +482,47 @@ def _call_gemini_blog_parts(
   ]
 }}"""
 
+    from config.config import Config
+    from modules.sns.sns_copywriter import get_ai_model
+
+    raw = ""
+    if openai_key:
+        try:
+            raw = Config.call_openai_chat_rest(
+                api_key=openai_key,
+                model=get_ai_model("main"),
+                messages=[
+                    {"role": "system", "content": "당신은 어린이 성장·발달 전문 지도자이자 숏폼 기획자입니다. 반드시 순수 JSON 객체만 출력하세요."},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=4200,
+                temperature=0.45,
+                reasoning_effort="low",
+                response_format={"type": "json_object"},
+                prompt_cache_key="lion_blog_to_shorts",
+                timeout=50,
+            )
+        except Exception as oai_ex:
+            print(f"[Step 2] [BlogToShorts] OpenAI 블로그 요약 실패(Gemini 폴백): {oai_ex}")
+
+    if not raw and gemini_key:
+        try:
+            raw = Config.call_gemini_rest(
+                api_key=gemini_key,
+                model=model_name,
+                user_parts=[{"text": prompt}],
+                temperature=0.45,
+                max_output_tokens=4200,
+                thinking_level="minimal",
+                response_mime_type="application/json",
+                timeout=50,
+            )
+        except Exception as ex:
+            print(f"[Step 2] [BlogToShorts] Gemini 블로그 요약 실패(오프라인 분할 폴백): {ex}")
+
+    if not raw:
+        return None
     try:
-        resp = requests.post(
-            url,
-            headers={"x-goog-api-key": gemini_key},
-            json={
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.45,
-                    "maxOutputTokens": 4200,
-                    "responseMimeType": "application/json",
-                },
-            },
-            timeout=50,
-        )
-        if not resp.ok:
-            raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:200]}")
-        candidates = resp.json().get("candidates") or []
-        if not candidates:
-            raise RuntimeError("Gemini returned empty candidates.")
-        cand = (candidates[0].get("content") or {}).get("parts") or []
-        non_thought = [
-            str(p.get("text") or "")
-            for p in cand
-            if isinstance(p, dict) and not p.get("thought") and p.get("text")
-        ]
-        all_txt = [str(p.get("text") or "") for p in cand if isinstance(p, dict) and p.get("text")]
-        raw = "\n".join(non_thought or all_txt).strip()
-        if not raw:
-            return None
         parsed = json.loads(_strip_json_fences(raw))
         parts = parsed.get("parts") if isinstance(parsed, dict) else None
         if isinstance(parts, list) and parts:
@@ -520,7 +531,7 @@ def _call_gemini_blog_parts(
                 valid_parts.sort(key=lambda p: int(p.get("part_number") or 0))
                 return valid_parts
     except Exception as ex:
-        print(f"[Step 2] [BlogToShorts] Gemini 블로그 요약 실패(오프라인 분할 폴백): {ex}")
+        print(f"[Step 2] [BlogToShorts] 블로그 요약 JSON 파싱 실패(오프라인 분할 폴백): {ex}")
     return None
 
 

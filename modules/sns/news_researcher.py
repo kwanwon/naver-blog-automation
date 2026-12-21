@@ -192,65 +192,92 @@ def _gemini_generate_content(
     max_output_tokens: int = 8192,
     response_mime_type: Optional[str] = None,
     timeout: int = 120,
+    system_instruction: str = "",
+    thinking_level: str = "low",
 ) -> str:
-    """Call Gemini REST generateContent via requests (works cleanly behind local proxy)."""
-    import requests
+    """Call Gemini REST generateContent via central Config router (thinkingLevel + thought filtering)."""
+    from config.config import Config
 
     model_name = (model or "").strip() or get_gemini_model()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-    headers = {"x-goog-api-key": gemini_key}
-    gen_cfg: Dict[str, Any] = {
-        "temperature": temperature,
-        "maxOutputTokens": max_output_tokens,
-    }
-    if response_mime_type:
-        gen_cfg["responseMimeType"] = response_mime_type
+    return Config.call_gemini_rest(
+        api_key=gemini_key,
+        model=model_name,
+        user_parts=parts,
+        system_instruction=system_instruction,
+        temperature=temperature,
+        max_output_tokens=max_output_tokens,
+        thinking_level=thinking_level,
+        response_mime_type=response_mime_type or "",
+        timeout=timeout,
+    )
 
-    payload = {
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": gen_cfg,
-    }
 
-    last_err: Optional[Exception] = None
-    for attempt in range(3):
-        try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
-            if resp.status_code in (429, 500, 502, 503):
-                wait_sec = 2.0 * (attempt + 1)
-                print(
-                    f"[Step 2] [NewsResearcher] Gemini {resp.status_code} 일시 지연, "
-                    f"{wait_sec:.0f}초 후 재시도 (상태: 시도)"
-                )
-                time.sleep(wait_sec)
-                last_err = RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:240]}")
-                continue
-            if not resp.ok:
-                err_msg = f"Gemini HTTP {resp.status_code}: {resp.text[:240]}"
-                if resp.status_code in (400, 401, 403, 404):
-                    raise ValueError(err_msg)
-                raise RuntimeError(err_msg)
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                raise RuntimeError(f"Gemini empty candidates: {str(data)[:240]}")
-            c_parts = ((candidates[0].get("content") or {}).get("parts")) or []
-            non_thought = [
-                str(p.get("text") or "")
-                for p in c_parts
-                if isinstance(p, dict) and not p.get("thought") and p.get("text")
-            ]
-            all_texts = [str(p.get("text") or "") for p in c_parts if isinstance(p, dict) and p.get("text")]
-            joined = "\n".join(non_thought or all_texts).strip()
-            if not joined:
-                raise RuntimeError("Gemini returned empty text part.")
-            return joined
-        except ValueError as non_retry_err:
-            raise RuntimeError(f"Gemini REST call failed: {non_retry_err}") from non_retry_err
-        except Exception as ex:
-            last_err = ex
-            if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"Gemini REST call failed: {last_err}")
+def _select_relevant_case_context(raw_source: str, max_chars: int = 32000) -> str:
+    """Lightweight local evidence indexer: prioritize key legal/transcript sections instead of blind truncation."""
+    text = str(raw_source or "")
+    if len(text) <= max_chars:
+        return text
+
+    chunks = re.split(r"(?=\n(?:===|---|##\s|\[녹취원문\]|\[추가 안내))", text)
+    if len(chunks) <= 1:
+        head_len = int(max_chars * 0.72)
+        tail_len = max_chars - head_len - 40
+        return text[:head_len] + "\n\n...(중간 생략)...\n\n" + text[-max(0, tail_len):]
+
+    keywords = ("결정서", "징계", "규정", "조항", "문답조서", "녹취", "소청", "공문", "판정", "증거", "주제 전환")
+    scored = []
+    for idx, ch in enumerate(chunks):
+        score = sum(ch.count(kw) for kw in keywords)
+        if idx == 0:
+            score += 1000  # Always keep header/overview context
+        scored.append((score, idx, ch))
+
+    selected_idxs = set()
+    used = 0
+    for _sc, idx, ch in sorted(scored, key=lambda x: (-x[0], x[1])):
+        ch_len = len(ch)
+        if used + ch_len <= max_chars:
+            selected_idxs.add(idx)
+            used += ch_len
+        elif not selected_idxs:
+            selected_idxs.add(idx)
+            return ch[:max_chars]
+
+    assembled = "".join(chunks[i] for i in sorted(selected_idxs))
+    return assembled[:max_chars]
+
+
+def _news_source_cache_parts(source_text: str, max_chars: int = 32000) -> Tuple[str, str]:
+    """Return (stable_system_source_prefix, deterministic_prompt_cache_key) shared across Pass-1 & Pass-2."""
+    indexed = _select_relevant_case_context(source_text, max_chars=max_chars)
+    prefix = (
+        "[공통 1차 원본 자료 (녹취원문·공식결정서·규정·문답조서)]\n"
+        f"{indexed}\n\n"
+        "[절대 원칙] 위 1차 원본 자료에 없는 사실·날짜·조문은 절대 지어내지 마세요."
+    )
+    digest = hashlib.sha1(indexed.encode("utf-8", errors="ignore")).hexdigest()[:12]
+    return prefix, f"lion_news_{digest}"
+
+
+def _whisper_transcribe_fallback(mp3_path: str, openai_key: str, timeout: int = 120) -> str:
+    """Fallback Korean audio transcription via OpenAI whisper-1 when Gemini audio fails."""
+    import requests
+    from modules.sns.sns_copywriter import get_ai_model
+
+    if not openai_key or not os.path.isfile(mp3_path):
+        return ""
+    model_name = get_ai_model("audio_fallback")
+    with open(mp3_path, "rb") as af:
+        resp = requests.post(
+            "https://api.openai.com/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {openai_key}"},
+            data={"model": model_name, "language": "ko"},
+            files={"file": (os.path.basename(mp3_path), af, "audio/mpeg")},
+            timeout=timeout,
+        )
+    if not resp.ok:
+        raise RuntimeError(f"OpenAI Whisper HTTP {resp.status_code}: {resp.text[:240]}")
+    return str(resp.json().get("text") or "").strip()
 
 
 def transcribe_audio_file(
@@ -272,9 +299,9 @@ def transcribe_audio_file(
         print(f"[Step 1] [NewsResearcher] 녹취 캐시 로드 ({base_name}) (상태: 성공)")
         return cached
 
-    gemini_key, _ = _resolve_api_keys()
-    if not gemini_key:
-        print(f"[Step 1] [NewsResearcher] Gemini 키 없음, 녹취 전사 건너뜀 ({base_name}) (상태: 실패)")
+    gemini_key, openai_key = _resolve_api_keys()
+    if not gemini_key and not openai_key:
+        print(f"[Step 1] [NewsResearcher] AI 키 없음, 녹취 전사 건너뜀 ({base_name}) (상태: 실패)")
         return ""
 
     print(f"[Step 1] [NewsResearcher] 녹취 음원 압축 및 AI 전사 시작 ({base_name}) (상태: 시도)")
@@ -320,18 +347,30 @@ def transcribe_audio_file(
             "`[주제 전환: 다른 학교/타 사안 언급]` 표시를 해당 구간 앞에 붙여서 본 사건과 섞이지 않게 구분하세요.\n"
             "4. 불명확한 단어는 추정해서 지어내지 말고 `(불명확)`으로 표시하세요."
         )
+        from modules.sns.sns_copywriter import get_ai_model
+
         parts = [
             {"inlineData": {"mimeType": "audio/mp3", "data": b64_audio}},
             {"text": prompt},
         ]
-        transcript = _gemini_generate_content(
-            parts=parts,
-            gemini_key=gemini_key,
-            model=get_gemini_model(),
-            temperature=0.1,
-            max_output_tokens=8192,
-            timeout=timeout,
-        )
+        transcript = ""
+        if gemini_key:
+            try:
+                transcript = _gemini_generate_content(
+                    parts=parts,
+                    gemini_key=gemini_key,
+                    model=get_ai_model("audio"),
+                    temperature=0.1,
+                    max_output_tokens=8192,
+                    timeout=timeout,
+                    thinking_level="low",
+                )
+            except Exception as gem_err:
+                print(f"[Step 2] [NewsResearcher] Gemini 녹취 전사 실패, Whisper 폴백 시도 ({base_name}): {gem_err}")
+        if not transcript and openai_key:
+            transcript = _whisper_transcribe_fallback(tmp_mp3, openai_key, timeout=timeout)
+        if not transcript:
+            raise RuntimeError("Both Gemini audio and Whisper fallback returned empty transcript.")
 
         with _CACHE_LOCK:
             cache = _load_transcript_cache()
@@ -833,17 +872,23 @@ def audit_series_facts(
     official_event_name: str = "",
     anonymize: bool = True,
     gemini_key: str = "",
+    openai_key: str = "",
 ) -> Dict[str, Any]:
-    """Pass-2 investigative editor audit to eliminate factual errors, mixed case contexts, and PII leaks."""
+    """Pass-2 investigative editor audit (Option A: gpt-6.1-terra primary with cached source prefix, gemini-helium fallback)."""
+    g_res, o_res = _resolve_api_keys()
     if not gemini_key:
-        g_key, _ = _resolve_api_keys()
-        gemini_key = g_key
+        gemini_key = g_res
+    if not openai_key:
+        openai_key = o_res
     episodes = list(episodes_payload.get("episodes") or [])
-    if not gemini_key or not episodes:
+    if (not gemini_key and not openai_key) or not episodes:
         return {
             "episodes": episodes,
             "fact_check_summary": ["⚠️ API 키 없음으로 2차 감사 생략"],
         }
+
+    from config.config import Config
+    from modules.sns.sns_copywriter import get_ai_model
 
     print("[Step 2] [NewsResearcher] 2차 팩트체크 및 역풍·익명성 감사관 실행 (상태: 시도)")
     anon_note = (
@@ -853,6 +898,7 @@ def audit_series_facts(
         else ""
     )
 
+    system_source_prefix, cache_key = _news_source_cache_parts(source_text, max_chars=32000)
     batch_size = 3
     all_audited: List[Dict[str, Any]] = []
     all_summaries: List[str] = []
@@ -861,10 +907,7 @@ def audit_series_facts(
         batch = episodes[start_i : start_i + batch_size]
         draft_json = json.dumps({"episodes": batch}, ensure_ascii=False)
         prompt = f"""당신은 대한민국 공영방송 탐사보도 데스크의 수석 팩트체커이자 명예훼손 예방 법률 감수자입니다.
-아래 [초안 스토리라인 JSON]의 총 {len(batch)}개 에피소드가 [1차 원본 자료]의 사실과 100% 일치하는지 한 문장씩 대조하고, 틀린 부분만 정밀 수정하세요.
-
-[1차 원본 자료 (녹취·공식결정서·규정·문답조서)]
-{source_text[:28000]}
+아래 [초안 스토리라인 JSON]의 총 {len(batch)}개 에피소드가 시스템의 [공통 1차 원본 자료] 사실과 100% 일치하는지 한 문장씩 대조하고, 틀린 부분만 정밀 수정하세요.
 
 [초안 스토리라인 JSON]
 {draft_json}
@@ -882,15 +925,40 @@ def audit_series_facts(
 }}"""
 
         try:
-            raw = _gemini_generate_content(
-                parts=[{"text": prompt}],
-                gemini_key=gemini_key,
-                model=get_gemini_model(),
-                temperature=0.1,
-                max_output_tokens=16384,
-                response_mime_type="application/json",
-                timeout=120,
-            )
+            raw = ""
+            if openai_key:
+                try:
+                    raw = Config.call_openai_chat_rest(
+                        api_key=openai_key,
+                        model=get_ai_model("high"),
+                        messages=[
+                            {"role": "system", "content": system_source_prefix},
+                            {"role": "user", "content": prompt},
+                        ],
+                        max_tokens=16384,
+                        temperature=0.1,
+                        reasoning_effort="medium",
+                        response_format={"type": "json_object"},
+                        prompt_cache_key=cache_key,
+                        timeout=120,
+                    )
+                except Exception as oai_err:
+                    print(f"[Step 2] [NewsResearcher] OpenAI 2차 팩트 감사 실패(Gemini Helium 폴백): {oai_err}")
+
+            if not raw and gemini_key:
+                raw = _gemini_generate_content(
+                    parts=[{"text": prompt}],
+                    gemini_key=gemini_key,
+                    model=get_ai_model("high_fallback"),
+                    temperature=0.1,
+                    max_output_tokens=16384,
+                    response_mime_type="application/json",
+                    timeout=120,
+                    system_instruction=system_source_prefix,
+                    thinking_level="medium",
+                )
+            if not raw:
+                raise RuntimeError("No AI response for Pass-2 audit.")
             parsed = json.loads(_strip_json_fences(raw))
             audited_chunk = parsed.get("episodes") if isinstance(parsed, dict) else None
             if not isinstance(audited_chunk, list) or len(audited_chunk) != len(batch):
@@ -1040,8 +1108,8 @@ def plan_case_storyline(
     extra_context: str = "",
 ) -> Dict[str, Any]:
     """Plan an entire legal-safe investigative storyline (auto episode count + non-repeating media + Pass-2 fact audit)."""
-    gemini_key, _ = _resolve_api_keys()
-    if not gemini_key:
+    gemini_key, openai_key = _resolve_api_keys()
+    if not gemini_key and not openai_key:
         return _build_offline_storyline(
             case_info=case_info,
             series_name=series_name,
@@ -1083,13 +1151,12 @@ def plan_case_storyline(
     resolved_series = series_name.strip() or _nfc(os.path.basename(str(case_info.get("folder") or ""))) or "합기도 현장 점검"
     print(f"[Step 1] [NewsResearcher] AI 전체 스토리라인 기획 시작 ({resolved_series}) (상태: 시도)")
 
+    system_source_prefix, cache_key = _news_source_cache_parts(safe_source, max_chars=32000)
+
     prompt = f"""당신은 대한민국 탐사보도 시사 유튜브 PD입니다.
-아래 [자산 목록]과 [1차 원본 자료]만 근거로, 건너뜀 없고 시청 유지율이 높은 유튜브 숏츠/인스타 릴스 탐사 시리즈를 JSON으로 기획하세요.
+아래 [자산 목록]과 시스템의 [공통 1차 원본 자료]만 근거로, 건너뜀 없고 시청 유지율이 높은 유튜브 숏츠/인스타 릴스 탐사 시리즈를 JSON으로 기획하세요.
 
 {inventory_text}
-
-[1차 원본 자료 (녹취원문·공식결정서·규정·문답조서)]
-{safe_source[:32000]}
 
 [필수 기획 규칙]
 1. {ep_instruction}
@@ -1147,15 +1214,43 @@ def plan_case_storyline(
 }}"""
 
     try:
-        raw_plan = _gemini_generate_content(
-            parts=[{"text": prompt}],
-            gemini_key=gemini_key,
-            model=get_gemini_model(),
-            temperature=0.2,
-            max_output_tokens=16384,
-            response_mime_type="application/json",
-            timeout=120,
-        )
+        from config.config import Config
+        from modules.sns.sns_copywriter import get_ai_model
+
+        raw_plan = ""
+        if openai_key:
+            try:
+                raw_plan = Config.call_openai_chat_rest(
+                    api_key=openai_key,
+                    model=get_ai_model("high"),
+                    messages=[
+                        {"role": "system", "content": system_source_prefix},
+                        {"role": "user", "content": prompt},
+                    ],
+                    max_tokens=16384,
+                    temperature=0.2,
+                    reasoning_effort="medium",
+                    response_format={"type": "json_object"},
+                    prompt_cache_key=cache_key,
+                    timeout=120,
+                )
+            except Exception as oai_err:
+                print(f"[Step 2] [NewsResearcher] OpenAI Pass-1 기획 실패(Gemini Helium 폴백): {oai_err}")
+
+        if not raw_plan and gemini_key:
+            raw_plan = _gemini_generate_content(
+                parts=[{"text": prompt}],
+                gemini_key=gemini_key,
+                model=get_ai_model("high_fallback"),
+                temperature=0.2,
+                max_output_tokens=16384,
+                response_mime_type="application/json",
+                timeout=120,
+                system_instruction=system_source_prefix,
+                thinking_level="medium",
+            )
+        if not raw_plan:
+            raise ValueError("No AI response for Pass-1 storyline output.")
         parsed = json.loads(_strip_json_fences(raw_plan))
         if not isinstance(parsed, dict) or not parsed.get("episodes"):
             raise ValueError("Missing episodes array in Pass-1 storyline output.")
@@ -1187,6 +1282,7 @@ def plan_case_storyline(
             official_event_name=official_event,
             anonymize=anonymize,
             gemini_key=gemini_key,
+            openai_key=openai_key,
         )
         ep_list = list(audited.get("episodes") or [])
         fact_check_summary = list(audited.get("fact_check_summary") or [])

@@ -194,8 +194,9 @@ def generate_home_routine_illustration(
     if not clean_concept:
         clean_concept = "A Korean elementary student practicing a safe, calm posture balance exercise indoors"
 
-    dotenv_map = _load_dotenv_values_safe()
-    model = (os.getenv("GEMINI_IMAGE_MODEL") or dotenv_map.get("GEMINI_IMAGE_MODEL") or "gemini-2.5-flash-image").strip() or "gemini-2.5-flash-image"
+    from modules.sns.sns_copywriter import get_ai_model
+
+    model = get_ai_model("image")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     full_prompt = (
         f"{clean_concept}. "
