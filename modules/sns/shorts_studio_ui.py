@@ -42,10 +42,12 @@ from modules.sns.comment_manager import (
     mark_tip_status,
     save_comment_auto_settings,
     send_manual_reply,
+    sort_comments_newest_first,
     sync_and_triage_comments,
 )
 from modules.sns.media_utils import (
     IMAGE_EXTS,
+    MOTION_EXTS,
     VIDEO_EXTS,
     expand_media_inputs,
     load_default_outro_config,
@@ -99,6 +101,7 @@ from modules.sns.storage_cleanup import (
     cleanup_sns_storage,
     remove_managed_output_artifacts,
 )
+from modules.sns.stock_media import get_custom_stickers_dir
 from modules.sns.token_store import (
     clear_platform_credentials,
     get_connection_status,
@@ -112,16 +115,25 @@ from modules.sns.token_store import (
     set_news_tab_unlocked_on_machine,
     verify_news_tab_password,
 )
-from modules.sns.topic_matcher import TOPIC_PRESETS, get_next_episode_number, match_topic_media
+from modules.sns.topic_matcher import (
+    TOPIC_PRESETS,
+    get_motion_clips_dir,
+    get_next_episode_number,
+    match_topic_media,
+)
 from modules.sns.tts_narrator import VOICE_PROFILES
 from modules.sns.two_track_automator import (
     build_daily_band_digest_draft,
     get_auto_shorts_target_duration,
     get_band_digest_settings,
+    get_band_shorts_target_duration,
+    get_stock_media_settings,
     get_studio_ui_defaults,
     load_sns_automation_settings,
     save_auto_shorts_target_duration,
     save_band_digest_settings,
+    save_band_shorts_target_duration,
+    save_stock_media_settings,
     save_studio_ui_defaults,
     update_sns_automation_settings,
 )
@@ -309,6 +321,7 @@ def build_shorts_studio_tab(
         "busy": False,
         "bgm_catalog": list_bgm_catalog(),
         "active_subtab": 0,
+        "comment_tab": "must_see",
         "draft_badge_count": 0,
         "tip_count": 0,
         "must_see_count": 0,
@@ -393,7 +406,7 @@ def build_shorts_studio_tab(
     except Exception:
         pass
 
-    allowed_media_exts = sorted(ext.lstrip(".") for ext in (IMAGE_EXTS | VIDEO_EXTS))
+    allowed_media_exts = sorted(ext.lstrip(".") for ext in (IMAGE_EXTS | VIDEO_EXTS | MOTION_EXTS))
     allowed_video_exts = sorted(ext.lstrip(".") for ext in VIDEO_EXTS)
 
     def _pick_files(
@@ -599,13 +612,42 @@ def build_shorts_studio_tab(
         on_change=_on_studio_default_change,
     )
     pace_dropdown = ft.Dropdown(
-        label="영상 길이 템포",
+        label="수동 제작 길이 템포",
         value=_init_pace,
         width=235,
         options=[ft.dropdown.Option(k, lbl) for k, lbl in _DOJANG_PACE_OPTIONS],
         text_size=13,
         on_change=_on_studio_default_change,
     )
+    _blog_auto_dur_sync_targets: List[ft.Dropdown] = []
+
+    def _on_blog_auto_dur_change(e=None) -> None:
+        raw_val = getattr(getattr(e, "control", None), "value", None)
+        try:
+            chosen_sec = int(raw_val or get_auto_shorts_target_duration() or 40)
+        except (TypeError, ValueError):
+            chosen_sec = 40
+        saved_sec = save_auto_shorts_target_duration(chosen_sec)
+        saved_str = str(saved_sec) if str(saved_sec) in ("30", "40", "55") else "40"
+        for dd in _blog_auto_dur_sync_targets:
+            dd.value = saved_str
+        _safe_update()
+        _notify(f"📝 블로그 자동 숏츠 길이: {saved_sec}초 내외로 저장 완료", ft.Colors.TEAL_700)
+
+    _init_blog_auto_dur = get_auto_shorts_target_duration()
+    blog_auto_dur_dd = ft.Dropdown(
+        label="블로그 자동 숏츠 길이",
+        value=str(_init_blog_auto_dur) if str(_init_blog_auto_dur) in ("30", "40", "55") else "40",
+        width=195,
+        options=[
+            ft.dropdown.Option("30", "⚡ 30초 (초압축)"),
+            ft.dropdown.Option("40", "🎯 40초 (추천)"),
+            ft.dropdown.Option("55", "📺 55초 (설명형)"),
+        ],
+        text_size=13,
+        on_change=_on_blog_auto_dur_change,
+    )
+    _blog_auto_dur_sync_targets.append(blog_auto_dur_dd)
     voice_dropdown = ft.Dropdown(
         label="AI 성우 목소리 (기본 0원 · 유료 초실사 선택)",
         value=default_voice,
@@ -738,13 +780,13 @@ def build_shorts_studio_tab(
             return
 
         img_cnt = sum(1 for p in paths if os.path.splitext(p)[1].lower() in IMAGE_EXTS)
-        vid_cnt = sum(1 for p in paths if os.path.splitext(p)[1].lower() in VIDEO_EXTS)
-        media_summary_text.value = f"✅ 총 {len(paths)}개 선택됨 (사진 {img_cnt}장 · 영상 {vid_cnt}개 · 안 쓴 자료 우선 매칭)"
+        vid_cnt = sum(1 for p in paths if os.path.splitext(p)[1].lower() in (VIDEO_EXTS | MOTION_EXTS))
+        media_summary_text.value = f"✅ 총 {len(paths)}개 선택됨 (사진 {img_cnt}장 · 영상/움짤 {vid_cnt}개 · 안 쓴 자료 우선 매칭)"
         media_summary_text.color = ft.Colors.TEAL_800
 
         chips: List[ft.Control] = []
         for idx, p in enumerate(paths[:8]):
-            is_vid = os.path.splitext(p)[1].lower() in VIDEO_EXTS
+            is_vid = os.path.splitext(p)[1].lower() in (VIDEO_EXTS | MOTION_EXTS)
             chips.append(
                 ft.Container(
                     padding=ft.padding.symmetric(horizontal=8, vertical=4),
@@ -2910,6 +2952,29 @@ def build_shorts_studio_tab(
         value=_saved_auto_route,
         on_change=_on_auto_route_change,
     )
+
+    # --- Corner reaction GIF stickers (0-won: user custom folder priority + built-in 6) ---
+    _stock_cfg = get_stock_media_settings()
+
+    def _on_stock_toggle(_e=None) -> None:
+        try:
+            save_stock_media_settings(
+                stickers_enabled=bool(sw_stock_stickers.value),
+                stock_videos_enabled=False,
+            )
+        except Exception:
+            pass
+        _notify(
+            f"✨ 리액션 GIF 스티커 {'ON' if sw_stock_stickers.value else 'OFF'} (다음 블로그 쇼츠 기획부터 적용)",
+            ft.Colors.INDIGO_700,
+        )
+
+    sw_stock_stickers = ft.Switch(
+        label="화면 구석 리액션 GIF 스티커 자동 얹기 (내 스티커 폴더 우선 · 없으면 내장 6종)",
+        value=bool(_stock_cfg.get("stickers_enabled", True)),
+        on_change=_on_stock_toggle,
+    )
+
     yt_privacy_dropdown = ft.Dropdown(
         label="유튜브 공개 설정",
         value="public",
@@ -3153,7 +3218,7 @@ def build_shorts_studio_tab(
         on_change=_on_band_digest_cfg_change,
     )
     band_hour_dd = ft.Dropdown(
-        label="자동 생성 시각",
+        label="밴드 자동 생성 시각",
         width=185,
         dense=True,
         text_size=12,
@@ -3167,29 +3232,45 @@ def build_shorts_studio_tab(
         ],
         on_change=_on_band_digest_cfg_change,
     )
-    auto_dur_now = get_auto_shorts_target_duration()
+    band_dur_now = get_band_shorts_target_duration()
 
-    def _on_auto_dur_cfg_change(_e=None) -> None:
+    def _on_band_dur_cfg_change(_e=None) -> None:
         try:
-            chosen_sec = int(auto_dur_dd.value or 40)
+            chosen_sec = int(band_dur_dd.value or 40)
         except (TypeError, ValueError):
             chosen_sec = 40
-        saved_sec = save_auto_shorts_target_duration(chosen_sec)
-        _notify(f"자동 숏츠 기본 목표 길이: {saved_sec}초 내외로 저장 완료", ft.Colors.TEAL_700)
+        saved_sec = save_band_shorts_target_duration(chosen_sec)
+        _notify(f"🌙 밴드 자동 숏츠 길이: {saved_sec}초 내외로 저장 완료", ft.Colors.TEAL_700)
+
+    band_dur_dd = ft.Dropdown(
+        label="밴드 자동 숏츠 길이",
+        width=185,
+        dense=True,
+        text_size=12,
+        value=str(band_dur_now) if str(band_dur_now) in ("30", "40", "55") else "40",
+        options=[
+            ft.dropdown.Option("30", "⚡ 30초 (초압축)"),
+            ft.dropdown.Option("40", "🎯 40초 (추천)"),
+            ft.dropdown.Option("55", "📺 55초 (설명형)"),
+        ],
+        on_change=_on_band_dur_cfg_change,
+    )
+    auto_dur_now = get_auto_shorts_target_duration()
 
     auto_dur_dd = ft.Dropdown(
-        label="자동 숏츠 기본 길이",
-        width=175,
+        label="블로그 자동 숏츠 길이",
+        width=195,
         dense=True,
         text_size=12,
         value=str(auto_dur_now) if str(auto_dur_now) in ("30", "40", "55") else "40",
         options=[
-            ft.dropdown.Option("40", "🎯 40초 (추천)"),
             ft.dropdown.Option("30", "⚡ 30초 (초압축)"),
+            ft.dropdown.Option("40", "🎯 40초 (추천)"),
             ft.dropdown.Option("55", "📺 55초 (설명형)"),
         ],
-        on_change=_on_auto_dur_cfg_change,
+        on_change=_on_blog_auto_dur_change,
     )
+    _blog_auto_dur_sync_targets.append(auto_dur_dd)
 
     pub_sched_cfg = get_auto_publish_settings()
     queue_pacing_summary_txt = ft.Text("", size=12, color=ft.Colors.BLUE_GREY_700)
@@ -4289,40 +4370,109 @@ def build_shorts_studio_tab(
         value=_saved_auto_red,
         on_change=_on_comment_auto_cfg_change,
     )
-    cb_must_see_only = ft.Checkbox(label="🔔 꼭 봐야 할 댓글만 보기 (🔴 문의 · 🟡 주의)", value=True)
     comment_counts_text = ft.Text("", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.TEAL_800)
     comment_status_text = ft.Text(
-        "🟡 항의·논쟁·전화번호·민감 댓글은 절대 자동 답글하지 않고 여기에 모아드립니다.",
+        "🟡 항의·논쟁·전화번호·민감 댓글은 절대 자동 답글하지 않고 [🔔 내가 봐야 할 댓글]에 모아드립니다.",
         size=12,
         color=ft.Colors.AMBER_900,
     )
-    comment_inbox_col = ft.Column([], spacing=6, scroll=ft.ScrollMode.AUTO, height=280)
+    comment_inbox_col = ft.Column([], spacing=6, scroll=ft.ScrollMode.AUTO, height=340)
+
+    def _select_comment_tab(tab_key: str) -> None:
+        state["comment_tab"] = tab_key
+        _render_comment_inbox()
+
+    btn_cmt_must_see = ft.ElevatedButton(
+        text="🔔 내가 봐야 할 댓글 (0)",
+        height=34,
+        on_click=lambda _: _select_comment_tab("must_see"),
+    )
+    btn_cmt_replied = ft.ElevatedButton(
+        text="✅ 답글 완료 (0)",
+        height=34,
+        on_click=lambda _: _select_comment_tab("replied"),
+    )
+    btn_cmt_all = ft.ElevatedButton(
+        text="📋 전체 댓글 (0)",
+        height=34,
+        on_click=lambda _: _select_comment_tab("all"),
+    )
+    comment_tab_row = ft.Row(
+        spacing=8,
+        wrap=True,
+        controls=[btn_cmt_must_see, btn_cmt_replied, btn_cmt_all],
+    )
+
+    def _is_verified_replied(item: Dict[str, Any]) -> bool:
+        rep_mode = str(item.get("reply_mode") or "").strip()
+        sent_txt = str(item.get("reply_text") or "").strip()
+        return bool(item.get("replied")) and (rep_mode in ("auto", "manual", "external") or bool(sent_txt))
+
+    def _format_comment_pub_date(item: Dict[str, Any]) -> str:
+        raw = str(item.get("published_at") or item.get("created_at") or "").strip()
+        if not raw:
+            return ""
+        if "T" in raw and len(raw) >= 16:
+            return raw[:16].replace("T", " ")
+        return raw[:10]
 
     def _render_comment_inbox() -> None:
-        all_items = load_comment_inbox()
+        raw_items = load_comment_inbox()
         tips = load_tip_queue()
-        must_see_items = [it for it in all_items if (it.get("needs_attention") and not it.get("resolved"))]
+        newest_items = sort_comments_newest_first(raw_items, attention_first=False)
+        must_see_items = [
+            it
+            for it in newest_items
+            if (it.get("needs_attention") and not it.get("resolved"))
+            or (it.get("reply_pending_ai") and not _is_verified_replied(it) and not it.get("resolved"))
+        ]
+        replied_items = [it for it in newest_items if _is_verified_replied(it)]
+        all_sorted = sort_comments_newest_first(raw_items, attention_first=True)
         state["must_see_count"] = len(must_see_items)
+        _refresh_subtab_labels()
         _render_news_tips()
         if state.get("news_unlocked"):
             comment_counts_text.value = (
-                f"📊 수집된 댓글 전체 {len(all_items)}건 · 🔔 꼭 봐야 할 댓글 {len(must_see_items)}건 · 🕵️ 제보(뉴스 탭 분리) {len(tips)}건"
+                f"📊 전체 {len(all_sorted)}건 · 🔔 내가 봐야 할 댓글 {len(must_see_items)}건 · "
+                f"✅ 답글 완료 {len(replied_items)}건 · 🕵️ 제보(뉴스 탭 분리) {len(tips)}건"
             )
         else:
             comment_counts_text.value = (
-                f"📊 수집된 댓글 전체 {len(all_items)}건 · 🔔 꼭 봐야 할 댓글 {len(must_see_items)}건"
+                f"📊 전체 {len(all_sorted)}건 · 🔔 내가 봐야 할 댓글 {len(must_see_items)}건 · ✅ 답글 완료 {len(replied_items)}건"
             )
 
-        show_must_see = bool(cb_must_see_only.value)
-        filtered = must_see_items if show_must_see else all_items
+        cur_cmt_tab = str(state.get("comment_tab") or "must_see")
+        btn_cmt_must_see.text = f"🔔 내가 봐야 할 댓글 ({len(must_see_items)})"
+        btn_cmt_replied.text = f"✅ 답글 완료 ({len(replied_items)})"
+        btn_cmt_all.text = f"📋 전체 댓글 ({len(all_sorted)})"
+        btn_cmt_must_see.bgcolor = ft.Colors.AMBER_800 if cur_cmt_tab == "must_see" else ft.Colors.WHITE
+        btn_cmt_must_see.color = ft.Colors.WHITE if cur_cmt_tab == "must_see" else ft.Colors.BLUE_GREY_800
+        btn_cmt_replied.bgcolor = ft.Colors.GREEN_700 if cur_cmt_tab == "replied" else ft.Colors.WHITE
+        btn_cmt_replied.color = ft.Colors.WHITE if cur_cmt_tab == "replied" else ft.Colors.BLUE_GREY_800
+        btn_cmt_all.bgcolor = ft.Colors.TEAL_700 if cur_cmt_tab == "all" else ft.Colors.WHITE
+        btn_cmt_all.color = ft.Colors.WHITE if cur_cmt_tab == "all" else ft.Colors.BLUE_GREY_800
+
+        if cur_cmt_tab == "replied":
+            filtered = replied_items
+        elif cur_cmt_tab == "all":
+            filtered = all_sorted
+        else:
+            filtered = must_see_items
 
         cards: List[ft.Control] = []
         if not filtered:
+            empty_msg = (
+                "✅ 지금 직접 확인하거나 답글 달아야 할 댓글이 없습니다. 최근 자동 답글 내역은 위 [✅ 답글 완료] 탭에서 최신순으로 확인하세요."
+                if cur_cmt_tab == "must_see"
+                else (
+                    "아직 답글 완료된 댓글이 없습니다."
+                    if cur_cmt_tab == "replied"
+                    else "수집된 댓글이 없습니다."
+                )
+            )
             cards.append(
                 ft.Text(
-                    "현재 직접 확인할 긴급/문의 댓글이 없습니다. (전체 댓글을 보려면 위 체크박스를 해제하세요)"
-                    if show_must_see
-                    else "수집된 댓글이 없습니다.",
+                    empty_msg,
                     size=12,
                     color=ft.Colors.BLUE_GREY_500,
                 )
@@ -4333,7 +4483,7 @@ def build_shorts_studio_tab(
             bg = ft.Colors.AMBER_50 if prio == "yellow" else (ft.Colors.RED_50 if prio == "red" else ft.Colors.GREEN_50)
             plat_lbl = {"youtube": "유튜브", "instagram": "인스타", "facebook": "페북"}.get(item.get("platform", ""), "SNS")
             is_replied = bool(item.get("replied"))
-            pub_date = str(item.get("published_at") or item.get("created_at") or "")[:10]
+            pub_date = _format_comment_pub_date(item)
             vid_title = str(item.get("video_title") or "").strip()
             meta_suffix = f" · {pub_date}" if pub_date else ""
             if vid_title:
@@ -4350,15 +4500,15 @@ def build_shorts_studio_tab(
 
             rep_mode = str(item.get("reply_mode") or "").strip()
             sent_txt = str(item.get("reply_text") or "").strip()
-            is_verified_replied = is_replied and (rep_mode in ("auto", "manual", "external") or bool(sent_txt))
+            is_verified_replied = _is_verified_replied(item)
 
             if is_verified_replied:
                 if rep_mode == "manual":
-                    mode_lbl = "✅ 직접 답글 완료"
+                    mode_lbl = "✍️ 직접 답글 완료"
                 elif rep_mode == "external":
-                    mode_lbl = "✅ 채널 직접 답글 확인됨"
+                    mode_lbl = "📌 채널 답글 확인됨"
                 else:
-                    mode_lbl = "✅ 자동 답글 완료"
+                    mode_lbl = "🤖 AI 자동 답글 완료"
                 rep_at = str(item.get("replied_at") or "").replace("T", " ")[5:16]
                 status_tag = f"{mode_lbl} ({rep_at})" if rep_at else mode_lbl
                 bottom_ctrl: ft.Control = ft.Container(
@@ -4413,6 +4563,16 @@ def build_shorts_studio_tab(
                     spacing=6,
                 )
 
+            header_controls: List[ft.Control] = [
+                ft.Text(
+                    f"[{plat_lbl}] {badge} · {item.get('author', '시청자')}{meta_suffix} ({status_tag})",
+                    size=12,
+                    weight=ft.FontWeight.BOLD,
+                ),
+            ]
+            if not item.get("resolved") and not (cur_cmt_tab == "replied" and is_verified_replied):
+                header_controls.append(ft.TextButton("확인 완료", on_click=res_fn))
+
             cards.append(
                 ft.Container(
                     padding=10,
@@ -4424,14 +4584,7 @@ def build_shorts_studio_tab(
                         controls=[
                             ft.Row(
                                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                                controls=[
-                                    ft.Text(
-                                        f"[{plat_lbl}] {badge} · {item.get('author', '시청자')}{meta_suffix} ({status_tag})",
-                                        size=12,
-                                        weight=ft.FontWeight.BOLD,
-                                    ),
-                                    ft.TextButton("확인 완료", on_click=res_fn),
-                                ],
+                                controls=header_controls,
                             ),
                             ft.Text(str(item.get("text") or ""), size=12, color=ft.Colors.BLUE_GREY_900),
                             bottom_ctrl,
@@ -4441,8 +4594,6 @@ def build_shorts_studio_tab(
             )
         comment_inbox_col.controls = cards
         _safe_update()
-
-    cb_must_see_only.on_change = lambda _: _render_comment_inbox()
 
     def _on_sync_comments(_e) -> None:
         if _guard_busy():
@@ -5036,11 +5187,11 @@ def build_shorts_studio_tab(
                             wrap=True,
                             controls=[
                                 ft.ElevatedButton(
-                                    text="📷 사진·영상 직접 선택",
+                                    text="📷 사진·영상·움짤 선택",
                                     icon=ft.Icons.ADD_PHOTO_ALTERNATE,
                                     on_click=lambda _: _pick_files(
                                         _apply_picked_media_files,
-                                        prompt="숏츠로 만들 사진·영상을 선택하세요",
+                                        prompt="숏츠로 만들 사진·영상·GIF 움짤을 선택하세요",
                                         allowed_extensions=allowed_media_exts,
                                         allow_multiple=True,
                                     ),
@@ -5053,6 +5204,24 @@ def build_shorts_studio_tab(
                                         prompt="숏츠로 만들 사진/영상 폴더 선택",
                                     ),
                                 ),
+                                ft.OutlinedButton(
+                                    text="🎞️ 움짤·모션 폴더",
+                                    icon=ft.Icons.MOVIE_FILTER,
+                                    tooltip="전체 화면 1컷으로 자동 반영되는 도장 짧은 영상(MP4)·움짤(.gif) 폴더 (sns_motion_clips · 2~5초 추천)",
+                                    on_click=lambda _: _open_path_or_notify(
+                                        get_motion_clips_dir(create=True),
+                                        "도장 전체화면 움짤·모션 폴더 (sns_motion_clips · 2~5초 MP4/GIF 넣기)",
+                                    ),
+                                ),
+                                ft.OutlinedButton(
+                                    text="✨ 리액션 스티커 폴더",
+                                    icon=ft.Icons.AUTO_AWESOME,
+                                    tooltip="화면 구석에 작게 얹는 내 리액션 움짤(.gif/.png) 폴더 (sns_custom_stickers) — 파일 넣으면 블로그 쇼츠에 우선 적용",
+                                    on_click=lambda _: _open_path_or_notify(
+                                        get_custom_stickers_dir(create=True),
+                                        "내 리액션 스티커 폴더 (여기에 화면 구석용 .gif/.png 넣기)",
+                                    ),
+                                ),
                                 ft.TextButton(text="🗑️ 비우기", on_click=_clear_media),
                             ],
                         ),
@@ -5062,7 +5231,7 @@ def build_shorts_studio_tab(
                         ft.Row(
                             spacing=10,
                             wrap=True,
-                            controls=[theme_dropdown, pace_dropdown, voice_dropdown, series_field, ep_badge_text],
+                            controls=[theme_dropdown, pace_dropdown, blog_auto_dur_dd, voice_dropdown, series_field, ep_badge_text],
                         ),
                         ft.Row(
                             spacing=8,
@@ -5451,7 +5620,17 @@ def build_shorts_studio_tab(
                             spacing=10,
                             wrap=True,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                            controls=[band_auto_sw, band_hour_dd, auto_dur_dd],
+                            controls=[band_auto_sw, band_hour_dd, band_dur_dd],
+                        ),
+                        ft.Row(
+                            spacing=10,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Text("📝 블로그 자동 숏츠", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.INDIGO_900),
+                                auto_dur_dd,
+                                ft.Text("(도장 AI 숏츠 탭과 연동 · 30초 설정 시 AI가 핵심만 함축)", size=11, color=ft.Colors.BLUE_GREY_600),
+                            ],
                         ),
                         ft.Row(
                             spacing=10,
@@ -5481,16 +5660,54 @@ def build_shorts_studio_tab(
                 ),
             ),
             _build_section_card(
-                "🔔 꼭 봐야 할 댓글함 (AI 맞춤 자동 답글 + 중요 문의 분리)",
-                "응원·문의 댓글은 15분마다 AI가 댓글 내용에 맞춰 자연스럽게 자동 답글하고, 항의·논쟁·전화번호 포함 댓글은 절대 자동 답글하지 않고 여기에 모아드립니다.",
+                "✨ 리액션 GIF 스티커 · 도장 움짤 (0원)",
+                "블로그 쇼츠 사진 컷 구석에 작게 얹는 리액션 스티커(.gif/.png)와 전체화면 움짤 폴더를 관리합니다.",
+                ft.Column(
+                    spacing=8,
+                    controls=[
+                        sw_stock_stickers,
+                        ft.Text(
+                            "• 전체화면 1컷 영상(2~5초 MP4/GIF 자동 반영): sns_motion_clips/   ·   • 구석 아이콘 스티커: sns_custom_stickers/",
+                            size=11,
+                            color=ft.Colors.BLUE_GREY_600,
+                        ),
+                        ft.Row(
+                            spacing=8,
+                            wrap=True,
+                            controls=[
+                                ft.ElevatedButton(
+                                    text="✨ 내 리액션 스티커 폴더 열기",
+                                    icon=ft.Icons.AUTO_AWESOME,
+                                    on_click=lambda _: _open_path_or_notify(
+                                        get_custom_stickers_dir(create=True),
+                                        "내 리액션 스티커 폴더 (화면 구석용 .gif/.png)",
+                                    ),
+                                ),
+                                ft.OutlinedButton(
+                                    text="🎞️ 전체화면 움짤·모션 폴더 열기",
+                                    icon=ft.Icons.MOVIE_FILTER,
+                                    on_click=lambda _: _open_path_or_notify(
+                                        get_motion_clips_dir(create=True),
+                                        "도장 전체화면 움짤·모션 폴더 (sns_motion_clips)",
+                                    ),
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ),
+            _build_section_card(
+                "🔔 댓글함 (내가 봐야 할 댓글 · 답글 완료 분리)",
+                "응원·문의 댓글은 15분마다 AI가 댓글 내용에 맞춰 자연스럽게 자동 답글하고, 항의·논쟁·전화번호 포함 댓글은 절대 자동 답글하지 않고 [🔔 내가 봐야 할 댓글] 탭에 모아드립니다.",
                 ft.Column(
                     spacing=10,
                     controls=[
                         comment_counts_text,
                         cb_auto_sync_comments,
-                        ft.Row(spacing=10, wrap=True, controls=[cb_auto_green, cb_auto_red, cb_must_see_only]),
+                        ft.Row(spacing=10, wrap=True, controls=[cb_auto_green, cb_auto_red]),
                         ft.Row(
                             spacing=10,
+                            wrap=True,
                             controls=[
                                 ft.ElevatedButton(
                                     text="🔄 새 댓글 가져오기 + 자동 답글 실행",
@@ -5501,6 +5718,7 @@ def build_shorts_studio_tab(
                                 ),
                             ],
                         ),
+                        comment_tab_row,
                         comment_status_text,
                         comment_inbox_col,
                     ],
@@ -5752,7 +5970,7 @@ def build_shorts_studio_tab(
                         _refresh_sns_status_badges()
                     if cur_sigs["comments"] != prev_sigs["comments"]:
                         prev_sigs["comments"] = cur_sigs["comments"]
-                        if state.get("active_subtab") != 4 or len(comment_inbox_col.controls) <= 1:
+                        if state.get("active_subtab") != 4 or state.get("comment_tab") == "replied" or len(comment_inbox_col.controls) <= 1:
                             _render_comment_inbox()
                         else:
                             live_comments = load_comment_inbox()

@@ -2269,6 +2269,17 @@ def render_evidence_card(
     return base.convert("RGB")
 
 
+def _even_rect(x0: int, y0: int, x1: int, y1: int, max_w: int, max_h: int) -> Tuple[int, int, int, int]:
+    """Clamp to canvas and align to even pixel boundaries (yuv420p-safe); never returns an inverted box."""
+    mw = max(2, int(max_w) & ~1)
+    mh = max(2, int(max_h) & ~1)
+    ax0 = max(0, min(mw - 2, int(x0) & ~1))
+    ay0 = max(0, min(mh - 2, int(y0) & ~1))
+    ax1 = max(ax0 + 2, min(mw, int(x1) & ~1))
+    ay1 = max(ay0 + 2, min(mh, int(y1) & ~1))
+    return (ax0, ay0, ax1, ay1)
+
+
 def render_edu_info_card(
     kind: str = "step_guide",
     title: str = "",
@@ -2283,8 +2294,17 @@ def render_edu_info_card(
     width: int = 1080,
     height: int = 1920,
     font_path: str = "",
+    reveal_step: Optional[int] = None,
+    progress_ratio: float = 1.0,
+    include_vs: bool = True,
+    out_layout: Optional[Dict[str, Any]] = None,
 ) -> Image.Image:
-    """Render a 1080x1920 dark-editorial infographic card inside safe center window (y=422..1248)."""
+    """Render a 1080x1920 dark-editorial infographic card inside safe center window (y=422..1248).
+
+    When ``out_layout`` is a dict it receives even-aligned pixel rectangles (x0, y0, x1, y1) for
+    ``progress_rect``, ``item_rects`` (one per panel/row) and ``vs_rect`` so motion renderers can
+    animate only the inner items while the card frame stays perfectly static.
+    """
     base: Optional[Image.Image] = None
     if backdrop_image_path and os.path.isfile(backdrop_image_path):
         try:
@@ -2324,9 +2344,22 @@ def render_edu_info_card(
         outline=(255, 255, 255, 58),
         width=2,
     )
-    # Slim warm-gold top accent stripe
+    # Slim warm-gold top accent stripe (animates fill width when progress_ratio < 1.0)
+    bar_x0 = panel_x0 + 36
+    bar_x1 = panel_x1 - 36
+    bar_ratio = max(0.08, min(1.0, float(progress_ratio if progress_ratio is not None else 1.0)))
+    if out_layout is not None:
+        out_layout["progress_rect"] = _even_rect(bar_x0 - 4, panel_y0 + 14, bar_x1 + 4, panel_y0 + 30, width, height)
+        out_layout["item_rects"] = []
+    if bar_ratio < 0.995:
+        draw.rounded_rectangle(
+            [(bar_x0, panel_y0 + 18), (bar_x1, panel_y0 + 26)],
+            radius=4,
+            fill=(245, 158, 11, 55),
+        )
+    fill_x1 = bar_x0 + max(24, int(round((bar_x1 - bar_x0) * bar_ratio)))
     draw.rounded_rectangle(
-        [(panel_x0 + 36, panel_y0 + 18), (panel_x1 - 36, panel_y0 + 26)],
+        [(bar_x0, panel_y0 + 18), (min(bar_x1, fill_x1), panel_y0 + 26)],
         radius=4,
         fill=(245, 158, 11, 245),
     )
@@ -2412,7 +2445,24 @@ def render_edu_info_card(
         ]
 
         text_max_w = inner_w - 86
-        for box_y, bg_c, border_c, border_w, badge_c, badge_fg, h_txt, b_items, txt_c, dot_c in panels:
+        vis_panels = panels
+        if out_layout is not None:
+            for _pn in panels:
+                out_layout["item_rects"].append(
+                    _even_rect(inner_x0 - 4, _pn[0] - 4, inner_x1 + 4, _pn[0] + box_h + 4, width, height)
+                )
+        if reveal_step is not None:
+            r_step = int(reveal_step)
+            if r_step <= 0:
+                vis_panels = []
+            elif r_step == 1:
+                vis_panels = panels[:1]
+            else:
+                vis_panels = panels
+        for p_idx, (box_y, bg_c, border_c, border_w, badge_c, badge_fg, h_txt, b_items, txt_c, dot_c) in enumerate(vis_panels):
+            if reveal_step is not None and int(reveal_step) >= 3 and p_idx == 1:
+                border_c = (253, 224, 71, 255)
+                border_w = 4
             draw.rounded_rectangle(
                 [(inner_x0, box_y), (inner_x1, box_y + box_h)],
                 radius=22,
@@ -2488,20 +2538,25 @@ def render_edu_info_card(
         vs_cy = cur_y + box_h + gap_h // 2
         vs_cx = width // 2
         vs_r = 34
-        draw.ellipse(
-            [(vs_cx - vs_r, vs_cy - vs_r), (vs_cx + vs_r, vs_cy + vs_r)],
-            fill=(245, 158, 11, 255),
-            outline=(16, 23, 40, 255),
-            width=4,
-        )
-        vs_font = _load_font(size=28, bold=True, preferred_path=font_path)
-        vbb = draw.textbbox((0, 0), "VS", font=vs_font)
-        draw.text(
-            (vs_cx - (vbb[2] - vbb[0]) // 2 - vbb[0], vs_cy - (vbb[3] - vbb[1]) // 2 - vbb[1]),
-            "VS",
-            font=vs_font,
-            fill=(15, 23, 42, 255),
-        )
+        if out_layout is not None:
+            out_layout["vs_rect"] = _even_rect(
+                vs_cx - vs_r - 6, vs_cy - vs_r - 6, vs_cx + vs_r + 6, vs_cy + vs_r + 6, width, height
+            )
+        if include_vs and (reveal_step is None or int(reveal_step) >= 2):
+            draw.ellipse(
+                [(vs_cx - vs_r, vs_cy - vs_r), (vs_cx + vs_r, vs_cy + vs_r)],
+                fill=(245, 158, 11, 255),
+                outline=(16, 23, 40, 255),
+                width=4,
+            )
+            vs_font = _load_font(size=28, bold=True, preferred_path=font_path)
+            vbb = draw.textbbox((0, 0), "VS", font=vs_font)
+            draw.text(
+                (vs_cx - (vbb[2] - vbb[0]) // 2 - vbb[0], vs_cy - (vbb[3] - vbb[1]) // 2 - vbb[1]),
+                "VS",
+                font=vs_font,
+                fill=(15, 23, 42, 255),
+            )
 
     else:
         has_illust = bool(illustration_path and os.path.isfile(illustration_path))
@@ -2568,14 +2623,30 @@ def render_edu_info_card(
                 chosen_body_font = cand_f
                 break
 
-        for idx_i, row_txt in enumerate(list_items):
+        if out_layout is not None:
+            for _ri in range(len(list_items)):
+                _ry = cur_y + _ri * (row_h + row_gap)
+                out_layout["item_rects"].append(
+                    _even_rect(inner_x0 - 4, _ry - 4, inner_x1 + 4, _ry + row_h + 4, width, height)
+                )
+        vis_count = len(list_items) if reveal_step is None else max(0, min(len(list_items), int(reveal_step)))
+        for idx_i, row_txt in enumerate(list_items[:vis_count]):
+            is_active_row = reveal_step is not None and idx_i == vis_count - 1
+            eff_border = ((253, 224, 71, 245) if is_key else (94, 234, 212, 245)) if is_active_row else card_border
+            eff_bw = 3 if is_active_row else 2
             draw.rounded_rectangle(
                 [(inner_x0, cur_y), (inner_x1, cur_y + row_h)],
                 radius=18,
                 fill=card_bg,
-                outline=card_border,
-                width=2,
+                outline=eff_border,
+                width=eff_bw,
             )
+            if is_active_row:
+                draw.rounded_rectangle(
+                    [(inner_x0 + 4, cur_y + 16), (inner_x0 + 11, cur_y + row_h - 16)],
+                    radius=4,
+                    fill=badge_bg,
+                )
             bx = inner_x0 + 20
             by = cur_y + (row_h - b_size) // 2
             draw.rounded_rectangle([(bx, by), (bx + b_size, by + b_size)], radius=14, fill=badge_bg)

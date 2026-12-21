@@ -11,7 +11,7 @@ import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from modules.sns.media_utils import IMAGE_EXTS, VIDEO_EXTS
+from modules.sns.media_utils import IMAGE_EXTS, MOTION_EXTS, VIDEO_EXTS, is_animated_media
 from modules.sns.privacy_blur import get_original_photo_path, is_visual_card_path
 from utils.path_utils import (
     get_app_data_dir,
@@ -369,7 +369,7 @@ def _candidate_photo_roots() -> List[str]:
 
 
 def _list_folder_media(folder_path: str) -> List[str]:
-    supported = IMAGE_EXTS | VIDEO_EXTS
+    supported = IMAGE_EXTS | VIDEO_EXTS | MOTION_EXTS
     items: List[str] = []
     try:
         for fn in sorted(os.listdir(folder_path)):
@@ -499,7 +499,7 @@ def match_topic_media(
         use_count = int(rec.get("count") or 0)
         last_ts = float(rec.get("last_used_ts") or 0.0)
         bn = _nfc(os.path.basename(p))
-        is_video = 0 if os.path.splitext(p)[1].lower() in VIDEO_EXTS else 1
+        is_video = 0 if (os.path.splitext(p)[1].lower() in (VIDEO_EXTS | MOTION_EXTS) or is_animated_media(p)) else 1
         is_dojo_shot = 0 if ("양양" in bn or is_video == 0) else 1
         return (use_count, last_ts, is_dojo_shot, bn)
 
@@ -509,9 +509,13 @@ def match_topic_media(
     else:
         pool = regular_sorted + sorted(oversized_pngs, key=_media_priority)
 
-    # Interleave videos with real photos cleanly, capped to max_items
-    videos = [p for p in pool if os.path.splitext(p)[1].lower() in VIDEO_EXTS]
-    images = [p for p in pool if os.path.splitext(p)[1].lower() in IMAGE_EXTS]
+    # Interleave videos/GIFs with real photos cleanly, capped to max_items
+    videos = [
+        p for p in pool
+        if os.path.splitext(p)[1].lower() in (VIDEO_EXTS | MOTION_EXTS) or is_animated_media(p)
+    ]
+    video_set = set(videos)
+    images = [p for p in pool if p not in video_set and os.path.splitext(p)[1].lower() in IMAGE_EXTS]
     ordered_pool: List[str] = []
     if videos and images:
         v_take = videos[:2]
@@ -549,6 +553,122 @@ def match_topic_media(
         "recommended_voice": preset.get("voice", "female_bright"),
         "recommended_pace": preset.get("pace", "standard"),
     }
+
+
+def get_motion_clips_dir(create: bool = True) -> str:
+    """Return dedicated dojo GIF / short motion clips directory (<app_data_dir>/sns_motion_clips)."""
+    d = os.path.join(get_app_data_dir(), "sns_motion_clips")
+    if create:
+        os.makedirs(d, exist_ok=True)
+    return d
+
+
+def pick_dojo_motion_clips(
+    topic: str = "",
+    max_clips: int = 2,
+    exclude_paths: Optional[Sequence[str]] = None,
+    dedicated_only: bool = False,
+) -> List[str]:
+    """Select clean caption-free dojo GIFs or short video clips to enrich photo-only Shorts.
+
+    Priority:
+      1. Dedicated user motion folder (<app_data_dir>/sns_motion_clips)
+      2. (When dedicated_only=False) Raw short clips/GIFs inside dojo photo roots (blog/band folders).
+    """
+    want = max(0, int(max_clips or 0))
+    if want <= 0:
+        return []
+
+    preset = _resolve_preset_meta(topic) if topic else {}
+    raw_keywords: List[str] = list(preset.get("keywords") or [])
+    for tok in re.split(r"[\s,/]+", _nfc(topic or "")):
+        if tok and tok not in raw_keywords:
+            raw_keywords.append(tok)
+    norm_keywords = [_norm_key(kw) for kw in raw_keywords if _norm_key(kw)]
+
+    excluded_set = {_norm_media_path(p) for p in (exclude_paths or []) if p}
+    _, usage_records = _load_media_history_records()
+
+    motion_exts = VIDEO_EXTS | MOTION_EXTS
+    candidates: List[Tuple[int, int, float, str, str]] = []
+    seen_paths: Set[str] = set()
+
+    def _consider_file(fpath: str, base_bonus: int, folder_hint: str = "") -> None:
+        if not fpath or not os.path.isfile(fpath):
+            return
+        ext = os.path.splitext(fpath)[1].lower()
+        if ext not in motion_exts and not (ext == ".webp" and is_animated_media(fpath)):
+            return
+        norm_p = _norm_media_path(fpath)
+        if not norm_p or norm_p in seen_paths or norm_p in excluded_set:
+            return
+        try:
+            if os.path.getsize(fpath) < 10_240:
+                return
+        except OSError:
+            return
+        seen_paths.add(norm_p)
+
+        bn = _nfc(os.path.basename(fpath))
+        norm_bn = _norm_key(f"{folder_hint} {bn}")
+        kw_score = 0
+        for kw in norm_keywords:
+            if kw and kw in norm_bn:
+                kw_score += 5
+        if ext in MOTION_EXTS:
+            kw_score += 2  # Slightly prefer crisp GIFs when equally relevant
+        rec = usage_records.get(norm_p) or {}
+        use_cnt = int(rec.get("count") or 0)
+        last_ts = float(rec.get("last_used_ts") or 0.0)
+        candidates.append((-(base_bonus + kw_score), use_cnt, last_ts, bn, os.path.abspath(fpath)))
+
+    # 1. Dedicated dojo GIF / motion clips folder (highest priority)
+    motion_root = get_motion_clips_dir(create=False)
+    if os.path.isdir(motion_root):
+        try:
+            for r, _ds, fs in os.walk(motion_root):
+                for fn in sorted(fs):
+                    if fn.startswith("."):
+                        continue
+                    rel_parent = os.path.basename(r) if os.path.abspath(r) != os.path.abspath(motion_root) else ""
+                    _consider_file(os.path.join(r, fn), base_bonus=12, folder_hint=rel_parent)
+        except OSError:
+            pass
+
+    # 2. Existing dojo photo roots (raw 5s training clips / GIFs inside blog & band folders)
+    if not dedicated_only:
+        for root in _candidate_photo_roots():
+            try:
+                for r, _ds, fs in os.walk(root):
+                    rel_parent = os.path.basename(r)
+                    for fn in sorted(fs):
+                        if fn.startswith("."):
+                            continue
+                        _consider_file(os.path.join(r, fn), base_bonus=2, folder_hint=rel_parent)
+            except OSError:
+                pass
+
+    if not candidates:
+        return []
+
+    if dedicated_only:
+        # Fair LRU rotation across user-curated clips: unused clips first, then topic match, then oldest-used
+        candidates.sort(key=lambda item: (item[1], item[0], item[2], item[3]))
+    else:
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+
+    picked: List[str] = []
+    seen_basenames: Set[str] = set()
+    for _, _, _, bn, abs_p in candidates:
+        # Deduplicate identical clip copies across blog & band folders (e.g. same trailing stem)
+        stem_key = re.sub(r"^(?:양양v\d+_\d+_|[0-9]{2}_)+", "", _nfc(bn).lower())
+        if stem_key in seen_basenames:
+            continue
+        seen_basenames.add(stem_key)
+        picked.append(abs_p)
+        if len(picked) >= want:
+            break
+    return picked
 
 
 def _get_series_state_path() -> str:

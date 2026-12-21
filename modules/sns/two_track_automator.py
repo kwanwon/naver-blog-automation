@@ -13,7 +13,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from modules.sns.blog_to_shorts import enqueue_shorts_draft, load_draft_queue, plan_blog_to_shorts
-from modules.sns.media_utils import IMAGE_EXTS, VIDEO_EXTS
+from modules.sns.media_utils import IMAGE_EXTS, MOTION_EXTS, VIDEO_EXTS
 from modules.sns.privacy_blur import protect_media_paths_privacy
 from modules.sns.shorts_pipeline import build_storyboard
 from utils.path_utils import get_app_data_dir, get_config_dir
@@ -140,6 +140,57 @@ def save_auto_shorts_target_duration(
     return clean_sec
 
 
+def get_band_shorts_target_duration(settings_path: Optional[str] = None) -> int:
+    """Return configured target duration in seconds for daily Band auto-Shorts (falls back to auto_shorts_target_sec)."""
+    data = load_sns_automation_settings(settings_path=settings_path)
+    if data and "band_shorts_target_sec" in data:
+        try:
+            raw = int(float(data.get("band_shorts_target_sec")))
+            return 0 if raw <= 0 else max(20, min(75, raw))
+        except Exception:
+            pass
+    return get_auto_shorts_target_duration(settings_path=settings_path)
+
+
+def save_band_shorts_target_duration(
+    target_sec: int,
+    settings_path: Optional[str] = None,
+) -> int:
+    """Persist Band-dedicated auto-Shorts target duration safely without clobbering blog duration or other settings."""
+    raw = int(target_sec)
+    clean_sec = 0 if raw <= 0 else max(20, min(75, raw))
+    update_sns_automation_settings(
+        {"band_shorts_target_sec": clean_sec},
+        settings_path=settings_path,
+    )
+    return clean_sec
+
+
+def get_stock_media_settings(settings_path: Optional[str] = None) -> Dict[str, bool]:
+    """Return B-plan toggles (reaction GIF stickers / free stock video). Stickers default ON; stock video defaults OFF (needs human preview)."""
+    data = load_sns_automation_settings(settings_path=settings_path)
+    return {
+        "stickers_enabled": bool(data.get("stock_stickers_enabled", True)),
+        "stock_videos_enabled": bool(data.get("stock_videos_enabled", False)),
+    }
+
+
+def save_stock_media_settings(
+    *,
+    stickers_enabled: Optional[bool] = None,
+    stock_videos_enabled: Optional[bool] = None,
+    settings_path: Optional[str] = None,
+) -> Dict[str, bool]:
+    updates: Dict[str, Any] = {}
+    if stickers_enabled is not None:
+        updates["stock_stickers_enabled"] = bool(stickers_enabled)
+    if stock_videos_enabled is not None:
+        updates["stock_videos_enabled"] = bool(stock_videos_enabled)
+    if updates:
+        update_sns_automation_settings(updates, settings_path=settings_path)
+    return get_stock_media_settings(settings_path=settings_path)
+
+
 def get_studio_ui_defaults(settings_path: Optional[str] = None) -> Dict[str, str]:
     """Return persisted Step 1 Studio dropdown defaults (theme, pace, voice, bgm)."""
     data = load_sns_automation_settings(settings_path=settings_path)
@@ -263,7 +314,7 @@ def record_band_field_media(
     if is_morning or norm_type in _MORNING_TASK_TYPES or "아침" in str(task_type or ""):
         return {"recorded": 0, "skipped_reason": "morning_excluded", "pool_count": 0}
 
-    supported = IMAGE_EXTS | VIDEO_EXTS
+    supported = IMAGE_EXTS | VIDEO_EXTS | MOTION_EXTS
     valid_paths = [
         os.path.abspath(str(p))
         for p in (media_paths or [])
@@ -310,7 +361,7 @@ def record_band_field_media(
                 "staged_path": dest_path,
                 "orig_name": bn,
                 "size": fsize,
-                "is_video": ext in VIDEO_EXTS,
+                "is_video": ext in (VIDEO_EXTS | MOTION_EXTS),
                 "memo": clean_memo,
                 "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             })
@@ -420,7 +471,7 @@ def build_daily_band_digest_draft(
         raw_target_dur = (
             float(target_duration_sec)
             if target_duration_sec is not None
-            else float(get_auto_shorts_target_duration(settings_path=settings_path))
+            else float(get_band_shorts_target_duration(settings_path=settings_path))
         )
         eff_target_dur = raw_target_dur if raw_target_dur > 0.0 else 40.0
         sb = build_storyboard(
@@ -552,7 +603,7 @@ def _stage_blog_source_images(image_paths: Optional[Sequence[str]], stage_root: 
     valid = [
         os.path.abspath(str(p))
         for p in image_paths
-        if p and os.path.isfile(str(p)) and os.path.splitext(str(p))[1].lower() in (IMAGE_EXTS | VIDEO_EXTS)
+        if p and os.path.isfile(str(p)) and os.path.splitext(str(p))[1].lower() in (IMAGE_EXTS | VIDEO_EXTS | MOTION_EXTS)
     ]
     if not valid:
         return []

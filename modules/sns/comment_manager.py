@@ -112,6 +112,42 @@ def _get_comment_inbox_path() -> str:
     return os.path.join(get_config_dir(), "sns_comment_inbox.json")
 
 
+def parse_comment_timestamp(ts_str: Any) -> float:
+    """Parse ISO-8601 comment timestamps (Z, +0000, +09:00, or naive local ISO) into epoch seconds."""
+    s = str(ts_str or "").strip()
+    if not s:
+        return 0.0
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    else:
+        s = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", s)
+    try:
+        dt = datetime.fromisoformat(s)
+        return float(dt.timestamp())
+    except Exception:
+        pass
+    try:
+        dt = datetime.strptime(s[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+        return float(dt.timestamp())
+    except Exception:
+        return 0.0
+
+
+def sort_comments_newest_first(
+    items: Sequence[Dict[str, Any]],
+    *,
+    attention_first: bool = False,
+) -> List[Dict[str, Any]]:
+    """Return comments sorted strictly newest-first by published_at (with optional unresolved-attention priority)."""
+    def _sort_key(item: Dict[str, Any]) -> tuple:
+        attn_rank = (0 if item.get("needs_attention") and not item.get("resolved") else 1) if attention_first else 0
+        pub_ts = parse_comment_timestamp(item.get("published_at") or item.get("created_at") or "")
+        sync_ts = parse_comment_timestamp(item.get("synced_at") or item.get("replied_at") or "")
+        return (attn_rank, -pub_ts, -sync_ts)
+
+    return sorted(list(items), key=_sort_key)
+
+
 def load_comment_inbox(inbox_path: Optional[str] = None) -> List[Dict[str, Any]]:
     path = os.path.abspath(inbox_path) if inbox_path else _get_comment_inbox_path()
     with _INBOX_LOCK:
@@ -826,8 +862,7 @@ def sync_and_triage_comments(
         by_key[key] = entry
 
     with _INBOX_LOCK:
-        merged = list(by_key.values())
-        merged.sort(key=lambda x: (0 if x.get("needs_attention") and not x.get("resolved") else 1, x.get("synced_at", "")), reverse=False)
+        merged = sort_comments_newest_first(list(by_key.values()), attention_first=True)
         save_comment_inbox(merged, inbox_path=inbox_path)
     if new_tips_count > 0:
         with _TIP_LOCK:

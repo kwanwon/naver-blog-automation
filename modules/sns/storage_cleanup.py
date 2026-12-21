@@ -244,6 +244,11 @@ def _collect_protected_targets(
                 np = _norm_path(mpath)
                 if np:
                     protected_files.add(np)
+                    spec_cand = f"{os.path.splitext(mpath)[0]}.spec.json"
+                    if os.path.isfile(spec_cand):
+                        np_spec = _norm_path(spec_cand)
+                        if np_spec:
+                            protected_files.add(np_spec)
                     parent_dir = _norm_path(os.path.dirname(mpath))
                     if parent_dir and norm_pool_root and parent_dir.startswith(norm_pool_root + os.sep):
                         protected_dirs.add(parent_dir)

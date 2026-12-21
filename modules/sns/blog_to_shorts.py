@@ -31,7 +31,8 @@ from modules.sns.shorts_pipeline import (
 from modules.sns.sns_copywriter import _resolve_api_keys, _strip_json_fences, get_gemini_model
 from modules.sns.sns_dispatcher import publish_video_to_platforms
 from modules.sns.storage_cleanup import remove_managed_output_artifacts
-from modules.sns.topic_matcher import match_topic_media
+from modules.sns.stock_media import pick_free_stock_video, pick_reaction_sticker
+from modules.sns.topic_matcher import match_topic_media, pick_dojo_motion_clips
 from modules.sns.visual_cards import materialize_visual_card
 from utils.path_utils import get_app_data_dir, get_config_dir
 
@@ -176,6 +177,184 @@ def estimate_blog_parts(title: str, body: str, target_duration_sec: float = 40.0
     return 3, f"초장문 심층 정보글 3부작 구성 (각 {lo}~{hi}초 · 약 {t_int}초)"
 
 
+_BANNED_BLOG_CTA_EXACT = (
+    "우리 아이 성장 고민, 댓글로 나눠주세요",
+    "우리 아이 성장 고민, 댓글로 자유롭게 나눠주세요",
+    "우리 아이 성장 고민 댓글로 나눠주세요",
+    "우리 아이 운동 고민, 댓글로 남겨주세요",
+    "궁금한 점은 댓글로 물어보세요",
+    "궁금한 점은 댓글로 남겨주세요",
+    "여러분 생각은? 댓글로 알려주세요",
+    "여러분 생각은? 댓글로 남겨주세요",
+)
+
+_REPEATED_NARR_CTA_RE = re.compile(
+    r"(?:\s*(?:우리\s*아이\s*(?:성장|운동)\s*고민[,\s]*(?:지금\s*바로\s*)?(?:자유롭게\s*)?댓글로\s*(?:나눠|남겨|알려)주세요[.!?]?))$"
+)
+
+
+def _norm_cta_key(text: str) -> str:
+    return re.sub(r"[^가-힣0-9a-zA-Z]+", "", str(text or "").strip().lower())
+
+
+def _load_recent_blog_ending_ctas(limit: int = 10, queue_path: Optional[str] = None) -> List[str]:
+    """Load recent blog/shorts ending_cta phrases from draft queue to prevent repetition."""
+    out: List[str] = []
+    seen: set[str] = set()
+    try:
+        items = load_draft_queue(queue_path=queue_path)
+    except Exception:
+        return out
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        src = str(entry.get("source_type") or "").strip().lower()
+        if src in ("news", "field_reel", "drive_reel"):
+            continue
+        sb = entry.get("storyboard")
+        if not isinstance(sb, dict):
+            continue
+        cta = str(sb.get("ending_cta") or "").strip()
+        nk = _norm_cta_key(cta)
+        if cta and nk and nk not in seen:
+            seen.add(nk)
+            out.append(cta)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _extract_cta_topic_phrase(title: str, body: str = "") -> str:
+    """Extract a concise 2-10 char Korean topic phrase from blog title/body for tailored CTAs."""
+    clean = re.sub(r"#(?:shorts|쇼츠|reels|릴스)\b", "", str(title or ""), flags=re.I)
+    clean = re.sub(r"[\(\[\{]\s*\d+\s*(?:/\s*\d+\s*)?부\s*[\)\]\}]", "", clean)
+    clean = re.sub(r"\d+\s*부\b", "", clean)
+    clean = re.sub(r"[^가-힣0-9A-Za-z\s]", " ", clean)
+    clean = " ".join(clean.split()).strip()
+
+    keyword_pairs = (
+        ("거북목", "거북목 예방"),
+        ("자세", "바른 자세"),
+        ("비만", "아이 비만 관리"),
+        ("집중력", "아이 집중력"),
+        ("부상", "부상 예방"),
+        ("낙법", "안전 낙법"),
+        ("호신술", "호신술 습관"),
+        ("대련", "대련 반응력"),
+        ("두뇌", "아이 두뇌 발달"),
+        ("키성장", "아이 키성장"),
+        ("성장판", "성장판 자극"),
+        ("줄넘기", "줄넘기 습관"),
+        ("호흡", "바른 호흡법"),
+        ("체력", "기초 체력"),
+        ("감정", "감정 조절"),
+        ("자신감", "아이 자신감"),
+        ("균형", "균형 감각"),
+        ("스트레칭", "스트레칭 습관"),
+    )
+    src_blob = f"{clean} {str(body or '')[:200]}"
+    for needle, label in keyword_pairs:
+        if needle in clean:
+            return label
+    for needle, label in keyword_pairs:
+        if needle in src_blob:
+            return label
+
+    stop = {"우리", "아이", "초등학생", "초등", "방법", "이유", "진짜", "핵심", "원리", "건강하게", "키우는", "법", "관리하세요"}
+    toks = [t for t in clean.split() if len(t) >= 2 and t not in stop]
+    if toks:
+        phrase = " ".join(toks[:2])
+        if len(phrase) <= 10:
+            return phrase
+        return toks[0][:10]
+    return "아이 운동 습관"
+
+
+def _is_repeated_or_banned_blog_cta(
+    cta: str,
+    recent_ctas: Sequence[str],
+    title: str = "",
+    body: str = "",
+    part_num: int = 1,
+    n_parts: int = 1,
+) -> bool:
+    clean = str(cta or "").strip()
+    if not clean:
+        return True
+    nk = _norm_cta_key(clean)
+    if not nk:
+        return True
+    for banned in _BANNED_BLOG_CTA_EXACT:
+        if nk == _norm_cta_key(banned):
+            return True
+    # Guard against LLM blindly copying "아이 집중력" into non-focus topics
+    src_blob = f"{title} {body}"
+    if part_num < n_parts and "집중력" in clean and "집중" not in src_blob:
+        return True
+    if part_num < n_parts and f"{part_num + 1}부" not in clean and f"{part_num + 1}편" not in clean:
+        return True
+    recent_keys = {_norm_cta_key(r) for r in (recent_ctas or []) if r}
+    if nk in recent_keys:
+        return True
+    # Token overlap guard against near-duplicates of recent CTAs
+    cand_toks = set(re.findall(r"[가-힣]{2,}", clean))
+    if len(cand_toks) >= 3:
+        for r in (recent_ctas or []):
+            r_toks = set(re.findall(r"[가-힣]{2,}", str(r or "")))
+            if len(r_toks) >= 3:
+                inter = len(cand_toks & r_toks)
+                if inter / float(max(len(cand_toks), len(r_toks))) >= 0.78:
+                    return True
+    return False
+
+
+def _pick_varied_blog_ending_cta(
+    title: str,
+    body: str,
+    part_num: int,
+    n_parts: int,
+    recent_ctas: Sequence[str] = (),
+    candidate: str = "",
+) -> str:
+    """Return a topic-tailored, non-repeating ending CTA for blog Shorts."""
+    clean_cand = _trim_balanced_text(str(candidate or "").replace("*", "").strip(), 30)
+    if clean_cand and not _is_repeated_or_banned_blog_cta(
+        clean_cand, recent_ctas, title=title, body=body, part_num=part_num, n_parts=n_parts
+    ):
+        return clean_cand
+
+    kw = _extract_cta_topic_phrase(title, body)
+    next_p = part_num + 1
+    if part_num < n_parts:
+        pool = [
+            f"{next_p}부에서 {kw} 실전 변화 확인!",
+            f"이어지는 {next_p}부, {kw} 핵심 정리!",
+            f"{kw} 진짜 변화는 {next_p}부에서!",
+            f"{next_p}부에서 {kw} 원리 더 깊게!",
+            f"다음 {next_p}부, {kw} 체크 포인트!",
+            f"{next_p}부에서 {kw} 일상 적용법 계속!",
+        ]
+    else:
+        pool = [
+            f"우리 아이 {kw}, 요즘 어떤가요?",
+            f"{kw} 고민, 편하게 댓글 남겨요!",
+            f"{kw}에서 가장 어려운 점은 뭔가요?",
+            f"오늘 {kw} 포인트, 저장해 두세요!",
+            f"{kw} 경험, 댓글로 함께 나눠요!",
+            f"우리 아이 {kw} 습관, 체크해 보세요!",
+            f"{kw} 궁금한 점 질문 남겨주세요!",
+            f"다음엔 어떤 {kw} 주제가 궁금하세요?",
+        ]
+
+    seed = sum(ord(ch) for ch in f"{title}:{part_num}:{len(recent_ctas)}")
+    recent_keys = {_norm_cta_key(r) for r in (recent_ctas or []) if r}
+    for offset in range(len(pool)):
+        cand = _trim_balanced_text(pool[(seed + offset) % len(pool)], 30)
+        if _norm_cta_key(cand) not in recent_keys:
+            return cand
+    return _trim_balanced_text(pool[seed % len(pool)], 30)
+
+
 def _call_gemini_blog_parts(
     title: str,
     body: str,
@@ -183,6 +362,7 @@ def _call_gemini_blog_parts(
     scenes_per_part: int,
     dojang_name: str,
     target_duration_sec: float = 40.0,
+    recent_ctas: Optional[Sequence[str]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     gemini_key, _ = _resolve_api_keys()
     if not gemini_key:
@@ -228,6 +408,13 @@ def _call_gemini_blog_parts(
 - 블로그 제목의 핵심 주제를 1부(아이 성장·발달의 중요성과 핵심 원리) → 중간 부(종목·수련이 두뇌·신체 발달에 주는 심층 효과) → 마지막 부(일상·학습·정서 변화와 부모·지도자의 성장 관점) 순서로 군더더기 없이 분배하세요.
 - 각 부의 index 2와 마지막 부의 index 4에는 `compare_table` 또는 `key_points` 중심의 visual_cards를 설계하세요(억지 '집에서 1분 홈 루틴' 카드 금지)."""
 
+    recent_cta_list = [str(c).strip() for c in (recent_ctas or []) if str(c).strip()][:6]
+    recent_cta_note = (
+        f" 최근 이미 사용한 아래 문구들과 절대 겹치지 마세요: {', '.join(repr(c) for c in recent_cta_list)}."
+        if recent_cta_list
+        else ""
+    )
+
     prompt = f"""당신은 아이들의 성장과 두뇌·정서 발달을 깊이 연구하고 현장에서 지도하는 신뢰감 있는 전문 지도자이자, 학부모가 끝까지 시청하며 저장·공유하는 **약 {t_int}초({lo_sec}~{hi_sec}초)** 숏폼 기획자입니다. (블로그 정보성 글의 화자와 100% 동일한 시선과 통일성을 유지하세요.)
 아래 블로그 정보성 글을 바탕으로 {part_desc} 쇼츠 대본과 화면용 인포그래픽 카드 기획안을 JSON으로 작성하세요.
 도장명: {dojo}
@@ -257,7 +444,9 @@ def _call_gemini_blog_parts(
 6. visual_cards 규칙 (도장 사진이 있어도 학부모 이해·저장을 돕기 위해 편당 1~2장 필수 생성!):
    - `kind`: **`"compare_table"`** (발달·변화 비교표: `left_title`, `left_items` 2~3개, `right_title`, `right_items` 2~3개) / **`"key_points"`** (부모·지도자 핵심 발달 기준: `items` 3개)를 기본으로 사용하세요. (`"step_guide"`는 본문 핵심 자체가 명확한 단계별 가이드일 때만 선택 사용하며, 억지 '1분 홈 루틴' 카드는 절대 만들지 마세요.)
    - 카드 안의 모든 텍스트는 큰 글씨로 시원하게 읽히도록 **각 항목 14~22자 이내**로 핵심 정보만 간결하고 굵직하게 쓰세요.
-7. 마지막 부가 아닌 편(1부 등)의 ending_cta는 다음 부의 **심화 내용**을 예고하세요(예: "2부에서 아이 집중력·일상 변화까지 심화 해설!"). 마지막 부는 학부모·시청자 생각/경험을 묻는 자연스러운 질문 1줄(예: "우리 아이 성장 고민, 댓글로 나눠주세요!").
+7. ending_cta & 마지막 컷 마무리 규칙 (매 영상 완전히 다르게!):
+   - 마지막 부가 아닌 편(1부 등)의 ending_cta는 반드시 **이번 블로그 제목('{title}')의 실제 다음 부 핵심 주제**만 예고하세요(글과 무관한 '아이 집중력' 같은 단어 복붙 절대 금지, 반드시 '{n_parts if n_parts == 2 else 2}부' 등 다음 회차 번호 포함).
+   - 마지막 부(또는 단편)의 ending_cta와 마지막 컷 내레이션 끝맺음은 이번 글의 구체적 주제어를 담아 매번 완전히 새로운 질문·공감 문장으로 쓰세요. '우리 아이 성장 고민, 댓글로 나눠주세요' 같은 상투적 복붙 문구 절대 금지!{recent_cta_note}
 8. title 끝에는 반드시 '#Shorts'를 붙이세요.
 9. 2부작 이상 시리즈일 때는 1부와 2부 썸네일이 한눈에 이어지는 시리즈로 보이도록 **반드시 이번 블로그 제목의 핵심 주제로만** 공통 짧은 시리즈 제목 `"series_short_title"`(8~14자)을 모든 편에 동일하게 넣고(다른 주제 예시 복사 절대 금지!), 2부 이상의 hook_text/thumbnail_title에도 시리즈 연관성과 '2부'가 자연스럽게 드러나게 쓰세요.
 
@@ -395,11 +584,13 @@ def _split_body_for_fallback(
             )
             narrations.append(_normalize_narration_sentence(tight_nar))
 
-        is_last = part_num == n_parts
-        ending_cta = (
-            "우리 아이 성장 고민, 댓글로 나눠주세요!"
-            if is_last
-            else f"{part_num + 1}부에서 더 깊은 성장 원리가 이어집니다!"
+        ending_cta = _pick_varied_blog_ending_cta(
+            title=clean_title,
+            body=body,
+            part_num=part_num,
+            n_parts=n_parts,
+            recent_ctas=[],
+            candidate="",
         )
         ep_tag = f" ({part_num}/{n_parts}부)" if n_parts > 1 else ""
         safe_title = clean_title.replace("*", "").strip()
@@ -530,6 +721,9 @@ def plan_blog_to_shorts(
     visual_budget_path: Optional[str] = None,
     auto_privacy_blur: bool = True,
     target_duration_sec: float = 40.0,
+    include_motion_clips: Optional[bool] = None,
+    include_reaction_stickers: Optional[bool] = None,
+    include_stock_videos: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Convert an informative blog post + matching dojo photos into 1..max_parts ~40s Shorts storyboards."""
     eff_target = (
@@ -571,8 +765,17 @@ def plan_blog_to_shorts(
     outro_cfg.enabled = False
     dojo = (dojang_name or outro_cfg.dojang_name or "라이온 체육관").strip()
 
+    recent_ctas = _load_recent_blog_ending_ctas(limit=10)
     ai_parts = (
-        _call_gemini_blog_parts(title, body, n_parts, scenes_per_part, dojo, target_duration_sec=eff_target)
+        _call_gemini_blog_parts(
+            title,
+            body,
+            n_parts,
+            scenes_per_part,
+            dojo,
+            target_duration_sec=eff_target,
+            recent_ctas=recent_ctas,
+        )
         if use_ai
         else None
     )
@@ -600,9 +803,45 @@ def plan_blog_to_shorts(
             canonical_series_name = series_title
     theme = "series" if n_parts > 1 else "kids"
 
+    motion_clips: List[str] = []
+    if include_motion_clips is not False:
+        has_existing_motion = any(detect_media_type(p) == "video" for p in resolved_media if os.path.isfile(p))
+        if not has_existing_motion:
+            try:
+                motion_clips = pick_dojo_motion_clips(
+                    topic=series_title,
+                    max_clips=max(2, n_parts * 2),
+                    exclude_paths=resolved_media,
+                    dedicated_only=True,
+                )
+            except Exception as mc_err:
+                print(f"[Step 2] [BlogToShorts] 도장 모션 클립 조회 건너뜀: {mc_err}")
+
+    if include_reaction_stickers is None or include_stock_videos is None:
+        try:
+            from modules.sns.two_track_automator import get_stock_media_settings
+
+            _sm_cfg = get_stock_media_settings()
+        except Exception:
+            _sm_cfg = {"stickers_enabled": True, "stock_videos_enabled": False}
+        if include_reaction_stickers is None:
+            include_reaction_stickers = bool(_sm_cfg.get("stickers_enabled", True))
+        if include_stock_videos is None:
+            include_stock_videos = bool(_sm_cfg.get("stock_videos_enabled", False))
+
+    stock_video_path = ""
+    if include_stock_videos and use_ai:
+        try:
+            stock_video_path = pick_free_stock_video(series_title, body, allow_remote=True, exclude_paths=resolved_media)
+        except Exception as sv_err:
+            print(f"[Step 2] [BlogToShorts] 무료 스톡 영상 조회 건너뜀: {sv_err}")
+            stock_video_path = ""
+
     storyboards: List[ShortsStoryboard] = []
     media_cursor = 0
+    motion_cursor = 0
     used_ai_illust_path = str(shared_illustration_path or "").strip()
+    session_used_ctas: List[str] = list(recent_ctas)
 
     for p_idx, p_data in enumerate(parts_payload):
         part_num = p_idx + 1
@@ -665,6 +904,21 @@ def plan_blog_to_shorts(
                 if card_path and os.path.isfile(card_path):
                     card_map[s_idx] = card_path
 
+        motion_slot_map: Dict[int, str] = {}
+        if motion_clips:
+            avail_slots = [s_i for s_i in (1, 3, 4) if s_i < scenes_per_part and s_i not in card_map]
+            max_mix = min(2, len(avail_slots), len(motion_clips))
+            for slot_i in avail_slots[:max_mix]:
+                motion_slot_map[slot_i] = motion_clips[motion_cursor % len(motion_clips)]
+                motion_cursor += 1
+
+        stock_slot_idx = -1
+        if stock_video_path and p_idx == 0 and os.path.isfile(stock_video_path):
+            for cand_slot in (3, 1):
+                if cand_slot < scenes_per_part and cand_slot not in card_map and cand_slot not in motion_slot_map:
+                    stock_slot_idx = cand_slot
+                    break
+
         scenes: List[SceneItem] = []
         base_scene_dur = round(
             max(2.5, min(9.5, (eff_target + max(0, scenes_per_part - 1) * 0.22) / float(max(1, scenes_per_part)))),
@@ -680,6 +934,16 @@ def plan_blog_to_shorts(
             if s_idx in card_map:
                 mpath = card_map[s_idx]
                 mtype = "image"
+                motion = "none"
+                keep_orig = False
+            elif s_idx in motion_slot_map:
+                mpath = motion_slot_map[s_idx]
+                mtype = "video"
+                motion = "none"
+                keep_orig = False
+            elif s_idx == stock_slot_idx:
+                mpath = stock_video_path
+                mtype = "video"
                 motion = "none"
                 keep_orig = False
             else:
@@ -703,6 +967,38 @@ def plan_blog_to_shorts(
                 )
             )
 
+        if include_reaction_stickers:
+            placed_slots: List[int] = []
+            used_stickers: List[str] = []
+            for cand_slot in (0, 3, 5, 2, 4, 1):
+                if len(placed_slots) >= 2:
+                    break
+                if cand_slot >= len(scenes) or cand_slot in card_map:
+                    continue
+                if any(abs(cand_slot - ps) < 2 for ps in placed_slots):
+                    continue
+                cand_scene = scenes[cand_slot]
+                if cand_scene.media_type != "image":
+                    continue
+                try:
+                    stk = pick_reaction_sticker(
+                        series_title,
+                        cand_scene.caption,
+                        cand_scene.narration,
+                        cand_slot,
+                        scenes_per_part,
+                        allow_remote=bool(use_ai),
+                        exclude_paths=used_stickers,
+                    )
+                except Exception as stk_err:
+                    print(f"[Step 2] [BlogToShorts] 리액션 스티커 건너뜀: {stk_err}")
+                    stk = ""
+                if stk and os.path.isfile(stk):
+                    cand_scene.sticker_path = stk
+                    cand_scene.sticker_pos = "top_right" if not placed_slots else "top_left"
+                    placed_slots.append(cand_slot)
+                    used_stickers.append(stk)
+
         mood = str(p_data.get("mood") or "warm").strip().lower()
         if mood not in ("energetic", "warm", "epic", "news", "jump", "fun"):
             mood = "warm"
@@ -718,6 +1014,22 @@ def plan_blog_to_shorts(
         if not ep_tags:
             ep_tags = ["어린이성장", "합기도", "쇼츠"]
 
+        varied_ending_cta = _pick_varied_blog_ending_cta(
+            title=series_title,
+            body=body,
+            part_num=part_num,
+            n_parts=n_parts,
+            recent_ctas=session_used_ctas,
+            candidate=str(p_data.get("ending_cta") or ""),
+        )
+        session_used_ctas.insert(0, varied_ending_cta)
+
+        if scenes and part_num == n_parts:
+            last_n = scenes[-1].narration
+            cleaned_last_n = _REPEATED_NARR_CTA_RE.sub("", last_n).strip()
+            if cleaned_last_n and cleaned_last_n != last_n:
+                scenes[-1].narration = _normalize_narration_sentence(cleaned_last_n)
+
         effective_series_name = canonical_series_name if n_parts > 1 else ""
         sb = ShortsStoryboard(
             mode="auto",
@@ -729,7 +1041,7 @@ def plan_blog_to_shorts(
             episode_summary=f"{effective_series_name} {part_num}/{n_parts}부" if n_parts > 1 else series_title,
             hook_text=_trim_balanced_text(str(p_data.get("hook_text") or series_title), 22),
             thumbnail_title=_trim_balanced_text(str(p_data.get("thumbnail_title") or series_title), 30),
-            ending_cta=_trim_balanced_text(str(p_data.get("ending_cta") or "궁금한 점은 댓글로 물어보세요!"), 30),
+            ending_cta=varied_ending_cta,
             title=str(p_data.get("title") or f"{series_title} #Shorts"),
             description=str(p_data.get("description") or series_title),
             hashtags=ep_tags,

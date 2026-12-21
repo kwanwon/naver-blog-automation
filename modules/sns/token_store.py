@@ -20,6 +20,7 @@ _STORE_LOCK = threading.RLock()
 
 _YOUTUBE_SECRET_FIELDS = ("token_json",)
 _META_SECRET_FIELDS = ("app_secret", "user_access_token", "page_access_token")
+_STOCK_SECRET_FIELDS = ("pixabay_api_key", "pexels_api_key", "giphy_api_key")
 _PBKDF2_ITERATIONS = 120_000
 
 
@@ -38,8 +39,13 @@ def _default_youtube_slot() -> Dict[str, str]:
     }
 
 
+def _default_stock_slot() -> Dict[str, str]:
+    return {"pixabay_api_key": "", "pexels_api_key": "", "giphy_api_key": ""}
+
+
 def _default_payload() -> Dict[str, Any]:
     return {
+        "stock_media": _default_stock_slot(),
         "youtube": _default_youtube_slot(),
         "youtube_news": _default_youtube_slot(),
         "meta": {
@@ -74,10 +80,13 @@ def load_sns_credentials(config_path: Optional[str] = None) -> Dict[str, Any]:
             yt_raw = raw.get("youtube") if isinstance(raw.get("youtube"), dict) else {}
             yt_news_raw = raw.get("youtube_news") if isinstance(raw.get("youtube_news"), dict) else {}
             meta_raw = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+            stock_raw = raw.get("stock_media") if isinstance(raw.get("stock_media"), dict) else {}
 
             yt_dec = deobfuscate_dict_fields(yt_raw)
             yt_news_dec = deobfuscate_dict_fields(yt_news_raw)
             meta_dec = deobfuscate_dict_fields(meta_raw)
+            stock_dec = deobfuscate_dict_fields(stock_raw)
+            base["stock_media"].update({k: str(v or "") for k, v in stock_dec.items() if k in base["stock_media"]})
 
             base["youtube"].update({k: str(v or "") for k, v in yt_dec.items() if k in base["youtube"]})
             base["youtube_news"].update({k: str(v or "") for k, v in yt_news_dec.items() if k in base["youtube_news"]})
@@ -96,7 +105,9 @@ def save_sns_credentials(data: Dict[str, Any], config_path: Optional[str] = None
     yt_in = data.get("youtube") if isinstance(data.get("youtube"), dict) else {}
     yt_news_in = data.get("youtube_news") if isinstance(data.get("youtube_news"), dict) else {}
     meta_in = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    stock_in = data.get("stock_media") if isinstance(data.get("stock_media"), dict) else {}
 
+    base["stock_media"].update({k: str(v or "") for k, v in stock_in.items() if k in base["stock_media"]})
     base["youtube"].update({k: str(v or "") for k, v in yt_in.items() if k in base["youtube"]})
     base["youtube_news"].update({k: str(v or "") for k, v in yt_news_in.items() if k in base["youtube_news"]})
     base["meta"].update({k: str(v or "") for k, v in meta_in.items() if k in base["meta"]})
@@ -105,6 +116,7 @@ def save_sns_credentials(data: Dict[str, Any], config_path: Optional[str] = None
         "youtube": obfuscate_dict_fields(base["youtube"], list(_YOUTUBE_SECRET_FIELDS)),
         "youtube_news": obfuscate_dict_fields(base["youtube_news"], list(_YOUTUBE_SECRET_FIELDS)),
         "meta": obfuscate_dict_fields(base["meta"], list(_META_SECRET_FIELDS)),
+        "stock_media": obfuscate_dict_fields(base["stock_media"], list(_STOCK_SECRET_FIELDS)),
     }
 
     with _STORE_LOCK:
@@ -160,6 +172,33 @@ def save_meta_config(meta_cfg: Dict[str, Any], config_path: Optional[str] = None
             cur["token_invalidated"] = ""
             cur["token_invalid_reason"] = ""
         data["meta"] = cur
+        save_sns_credentials(data, config_path=config_path)
+
+
+def get_stock_media_keys(config_path: Optional[str] = None) -> Dict[str, str]:
+    """Return free stock API keys (saved value first, then PIXABAY/PEXELS/GIPHY env vars). Never logs values."""
+    saved = dict(load_sns_credentials(config_path=config_path).get("stock_media") or {})
+    env_names = {
+        "pixabay_api_key": "PIXABAY_API_KEY",
+        "pexels_api_key": "PEXELS_API_KEY",
+        "giphy_api_key": "GIPHY_API_KEY",
+    }
+    out: Dict[str, str] = {}
+    for field, env_name in env_names.items():
+        val = str(saved.get(field) or "").strip()
+        if not val:
+            val = str(os.environ.get(env_name) or "").strip()
+        out[field] = val
+    return out
+
+
+def save_stock_media_keys(keys: Dict[str, Any], config_path: Optional[str] = None) -> None:
+    """Persist (encrypted) free stock API keys. Missing fields keep their stored value."""
+    with _STORE_LOCK:
+        data = load_sns_credentials(config_path=config_path)
+        cur = dict(data.get("stock_media") or _default_stock_slot())
+        cur.update({k: str(v or "").strip() for k, v in keys.items() if k in cur})
+        data["stock_media"] = cur
         save_sns_credentials(data, config_path=config_path)
 
 

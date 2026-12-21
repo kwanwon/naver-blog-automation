@@ -41,6 +41,7 @@ VALID_VOICES = (
 )
 VALID_CAPTION_MODES = ("auto", "summary", "full", "snapshot")
 VALID_SCORE_SIDES = ("blue", "red", "gold")
+VALID_STICKER_POS = ("top_right", "top_left", "mid_right", "bottom_right")
 
 
 def _coerce_rgb(value: Any, default: Tuple[int, int, int]) -> Tuple[int, int, int]:
@@ -109,6 +110,8 @@ class SceneItem:
     score_popup_side: str = "blue"
     coach_note: str = ""
     score_popups: List[Dict[str, Any]] = field(default_factory=list)
+    sticker_path: str = ""
+    sticker_pos: str = "top_right"
 
     def __post_init__(self) -> None:
         self.media_type = self.media_type if self.media_type in VALID_MEDIA_TYPES else "image"
@@ -154,6 +157,9 @@ class SceneItem:
                 }
             )
         self.score_popups = cleaned_popups
+        self.sticker_path = _safe_str(self.sticker_path).strip()
+        st_pos = _safe_str(self.sticker_pos, "top_right").strip().lower()
+        self.sticker_pos = st_pos if st_pos in VALID_STICKER_POS else "top_right"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -186,6 +192,8 @@ class SceneItem:
             score_popup_side=_safe_str(data.get("score_popup_side"), "blue"),
             coach_note=_safe_str(data.get("coach_note"), ""),
             score_popups=list(data.get("score_popups")) if isinstance(data.get("score_popups"), list) else [],
+            sticker_path=_safe_str(data.get("sticker_path"), ""),
+            sticker_pos=_safe_str(data.get("sticker_pos"), "top_right"),
         )
 
 

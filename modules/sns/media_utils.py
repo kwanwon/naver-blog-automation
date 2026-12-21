@@ -20,6 +20,7 @@ from utils.path_utils import get_app_data_dir, get_resource_path, get_user_setti
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv"}
+MOTION_EXTS = {".gif"}
 BGM_EXTS = {".mp3", ".wav", ".m4a", ".aac"}
 
 _RMS_LEVEL_RE = re.compile(r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-inf)")
@@ -114,13 +115,31 @@ def find_ffprobe() -> str:
     return _find_binary("ffprobe")
 
 
+def is_animated_media(path: str) -> bool:
+    """Return True if path is a GIF or a multi-frame animated WebP image."""
+    if not path:
+        return False
+    ext = os.path.splitext(str(path))[1].lower()
+    if ext in MOTION_EXTS:
+        return True
+    if ext == ".webp" and os.path.isfile(path):
+        try:
+            with Image.open(path) as img:
+                return bool(getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1)
+        except Exception:
+            return False
+    return False
+
+
 def detect_media_type(path: str) -> str:
-    """Classify a file path as 'image' or 'video' by extension."""
+    """Classify a file path as 'image' or 'video' by extension (GIF/animated WebP -> 'video')."""
     ext = os.path.splitext(path)[1].lower()
+    if ext in VIDEO_EXTS or ext in MOTION_EXTS:
+        return "video"
+    if ext == ".webp" and is_animated_media(path):
+        return "video"
     if ext in IMAGE_EXTS:
         return "image"
-    if ext in VIDEO_EXTS:
-        return "video"
     raise ValueError(f"Unsupported media extension: {ext or '(none)'} ({path})")
 
 
@@ -195,6 +214,34 @@ def probe_media(path: str) -> Dict[str, Any]:
             "has_audio": False,
             "is_portrait": h >= w,
         }
+
+    if is_animated_media(path):
+        try:
+            with Image.open(path) as img:
+                w, h = img.size
+                n_frames = max(1, int(getattr(img, "n_frames", 1) or 1))
+                total_ms = 0
+                for fi in range(n_frames):
+                    try:
+                        img.seek(fi)
+                        d_ms = int(img.info.get("duration") or 100)
+                        total_ms += max(20, d_ms)
+                    except EOFError:
+                        break
+                    except Exception:
+                        total_ms += 100
+                dur_sec = max(0.5, round(total_ms / 1000.0, 3))
+            return {
+                "media_type": "video",
+                "width": int(w),
+                "height": int(h),
+                "duration": dur_sec,
+                "has_audio": False,
+                "is_portrait": h >= w,
+                "is_gif": True,
+            }
+        except Exception:
+            pass
 
     try:
         ffprobe = find_ffprobe()
@@ -495,10 +542,10 @@ def list_available_bgm() -> List[str]:
 
 
 def expand_media_inputs(paths: List[str]) -> List[str]:
-    """Expand files/directories into sorted list of supported image and video file paths."""
+    """Expand files/directories into sorted list of supported image, GIF, and video file paths."""
     collected: List[str] = []
     seen = set()
-    supported = IMAGE_EXTS | VIDEO_EXTS
+    supported = IMAGE_EXTS | VIDEO_EXTS | MOTION_EXTS
     for item in paths:
         if not item:
             continue
@@ -532,7 +579,7 @@ def _build_macos_applescript_types(allowed_extensions: Optional[Sequence[str]]) 
 
     ext_set = set(clean_exts)
     video_ext_names = {e.lstrip(".").lower() for e in VIDEO_EXTS}
-    image_ext_names = {e.lstrip(".").lower() for e in IMAGE_EXTS} | {"heic", "heif"}
+    image_ext_names = {e.lstrip(".").lower() for e in (IMAGE_EXTS | MOTION_EXTS)} | {"heic", "heif"}
 
     types: List[str] = []
     if ext_set & video_ext_names:
@@ -542,6 +589,9 @@ def _build_macos_applescript_types(allowed_extensions: Optional[Sequence[str]]) 
     if ext_set & image_ext_names:
         if "public.image" not in types:
             types.append("public.image")
+    if "gif" in ext_set:
+        if "com.compuserve.gif" not in types:
+            types.append("com.compuserve.gif")
     if "json" in ext_set:
         if "public.json" not in types:
             types.append("public.json")

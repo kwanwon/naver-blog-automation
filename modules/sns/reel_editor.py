@@ -96,6 +96,9 @@ REEL_PRESET_SPECS: Dict[str, Dict[str, Any]] = {
             "매트 위의 집중 · 라이온",
             "실전이 증명하는 순간 · 라이온",
             "긴장감 속 한 수 · 라이온",
+            "흔들림 없는 승부 · 라이온",
+            "끝까지 몰아붙인 집중력 · 라이온",
+            "땀으로 완성한 한 판 · 라이온",
         ],
         "fallback_title": "매트 위의 집중, 실전 한 수",
         "fallback_feed_caption": "매트 위에 서면 표정부터 달라집니다.\n거리와 타이밍을 읽는 짧은 순간, 오늘도 묵묵히 쌓이는 실전 감각.",
@@ -115,6 +118,10 @@ REEL_PRESET_SPECS: Dict[str, Dict[str, Any]] = {
         "fallback_endings": [
             "오늘도 에너지 가득한 도장 · 라이온",
             "웃음과 기합이 가득한 시간 · 라이온",
+            "활기차게 뛰노는 오늘 · 라이온",
+            "즐거운 땀방울의 기록 · 라이온",
+            "에너지가 넘치는 매트 위 · 라이온",
+            "함께 웃고 성장하는 하루 · 라이온",
         ],
         "fallback_title": "기합과 웃음이 가득한 오늘 도장",
         "fallback_feed_caption": "매트 위에서 신나게 뛰고 크게 소리 내는 시간.\n오늘도 도장 안이 활기찬 에너지로 가득 찼습니다.",
@@ -134,6 +141,10 @@ REEL_PRESET_SPECS: Dict[str, Dict[str, Any]] = {
         "fallback_endings": [
             "매일 조금씩 단단해지는 시간 · 라이온",
             "땀방울이 쌓이는 도장 · 라이온",
+            "기본기가 실력이 되는 순간 · 라이온",
+            "묵묵히 쌓아 올린 오늘 · 라이온",
+            "흔들림 없는 자세의 기록 · 라이온",
+            "어제보다 단단해진 오늘 · 라이온",
         ],
         "fallback_title": "땀방울이 쌓이는 오늘의 수련",
         "fallback_feed_caption": "화려하지 않아도 매일 같은 자리에서 쌓이는 기본기.\n땀 흘린 만큼 조금씩 단단해지는 매트 위의 시간.",
@@ -167,9 +178,12 @@ REEL_EVENT_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "fallback_hooks": ["이 한 수, 실전입니다", "매트 위 결정적 순간", "빈틈을 파고드는 타격"],
         "fallback_captions": ["순간의 거리 돌파", "결정적 유효타", "", "끝까지 몰아붙이는 집중력", ""],
         "fallback_endings": [
-            "매트 위의 집중 · 라이온",
+            "매트 위 뜨거운 승부 · 라이온",
             "승패를 넘어선 실전의 기록 · 라이온",
             "긴장감 속 결정적 한 수 · 라이온",
+            "끝까지 집중한 오늘의 한 판 · 라이온",
+            "실전에서 빛난 순간 · 라이온",
+            "흔들림 없는 승부의 기록 · 라이온",
         ],
         "fallback_title": "매트 위의 결정적 한 수, 실전 대련",
         "fallback_feed_caption": "매트 위에 서면 눈빛부터 달라집니다.\n거리와 타이밍을 읽고 들어가는 결정적 순간, 오늘도 실전에서 쌓이는 감각.",
@@ -197,6 +211,10 @@ REEL_EVENT_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "fallback_endings": [
             "무대 위 완벽한 한 수 · 라이온",
             "땀으로 완성한 시범의 순간 · 라이온",
+            "공기를 가른 짜릿한 임팩트 · 라이온",
+            "관중을 사로잡은 집중력 · 라이온",
+            "완벽한 타이밍의 기록 · 라이온",
+            "무대 위 빛난 팀워크 · 라이온",
         ],
         "fallback_title": "무대를 압도하는 합기도 시범 하이라이트",
         "fallback_feed_caption": "단 몇 초의 시범을 위해 수없이 반복한 땀방울.\n공중을 가르는 발차기와 완벽한 격파의 순간.",
@@ -224,6 +242,10 @@ REEL_EVENT_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "fallback_endings": [
             "긴장 속에서 완성한 오늘의 심사 · 라이온",
             "한 단계 단단해진 시간 · 라이온",
+            "절도 있게 증명한 노력 · 라이온",
+            "새로운 도약을 향한 기록 · 라이온",
+            "땀의 결실이 빛난 순간 · 라이온",
+            "자신감으로 마무리한 심사 · 라이온",
         ],
         "fallback_title": "긴장 속에서 증명한 승급 심사 현장",
         "fallback_feed_caption": "그동안 묵묵히 연습해 온 동작을 심사 매트 위에서 증명하는 시간.\n긴장을 이겨내고 한 단계 더 단단해졌습니다.",
@@ -251,6 +273,10 @@ REEL_EVENT_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "fallback_endings": [
             "매일 조금씩 단단해지는 시간 · 라이온",
             "땀방울이 쌓이는 도장 · 라이온",
+            "오늘도 매트 위 깊은 집중 · 라이온",
+            "기본기가 실력이 되는 하루 · 라이온",
+            "묵묵히 쌓이는 실전 감각 · 라이온",
+            "어제보다 성장한 오늘 · 라이온",
         ],
         "fallback_title": "땀방울이 쌓이는 오늘의 정규 수련",
         "fallback_feed_caption": "화려하지 않아도 매일 같은 자리에서 쌓이는 기본기.\n땀 흘린 만큼 조금씩 단단해지는 매트 위의 시간.",
@@ -278,6 +304,10 @@ REEL_EVENT_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "fallback_endings": [
             "오늘도 에너지 가득한 도장 · 라이온",
             "웃음과 기합이 가득한 하루 · 라이온",
+            "함께 뛰며 만든 특별한 추억 · 라이온",
+            "환호와 활기가 넘친 현장 · 라이온",
+            "즐거운 도전이 이어진 하루 · 라이온",
+            "아이들의 웃음이 빛난 시간 · 라이온",
         ],
         "fallback_title": "웃음과 에너지가 가득한 도장 행사 현장",
         "fallback_feed_caption": "매트 위에서 신나게 뛰고 크게 웃으며 함께한 시간.\n오늘도 도장 안이 활기찬 에너지로 가득 찼습니다.",
@@ -1553,6 +1583,76 @@ def extract_sharp_finish_snapshot(
     return ""
 
 
+def _norm_reel_ending_key(text: str) -> str:
+    return re.sub(r"[^가-힣0-9a-zA-Z]+", "", str(text or "").strip().lower())
+
+
+def _load_recent_reel_endings(limit: int = 8) -> List[str]:
+    """Load recent field/drive reel ending_cta lines from draft queue to avoid repeating the same line."""
+    out: List[str] = []
+    seen: set[str] = set()
+    try:
+        from modules.sns.blog_to_shorts import load_draft_queue
+
+        items = load_draft_queue()
+    except Exception:
+        return out
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        src = str(entry.get("source_type") or "").strip().lower()
+        sb = entry.get("storyboard")
+        if not isinstance(sb, dict):
+            continue
+        if src not in ("field_reel", "drive_reel") and str(sb.get("theme") or "") != "reel":
+            continue
+        txt = str(sb.get("ending_cta") or "").strip()
+        nk = _norm_reel_ending_key(txt)
+        if txt and nk and nk not in seen:
+            seen.add(nk)
+            out.append(txt)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _pick_varied_reel_ending(
+    spec: Optional[Dict[str, Any]] = None,
+    memo: str = "",
+    recent_endings: Sequence[str] = (),
+    candidate: str = "",
+    event_category: str = "",
+) -> str:
+    """Choose a fresh, non-repeating reel closing line from candidate or category pool."""
+    recent_keys = {_norm_reel_ending_key(r) for r in (recent_endings or []) if r}
+    clean_cand = sanitize_reel_copy(candidate, strip_emoji=True, event_category=event_category)
+    if clean_cand and _norm_reel_ending_key(clean_cand) not in recent_keys:
+        return clean_cand[:24]
+
+    pool: List[str] = []
+    if isinstance(spec, dict):
+        pool.extend(
+            sanitize_reel_copy(x, strip_emoji=True, event_category=event_category)
+            for x in (spec.get("fallback_endings") or [])
+            if str(x or "").strip()
+        )
+    if not pool:
+        pool = [
+            "매트 위 뜨거운 승부 · 라이온",
+            "끝까지 집중한 오늘의 한 판 · 라이온",
+            "실전에서 빛난 순간 · 라이온",
+            "땀방울이 쌓이는 도장 · 라이온",
+            "매일 조금씩 단단해지는 시간 · 라이온",
+            "흔들림 없는 집중의 기록 · 라이온",
+        ]
+    seed = sum(ord(ch) for ch in f"{memo}:{event_category}:{len(recent_endings)}")
+    for offset in range(len(pool)):
+        pick = pool[(seed + offset) % len(pool)]
+        if pick and _norm_reel_ending_key(pick) not in recent_keys:
+            return pick[:24]
+    return pool[seed % len(pool)][:24]
+
+
 def _build_finish_snapshot_scene(
     source_video_path: str,
     closing_text: str,
@@ -1618,10 +1718,14 @@ def _build_finish_snapshot_scene(
             eff_closing = f"{part_num + 1}부에서 계속 · 라이온"
             part_lbl = f"{part_num}/{total_parts}부"
         elif total_parts > 1 and part_num == total_parts:
-            eff_closing = sanitize_reel_copy(closing_text, strip_emoji=True) or "매트 위의 집중 · 라이온"
+            eff_closing = sanitize_reel_copy(closing_text, strip_emoji=True) or _pick_varied_reel_ending(
+                recent_endings=_load_recent_reel_endings()
+            )
             part_lbl = f"{part_num}/{total_parts}부 · FIN"
         else:
-            eff_closing = sanitize_reel_copy(closing_text, strip_emoji=True) or "매트 위의 집중 · 라이온"
+            eff_closing = sanitize_reel_copy(closing_text, strip_emoji=True) or _pick_varied_reel_ending(
+                recent_endings=_load_recent_reel_endings()
+            )
             part_lbl = "LION HAPKIDO"
 
         card_im = render_reel_finish_snapshot_card(
@@ -1946,11 +2050,17 @@ def _fallback_reel_copy(
     scene_caps = [raw_caps[i % len(raw_caps)] for i in range(max(1, cut_count))]
     if len(scene_caps) >= 3:
         scene_caps[0] = ""  # Let hook shine on cut 0
+    recent_endings = _load_recent_reel_endings(limit=8)
     return {
         "preset": preset,
         "hook_text": sanitize_reel_copy(hook, strip_emoji=True),
         "scene_captions": [sanitize_reel_copy(c, strip_emoji=True) for c in scene_caps],
-        "ending_text": sanitize_reel_copy(spec["fallback_endings"][0], strip_emoji=True),
+        "ending_text": _pick_varied_reel_ending(
+            spec=spec,
+            memo=clean_memo,
+            recent_endings=recent_endings,
+            event_category=event_category,
+        ),
         "title": sanitize_reel_copy(clean_memo or spec["fallback_title"], strip_emoji=True),
         "caption": sanitize_reel_copy(spec["fallback_feed_caption"], strip_emoji=False),
         "hashtags": [t for t in spec["fallback_hashtags"] if "학부모" not in t],
@@ -2011,6 +2121,12 @@ def _analyze_reel_copy_with_vision(
             else ""
         )
     )
+    recent_endings = _load_recent_reel_endings(limit=8)
+    recent_endings_note = (
+        f" 최근 사용한 아래 문구들은 절대 재사용하지 마라: {', '.join(repr(x) for x in recent_endings[:5])}."
+        if recent_endings
+        else ""
+    )
     prompt = (
         "너는 인스타그램/페이스북에서 자연스럽게 반응이 터지는 대한민국 무도·합기도 도장 릴스 전문 PD다.\n"
         f"총 {n_cuts}개 컷으로 편집된 26~29초 현장 릴스의 연출과 카피를 JSON으로 작성해라.\n"
@@ -2034,7 +2150,7 @@ def _analyze_reel_copy_with_vision(
         "3. 자막 스타일:\n"
         "   - hook_text: 첫 2초 시선 고정 1줄 (8~16자, 담백하고 임팩트 있게 — 실제 장면 반영)\n"
         "   - scene_captions: 정확히 컷 수와 같은 길이 배열. 각 0~14자. 확실한 득점/기술(예: 뒤돌려차기 상단 2점, 몸통 발차기 적중) 또는 현장 긴장감을 살리고, 액션이 돋보여야 할 1~2컷은 빈 문자열 \"\"로 비워 화면이 숨 쉬게 해라.\n"
-        "   - ending_text: 마지막 1.5초 시그니처 1줄 (10~18자). 대련/대회/시범/심사 영상이면 진지하고 품격 있게('매트 위의 집중 · 라이온' 등), 절대 유치하게 쓰지 마라.\n"
+        f"   - ending_text: 마지막 1.5초 시그니처 1줄 (10~18자). 이번 영상의 실제 경기·수련 분위기를 담아 매번 새롭게 작성해라(똑같은 문구 반복 금지, 유치한 표현 금지).{recent_endings_note}\n"
         "   - title: 릴스 제목 1줄 (#Shorts 붙이지 마라)\n"
         "   - caption: 인스타/페북 피드 본문 2~3줄 (지도자가 현장의 에너지와 결정적 순간을 담백하게 기록하는 톤)\n"
         "   - hashtags: 6~8개 한국어 태그 (# 제외, '학부모'·'테이크다운' 포함 금지)"
@@ -2097,7 +2213,14 @@ def _analyze_reel_copy_with_vision(
         san_cat = "sparring_competition" if (eff_cat == "sparring_competition" or final_preset == "action_match") else ""
 
         hook = sanitize_reel_copy(str(parsed.get("hook_text") or ""), strip_emoji=True, event_category=san_cat) or fb_for_preset["hook_text"]
-        ending = sanitize_reel_copy(str(parsed.get("ending_text") or ""), strip_emoji=True, event_category=san_cat) or fb_for_preset["ending_text"]
+        spec_for_pick = REEL_EVENT_CATEGORIES.get(eff_cat) or REEL_PRESET_SPECS.get(final_preset)
+        ending = _pick_varied_reel_ending(
+            spec=spec_for_pick,
+            memo=memo,
+            recent_endings=recent_endings,
+            candidate=str(parsed.get("ending_text") or ""),
+            event_category=san_cat,
+        )
         title = sanitize_reel_copy(str(parsed.get("title") or "").replace("#Shorts", ""), strip_emoji=True, event_category=san_cat) or fb_for_preset["title"]
         feed_cap = sanitize_reel_copy(str(parsed.get("caption") or ""), strip_emoji=False, event_category=san_cat) or fb_for_preset["caption"]
 

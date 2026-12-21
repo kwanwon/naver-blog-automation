@@ -1382,7 +1382,11 @@ class TestShortsEngine(unittest.TestCase):
     def test_no_expand_inside_wrap_row_in_sns_uis(self):
         import ast
 
-        for rel_path in ("modules/sns/shorts_studio_ui.py", "modules/sns/shorts_editor_window.py"):
+        for rel_path in (
+            "modules/sns/shorts_studio_ui.py",
+            "modules/sns/shorts_editor_window.py",
+            "modules/sns/stock_picker_ui.py",
+        ):
             with open(rel_path, "r", encoding="utf-8") as f:
                 src = f.read()
             tree = ast.parse(src, filename=rel_path)
@@ -7467,7 +7471,7 @@ class TestShortsEngine(unittest.TestCase):
             elif it["draft_id"] == d2["draft_id"]:
                 it["platform_scheduled_at"] = {
                     "facebook": "2026-12-18T11:30:00",
-                    "instagram": "2026-12-18T12:15:00",
+                    "instagram": "2026-12-18T13:15:00",
                     "youtube": "2026-12-18T16:30:00",
                 }
                 it["scheduled_publish_at"] = "2026-12-18T11:30:00"
@@ -7809,6 +7813,533 @@ class TestShortsEngine(unittest.TestCase):
             launch_shorts_editor_window(draft_id="draft_dedup_999", editor_mode="reel")
             mock_popen.assert_called_once()
         self.assertTrue(was_draft_popup_shown("draft_dedup_999"))
+
+    def test_varied_ending_cta_dedup_and_reel_ending_rotation(self) -> None:
+        from modules.sns.blog_to_shorts import _pick_varied_blog_ending_cta
+        from modules.sns.reel_editor import REEL_EVENT_CATEGORIES, _pick_varied_reel_ending
+
+        # 1) Non-focus blog Part 1 must NOT blindly copy "아이 집중력", and must contain "2부"
+        p1_cta = _pick_varied_blog_ending_cta(
+            title="아이 비만, 지방 세포부터 관리하세요",
+            body="소아 비만은 지방 세포 수 관리와 꾸준한 유산소 운동이 핵심입니다.",
+            part_num=1,
+            n_parts=2,
+            recent_ctas=[],
+            candidate="2부에서 아이 집중력 심화 해설!",
+        )
+        self.assertIn("2부", p1_cta)
+        self.assertNotIn("집중력", p1_cta)
+
+        # 2) Banned repeated CTA must be replaced with topic-tailored non-repeating CTAs
+        seen_ctas: list[str] = []
+        for idx in range(4):
+            cta = _pick_varied_blog_ending_cta(
+                title="초등학생 거북목 예방과 바른 자세 습관",
+                body="거북목 예방은 바른 자세 습관과 스트레칭이 중요합니다.",
+                part_num=2,
+                n_parts=2,
+                recent_ctas=seen_ctas,
+                candidate="우리 아이 성장 고민, 댓글로 나눠주세요!",
+            )
+            self.assertNotEqual(cta, "우리 아이 성장 고민, 댓글로 나눠주세요!")
+            self.assertNotIn(cta, seen_ctas)
+            seen_ctas.append(cta)
+
+        # 3) Field reel endings rotate without repeating recent queue lines
+        spec = REEL_EVENT_CATEGORIES["sparring_competition"]
+        reel_seen: list[str] = []
+        for idx in range(4):
+            r_end = _pick_varied_reel_ending(
+                spec=spec,
+                memo=f"전국체전 대련 {idx + 1}",
+                recent_endings=reel_seen,
+                candidate=reel_seen[0] if reel_seen else "",
+                event_category="sparring_competition",
+            )
+            self.assertTrue(bool(r_end))
+            self.assertNotIn(r_end, reel_seen)
+            reel_seen.append(r_end)
+
+    def test_gif_support_motion_edu_card_and_dojo_motion_clip_mix(self) -> None:
+        from PIL import Image
+        from unittest.mock import patch
+        from modules.sns.blog_to_shorts import plan_blog_to_shorts
+        from modules.sns.card_renderer import render_edu_info_card
+        from modules.sns.media_utils import detect_media_type, is_animated_media, probe_media
+        from modules.sns.models import RenderConfig, SceneItem, ShortsStoryboard
+        from modules.sns.shorts_maker import ShortsMaker
+        from modules.sns.topic_matcher import get_motion_clips_dir, pick_dojo_motion_clips
+        from modules.sns.visual_cards import get_visual_card_spec_path, materialize_visual_card
+
+        # 1) Multi-frame GIF detection & probing
+        gif_path = os.path.join(self.tmp_dir, "dojo_kick_motion.gif")
+        frames = [
+            Image.new("RGB", (480, 320), color=(25 + i * 35, 60 + i * 20, 140))
+            for i in range(6)
+        ]
+        frames[0].save(
+            gif_path,
+            save_all=True,
+            append_images=frames[1:],
+            duration=140,
+            loop=0,
+        )
+        self.assertTrue(is_animated_media(gif_path))
+        self.assertEqual(detect_media_type(gif_path), "video")
+        g_info = probe_media(gif_path)
+        self.assertEqual(g_info["media_type"], "video")
+        self.assertGreater(g_info["duration"], 0.4)
+        self.assertTrue(g_info.get("is_gif"))
+
+        # 2) Motion edu card staged rendering & sidecar spec.json
+        vc_dir = os.path.join(self.tmp_dir, "motion_vcards")
+        spec = {
+            "kind": "key_points",
+            "kicker": "바른 자세 체크",
+            "title": "거북목 예방 핵심 3가지",
+            "items": ["시선 높이를 눈높이에 맞추기", "어깨와 등 펴는 습관 들이기", "매일 10분 전신 균형 운동"],
+        }
+        card_jpg, _ = materialize_visual_card(
+            spec=spec,
+            allow_ai_illustration=False,
+            output_dir=vc_dir,
+        )
+        self.assertTrue(os.path.isfile(card_jpg))
+        spec_json = get_visual_card_spec_path(card_jpg)
+        self.assertTrue(os.path.isfile(spec_json))
+
+        st0 = render_edu_info_card(
+            kind="key_points",
+            kicker=spec["kicker"],
+            title=spec["title"],
+            items=spec["items"],
+            reveal_step=0,
+            progress_ratio=0.25,
+        )
+        st3 = render_edu_info_card(
+            kind="key_points",
+            kicker=spec["kicker"],
+            title=spec["title"],
+            items=spec["items"],
+            reveal_step=3,
+            progress_ratio=1.0,
+        )
+        self.assertNotEqual(st0.tobytes(), st3.tobytes())
+
+        # 3) Actual FFmpeg render with GIF loop scene + motion edu card scene + photo scene
+        photo_p = _create_synthetic_image(os.path.join(self.tmp_dir, "dojo_still.jpg"), (900, 1200), (45, 90, 130))
+        sb = ShortsStoryboard(
+            mode="auto",
+            theme="kids",
+            voice_style="none",
+            hook_text="거북목 예방 핵심",
+            ending_cta="우리 아이 자세, 오늘 체크해요!",
+            title="거북목 예방 테스트 #Shorts",
+            scenes=[
+                SceneItem(media_path=photo_p, media_type="image", duration=2.2, caption="바른 *자세* 시작", motion="zoom_in", order=0),
+                SceneItem(media_path=gif_path, media_type="video", duration=2.6, caption="움직이는 *수련* 컷", motion="none", keep_original_audio=False, order=1),
+                SceneItem(media_path=card_jpg, media_type="image", duration=3.0, caption="핵심 *체크* 3가지", motion="none", order=2),
+            ],
+            render=RenderConfig(width=540, height=960, fps=20, transition_sec=0.18),
+        )
+        out_mp4 = os.path.join(self.tmp_dir, "gif_motion_card_test.mp4")
+        ShortsMaker().render(sb, out_mp4)
+        self.assertTrue(os.path.isfile(out_mp4))
+        self.assertGreater(os.path.getsize(out_mp4), 10_000)
+        out_info = probe_media(out_mp4)
+        self.assertGreater(out_info["duration"], 6.5)
+
+        # 4) Dojo motion clips auto-mix into photo-only blog Shorts
+        fake_app_dir = os.path.join(self.tmp_dir, "fake_app_data")
+        os.makedirs(fake_app_dir, exist_ok=True)
+        with patch("modules.sns.topic_matcher.get_app_data_dir", return_value=fake_app_dir):
+            m_dir = get_motion_clips_dir(create=True)
+            big_gif = os.path.join(m_dir, "거북목_바른자세_움짤.gif")
+            big_frames = [
+                Image.new("RGB", (640, 480), color=(30 + i * 25, 80 + i * 15, 160))
+                for i in range(12)
+            ]
+            # Add pixel noise pattern so GIF file exceeds 10KB threshold
+            for fi, fr in enumerate(big_frames):
+                px = fr.load()
+                for x in range(0, 640, 2):
+                    for y in range(0, 480, 2):
+                        px[x, y] = ((x * 7 + fi * 19) % 256, (y * 5 + fi * 13) % 256, ((x + y) * 3) % 256)
+            big_frames[0].save(big_gif, save_all=True, append_images=big_frames[1:], duration=100, loop=0)
+
+            picked = pick_dojo_motion_clips(topic="거북목 예방", max_clips=2, dedicated_only=True)
+            self.assertIn(os.path.abspath(big_gif), picked)
+
+            # Default include_motion_clips=None automatically mixes curated clips from sns_motion_clips/
+            plan_default = plan_blog_to_shorts(
+                title="초등학생 거북목 예방과 바른 자세 습관",
+                body="거북목 예방은 바른 자세와 꾸준한 전신 운동이 중요합니다. " * 25,
+                media_paths=[photo_p],
+                voice_style="none",
+                use_ai=False,
+                allow_ai_illustration=False,
+                include_reaction_stickers=False,
+                include_stock_videos=False,
+                visual_budget_path=os.path.join(self.tmp_dir, "mbudget_default.json"),
+            )
+            self.assertTrue(
+                any(sc.media_type == "video" and sc.media_path.endswith(".gif") for sc in plan_default["storyboards"][0].scenes)
+            )
+
+            # Explicit include_motion_clips=False disables motion clip mixing
+            plan_off = plan_blog_to_shorts(
+                title="초등학생 거북목 예방과 바른 자세 습관",
+                body="거북목 예방은 바른 자세와 꾸준한 전신 운동이 중요합니다. " * 25,
+                media_paths=[photo_p],
+                voice_style="none",
+                use_ai=False,
+                allow_ai_illustration=False,
+                include_motion_clips=False,
+                include_reaction_stickers=False,
+                include_stock_videos=False,
+                visual_budget_path=os.path.join(self.tmp_dir, "mbudget_off.json"),
+            )
+            self.assertFalse(
+                any(sc.media_path.endswith(".gif") for sc in plan_off["storyboards"][0].scenes)
+            )
+
+        # dedicated_only=True must NEVER pull raw videos from general photo roots when sns_motion_clips/ is empty
+        empty_app_dir = os.path.join(self.tmp_dir, "empty_motion_app")
+        os.makedirs(empty_app_dir, exist_ok=True)
+        with patch("modules.sns.topic_matcher.get_app_data_dir", return_value=empty_app_dir):
+            self.assertEqual(pick_dojo_motion_clips(topic="합기도", max_clips=2, dedicated_only=True), [])
+
+
+    def test_localized_card_motion_and_b_plan_stickers_and_stock_settings(self):
+        from unittest.mock import patch
+
+        from modules.sns import stock_media as sm
+        from modules.sns.card_renderer import render_edu_info_card
+        from modules.sns.blog_to_shorts import plan_blog_to_shorts
+        from modules.sns.token_store import get_stock_media_keys, save_stock_media_keys
+        from modules.sns.two_track_automator import get_stock_media_settings, save_stock_media_settings
+        from modules.sns.visual_cards import materialize_visual_card
+
+        # 1) Layout rects are even-aligned and cover every item
+        layout: dict = {}
+        render_edu_info_card(
+            kind="compare_table", title="t", left_items=["a", "b"], right_items=["c", "d"],
+            include_vs=False, out_layout=layout,
+        )
+        self.assertEqual(len(layout["item_rects"]), 2)
+        self.assertIn("progress_rect", layout)
+        self.assertIn("vs_rect", layout)
+        for rect in layout["item_rects"] + [layout["progress_rect"], layout["vs_rect"]]:
+            self.assertTrue(all(int(v) % 2 == 0 for v in rect), rect)
+        layout_kp: dict = {}
+        render_edu_info_card(kind="key_points", title="t", items=["a", "b", "c"], out_layout=layout_kp)
+        self.assertEqual(len(layout_kp["item_rects"]), 3)
+
+        # 2) Localized motion: card frame (title area) never moves while items appear
+        vc_dir = os.path.join(self.tmp_dir, "loc_vcards")
+        ffmpeg = find_ffmpeg()
+        for kind_spec in (
+            {"kind": "key_points", "kicker": "체크", "title": "거북목 예방 핵심 3가지",
+             "items": ["눈높이에 맞추기", "어깨와 등 펴기", "매일 10분 운동"]},
+            {"kind": "compare_table", "kicker": "비교", "title": "운동 비교", "left_title": "단순", "left_items": ["반복", "지루함"],
+             "right_title": "맞춤", "right_items": ["집중력", "균형"]},
+        ):
+            for style in ("slide_right_in", "wipe_text", "fade_pop", "mixed_random"):
+                spec = dict(kind_spec, anim_style=style)
+                card_jpg, _ = materialize_visual_card(spec=spec, allow_ai_illustration=False, output_dir=vc_dir)
+                sb = ShortsStoryboard(
+                    mode="auto", theme="kids", voice_style="none",
+                    scenes=[SceneItem(media_path=card_jpg, media_type="image", duration=6.0, caption="카드", motion="none", order=0)],
+                    render=RenderConfig(width=540, height=960, fps=20, transition_sec=0.18),
+                )
+                work = os.path.join(self.tmp_dir, f"loc_work_{kind_spec['kind']}_{style}")
+                os.makedirs(work, exist_ok=True)
+                out_mp4 = os.path.join(work, "card.mp4")
+                ok = ShortsMaker()._render_motion_edu_card_scene(
+                    sb.scenes[0], 0, 1, sb, work, out_mp4, 6.0, False, 0.0, 0.0
+                )
+                self.assertTrue(ok, f"{kind_spec['kind']}/{style}")
+                frames = []
+                for tsec in ("0.6", "4.8"):
+                    fp = os.path.join(work, f"f_{tsec}.png")
+                    subprocess.run([ffmpeg, "-y", "-v", "error", "-ss", tsec, "-i", out_mp4, "-frames:v", "1", fp], check=True)
+                    frames.append(Image.open(fp).convert("L"))
+                box = (30, 250, 510, 330)  # title band (card frame area) at 540x960
+                a = frames[0].crop(box).tobytes()
+                b = frames[1].crop(box).tobytes()
+                diff = sum(abs(x - y) for x, y in zip(a, b)) / float(len(a))
+                self.assertLess(diff, 3.0, f"title band moved: {kind_spec['kind']}/{style} diff={diff:.2f}")
+                self.assertNotEqual(frames[0].tobytes(), frames[1].tobytes())
+
+        # 3) Built-in animated reaction stickers
+        fake_app = os.path.join(self.tmp_dir, "stk_app")
+        with patch("modules.sns.stock_media.get_app_data_dir", return_value=fake_app):
+            paths = sm.ensure_builtin_reaction_stickers()
+            self.assertEqual(set(paths), set(sm.STICKER_NAMES))
+            for name, gp in paths.items():
+                with Image.open(gp) as gim:
+                    self.assertGreaterEqual(getattr(gim, "n_frames", 1), 10, name)
+            self.assertTrue(sm.pick_reaction_sticker("거북목 예방", allow_remote=False).endswith("alert_wow.gif"))
+            self.assertEqual(sm.korean_topic_to_stock_queries("거북목 예방")[0], "stretching exercise")
+            self.assertFalse(sm._is_safe_stock_hit("woman, bikini, beach"))
+            self.assertFalse(sm._is_safe_stock_hit("fun", "https://x/videos/swimsuit-1/"))
+            self.assertFalse(sm._is_safe_stock_hit("party, Alcohol"))
+            self.assertFalse(sm._is_safe_stock_hit("여성, 비키니, 해변"))
+            self.assertTrue(sm._is_safe_stock_hit("girl, student, notebook"))
+            self.assertTrue(sm._is_safe_stock_hit("학생, 교실, 공책, 집중"))
+            fake_hits = {
+                "hits": [
+                    {"id": 1, "duration": 12, "tags": "girl, bikini, beach", "pageURL": "https://p/1",
+                     "videos": {"medium": {"url": "https://c/1.mp4", "thumbnail": "https://c/1.jpg", "width": 1280, "height": 720}}},
+                    {"id": 2, "duration": 14, "tags": "girl, student, notebook", "pageURL": "https://p/2",
+                     "videos": {"medium": {"url": "https://c/2.mp4", "thumbnail": "https://c/2.jpg", "width": 1280, "height": 720}}},
+                ]
+            }
+            with patch("modules.sns.stock_media._http_get_json", return_value=fake_hits), patch(
+                "modules.sns.stock_media._load_keys",
+                return_value={"pixabay_api_key": "k", "pexels_api_key": "", "giphy_api_key": ""},
+            ):
+                cands, msg = sm.search_stock_video_candidates("아이 집중력", limit=6)
+            self.assertEqual([c["id"] for c in cands], ["px2"])
+            self.assertEqual(cands[0]["thumbnail_url"], "https://c/2.jpg")
+            self.assertEqual(cands[0]["page_url"], "https://p/2")
+            with patch("modules.sns.stock_media._load_keys", return_value={"pixabay_api_key": "", "pexels_api_key": "", "giphy_api_key": ""}):
+                self.assertEqual(sm.search_stock_video_candidates("x")[0], [])
+
+            # 4) Sticker overlay keeps full scene duration (GIF is ~1s only)
+            photo_p = _create_synthetic_image(os.path.join(self.tmp_dir, "stk_photo.jpg"), (900, 1200), (45, 90, 130))
+            sb2 = ShortsStoryboard(
+                mode="auto", theme="kids", voice_style="none",
+                scenes=[SceneItem(media_path=photo_p, media_type="image", duration=3.2, caption="스티커 *테스트*",
+                                  motion="zoom_in", order=0, sticker_path=paths["thumbs_up"], sticker_pos="top_left")],
+                render=RenderConfig(width=540, height=960, fps=20, transition_sec=0.18),
+            )
+            out2 = os.path.join(self.tmp_dir, "stk_scene.mp4")
+            ShortsMaker().render(sb2, out2)
+            self.assertGreater(probe_media(out2)["duration"], 2.8)
+
+            # 5) Planner places max 2 stickers on non-card photo scenes only
+            plan = plan_blog_to_shorts(
+                title="거북목 예방 바른 자세 습관",
+                body="거북목 예방은 바른 자세와 꾸준한 운동이 중요합니다. " * 25,
+                media_paths=[photo_p],
+                voice_style="none",
+                use_ai=False,
+                allow_ai_illustration=False,
+                visual_budget_path=os.path.join(self.tmp_dir, "stk_budget.json"),
+                include_reaction_stickers=True,
+                include_stock_videos=False,
+            )
+            for sb_plan in plan["storyboards"]:
+                stk_scenes = [sc for sc in sb_plan.scenes if sc.sticker_path]
+                self.assertLessEqual(len(stk_scenes), 2)
+                self.assertGreaterEqual(len(stk_scenes), 1)
+                self.assertTrue(all(sc.media_type == "image" and "edu_card_" not in os.path.basename(sc.media_path) for sc in stk_scenes))
+            plan_off = plan_blog_to_shorts(
+                title="거북목 예방 바른 자세 습관",
+                body="거북목 예방은 바른 자세와 꾸준한 운동이 중요합니다. " * 25,
+                media_paths=[photo_p], voice_style="none", use_ai=False, allow_ai_illustration=False,
+                visual_budget_path=os.path.join(self.tmp_dir, "stk_budget2.json"),
+                include_reaction_stickers=False, include_stock_videos=False,
+            )
+            self.assertTrue(all(not sc.sticker_path for sb_plan in plan_off["storyboards"] for sc in sb_plan.scenes))
+
+        # 6) Encrypted stock keys + toggles round-trip
+        cred_path = os.path.join(self.tmp_dir, "stock_creds.json")
+        save_stock_media_keys({"pixabay_api_key": "PX-SECRET-123", "giphy_api_key": "GP-SECRET-456"}, config_path=cred_path)
+        with open(cred_path, "r", encoding="utf-8") as cf:
+            raw_text = cf.read()
+        self.assertNotIn("PX-SECRET-123", raw_text)
+        keys = get_stock_media_keys(config_path=cred_path)
+        self.assertEqual(keys["pixabay_api_key"], "PX-SECRET-123")
+        self.assertEqual(keys["giphy_api_key"], "GP-SECRET-456")
+        set_path = os.path.join(self.tmp_dir, "stock_settings.json")
+        self.assertEqual(get_stock_media_settings(settings_path=set_path), {"stickers_enabled": True, "stock_videos_enabled": False})
+        save_stock_media_settings(stickers_enabled=False, settings_path=set_path)
+        self.assertEqual(get_stock_media_settings(settings_path=set_path), {"stickers_enabled": False, "stock_videos_enabled": False})
+
+    def test_custom_stickers_band_duration_separation_and_comment_tabs(self):
+        from unittest.mock import patch
+        import flet as ft
+
+        from modules.sns import comment_manager as cm
+        from modules.sns import stock_media as sm
+        from modules.sns.blog_to_shorts import plan_blog_to_shorts
+        from modules.sns.shorts_studio_ui import build_shorts_studio_tab
+        from modules.sns.two_track_automator import (
+            build_daily_band_digest_draft,
+            get_auto_shorts_target_duration,
+            get_band_shorts_target_duration,
+            on_informative_blog_published,
+            record_band_field_media,
+            save_auto_shorts_target_duration,
+            save_band_shorts_target_duration,
+        )
+
+        # 1) Custom user reaction GIF stickers: keyword match, no duplicate across 2 scenes, tall GIF safe scale
+        fake_app = os.path.join(self.tmp_dir, "custom_stk_app")
+        with patch("modules.sns.stock_media.get_app_data_dir", return_value=fake_app):
+            cdir = sm.get_custom_stickers_dir(create=True)
+            self.assertTrue(os.path.isdir(cdir))
+
+            def _make_tiny_gif(path: str, size=(120, 220), color=(220, 60, 40)):
+                frames = [
+                    Image.new("RGB", size, color),
+                    Image.new("RGB", size, (40, 160, 220)),
+                ]
+                frames[0].save(path, save_all=True, append_images=frames[1:], duration=100, loop=0)
+
+            g_focus = os.path.join(cdir, "집중_아이디어.gif")
+            g_cheer = os.path.join(cdir, "응원_박수.gif")
+            _make_tiny_gif(g_focus, size=(120, 220))
+            _make_tiny_gif(g_cheer, size=(220, 120))
+            listed = sm.list_custom_reaction_stickers()
+            self.assertEqual(len(listed), 2)
+
+            p1 = sm.pick_reaction_sticker("아이 집중력 원리", allow_remote=False)
+            self.assertEqual(os.path.basename(p1), "집중_아이디어.gif")
+            p2 = sm.pick_reaction_sticker("아이 집중력 원리", allow_remote=False, exclude_paths=[p1])
+            self.assertEqual(os.path.basename(p2), "응원_박수.gif")
+
+            photo_p = _create_synthetic_image(os.path.join(self.tmp_dir, "cstk_photo.jpg"), (900, 1200), (50, 95, 130))
+            plan = plan_blog_to_shorts(
+                title="아이 집중력 키우는 습관",
+                body="아이 집중력 향상과 응원 습관은 매일 수련으로 길러집니다. " * 25,
+                media_paths=[photo_p],
+                voice_style="none",
+                use_ai=False,
+                allow_ai_illustration=False,
+                visual_budget_path=os.path.join(self.tmp_dir, "cstk_budget.json"),
+                include_reaction_stickers=True,
+                include_stock_videos=False,
+            )
+            chosen_stks = [sc.sticker_path for sc in plan["storyboards"][0].scenes if sc.sticker_path]
+            self.assertEqual(len(chosen_stks), 2)
+            self.assertEqual(len(set(chosen_stks)), 2)
+            self.assertTrue(all(os.path.dirname(p) == os.path.abspath(cdir) for p in chosen_stks))
+
+            # Tall portrait GIF renders cleanly with aspect-ratio-safe corner box
+            sb_tall = ShortsStoryboard(
+                mode="auto", theme="kids", voice_style="none",
+                scenes=[SceneItem(media_path=photo_p, media_type="image", duration=2.6, caption="커스텀 *스티커*",
+                                  motion="zoom_in", order=0, sticker_path=g_focus, sticker_pos="top_right")],
+                render=RenderConfig(width=540, height=960, fps=20, transition_sec=0.18),
+            )
+            out_tall = os.path.join(self.tmp_dir, "cstk_tall.mp4")
+            ShortsMaker().render(sb_tall, out_tall)
+            self.assertGreater(probe_media(out_tall)["duration"], 2.3)
+
+        # 2) Independent Band vs Blog auto-Shorts target durations
+        cfg_p = os.path.join(self.tmp_dir, "dur_sep_settings.json")
+        save_auto_shorts_target_duration(30, settings_path=cfg_p)
+        # Before explicit Band duration is saved, falls back to blog auto duration
+        self.assertEqual(get_band_shorts_target_duration(settings_path=cfg_p), 30)
+        save_band_shorts_target_duration(55, settings_path=cfg_p)
+        self.assertEqual(get_band_shorts_target_duration(settings_path=cfg_p), 55)
+        self.assertEqual(get_auto_shorts_target_duration(settings_path=cfg_p), 30)
+
+        p_img1 = _create_synthetic_image(os.path.join(self.tmp_dir, "band_d1.jpg"), (720, 960), (40, 80, 120))
+        p_img2 = _create_synthetic_image(os.path.join(self.tmp_dir, "band_d2.jpg"), (720, 960), (80, 120, 40))
+        pool_p = os.path.join(self.tmp_dir, "dur_sep_pool.json")
+        q_p = os.path.join(self.tmp_dir, "dur_sep_queue.json")
+        stage_d = os.path.join(self.tmp_dir, "dur_sep_stage")
+        record_band_field_media([p_img1, p_img2], memo="오늘 도장 수련", date_str="2026-12-21", pool_path=pool_p, stage_root=stage_d)
+        band_draft = build_daily_band_digest_draft(
+            date_str="2026-12-21", force=True, use_ai=False,
+            pool_path=pool_p, queue_path=q_p, settings_path=cfg_p,
+        )
+        self.assertIsNotNone(band_draft)
+        self.assertEqual(band_draft["storyboard"]["render"]["target_duration_sec"], 55.0)
+        blog_drafts = on_informative_blog_published(
+            title="아이 바른 자세 핵심",
+            content="바른 자세는 성장기 아이 척추와 집중력에 중요합니다. " * 25,
+            image_paths=[p_img1, p_img2],
+            use_ai=False,
+            queue_path=q_p,
+            stage_root=stage_d,
+            settings_path=cfg_p,
+        )
+        self.assertTrue(blog_drafts)
+        self.assertEqual(blog_drafts[0]["storyboard"]["render"]["target_duration_sec"], 30.0)
+
+        # 3) Comment newest-first sorting across mixed ISO timestamps (Z vs +0000)
+        mixed_comments = [
+            {"comment_id": "yt_old", "platform": "youtube", "published_at": "2024-07-04T13:56:25Z", "synced_at": "2026-12-14T13:44:08", "replied": True, "reply_mode": "external", "needs_attention": False, "resolved": False, "text": "옛날 댓글"},
+            {"comment_id": "ig_new", "platform": "instagram", "published_at": "2026-12-19T08:01:23+0000", "synced_at": "2026-12-19T21:34:40", "replied": True, "reply_mode": "auto", "reply_text": "감사합니다!", "needs_attention": False, "resolved": False, "text": "최신 인스타 댓글"},
+            {"comment_id": "yt_attn", "platform": "youtube", "published_at": "2026-12-18T01:00:00Z", "synced_at": "2026-12-18T10:00:00", "replied": False, "needs_attention": True, "resolved": False, "priority": "yellow", "text": "직접 확인 필요"},
+        ]
+        sorted_by_time = cm.sort_comments_newest_first(mixed_comments, attention_first=False)
+        self.assertEqual([c["comment_id"] for c in sorted_by_time], ["ig_new", "yt_attn", "yt_old"])
+        sorted_attn = cm.sort_comments_newest_first(mixed_comments, attention_first=True)
+        self.assertEqual([c["comment_id"] for c in sorted_attn], ["yt_attn", "ig_new", "yt_old"])
+
+        # 4) Headless Flet UI checks: Dojang length dropdown + custom sticker button + Settings Band/Blog split + 3 comment tabs
+        class _StubPage:
+            def __init__(self) -> None:
+                self.overlay: list = []
+
+            def update(self) -> None:
+                pass
+
+            def open(self, _ctrl) -> None:
+                pass
+
+        def _walk_controls(ctrl, out_list):
+            if ctrl is None:
+                return
+            if getattr(ctrl, "visible", True) is False:
+                return
+            out_list.append(ctrl)
+            if hasattr(ctrl, "content") and getattr(ctrl, "content") is not None:
+                _walk_controls(ctrl.content, out_list)
+            if hasattr(ctrl, "controls") and isinstance(getattr(ctrl, "controls"), list):
+                for ch in ctrl.controls:
+                    _walk_controls(ch, out_list)
+
+        with (
+            patch("modules.sns.shorts_studio_ui.load_comment_inbox", return_value=list(mixed_comments)),
+            patch("modules.sns.shorts_studio_ui.load_tip_queue", return_value=[]),
+            patch("modules.sns.shorts_studio_ui.get_auto_shorts_target_duration", return_value=30),
+            patch("modules.sns.shorts_studio_ui.get_band_shorts_target_duration", return_value=55),
+        ):
+            ctrl_map: dict = {}
+            root = build_shorts_studio_tab(_StubPage(), controller=ctrl_map, start_background_tasks=False)  # type: ignore[arg-type]
+
+            # Subtab 2: Dojang AI Shorts
+            ctrl_map["select_subtab"](2)
+            ctrls_2: list = []
+            _walk_controls(root, ctrls_2)
+            dd_labels_2 = {getattr(c, "label", "") for c in ctrls_2 if isinstance(c, ft.Dropdown)}
+            btn_texts_2 = {getattr(c, "text", "") for c in ctrls_2 if isinstance(c, (ft.ElevatedButton, ft.OutlinedButton, ft.TextButton))}
+            self.assertIn("블로그 자동 숏츠 길이", dd_labels_2)
+            self.assertIn("✨ 리액션 스티커 폴더", btn_texts_2)
+            self.assertNotIn("🌐 무료 스톡 고르기", btn_texts_2)
+
+            # Subtab 4: Settings & Comments
+            ctrl_map["select_subtab"](4)
+            ctrls_4: list = []
+            _walk_controls(root, ctrls_4)
+            dd_labels_4 = {getattr(c, "label", "") for c in ctrls_4 if isinstance(c, ft.Dropdown)}
+            btn_map_4 = {
+                str(getattr(c, "text", "") or ""): c
+                for c in ctrls_4
+                if isinstance(c, (ft.ElevatedButton, ft.OutlinedButton, ft.TextButton))
+            }
+            self.assertIn("밴드 자동 숏츠 길이", dd_labels_4)
+            self.assertIn("블로그 자동 숏츠 길이", dd_labels_4)
+            self.assertTrue(any(t.startswith("🔔 내가 봐야 할 댓글 (1)") for t in btn_map_4))
+            self.assertTrue(any(t.startswith("✅ 답글 완료 (2)") for t in btn_map_4))
+            self.assertTrue(any(t.startswith("📋 전체 댓글 (3)") for t in btn_map_4))
+
+            # Switch to '✅ 답글 완료' tab -> 2026 Instagram comment MUST appear before 2024 YouTube comment
+            replied_btn = next(b for t, b in btn_map_4.items() if t.startswith("✅ 답글 완료"))
+            replied_btn.on_click(None)
+            ctrls_4_rep: list = []
+            _walk_controls(root, ctrls_4_rep)
+            texts_4_rep = [str(getattr(c, "value", "") or "") for c in ctrls_4_rep if isinstance(c, ft.Text)]
+            ig_idx = next(i for i, v in enumerate(texts_4_rep) if "최신 인스타 댓글" in v)
+            yt_idx = next(i for i, v in enumerate(texts_4_rep) if "옛날 댓글" in v)
+            self.assertLess(ig_idx, yt_idx)
 
 
 if __name__ == "__main__":

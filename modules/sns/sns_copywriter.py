@@ -178,11 +178,22 @@ def _normalize_copy_payload(
     if len(ending_cta) > 34:
         ending_cta = ending_cta[:34].rsplit(" ", 1)[0].strip() or ending_cta[:34]
     if not ending_cta:
-        ending_cta = (
-            "여러분 생각은? 댓글로 남겨주세요!"
+        pool = (
+            [
+                "이 사안, 어떻게 보시나요?",
+                "현장의 생각, 댓글로 들려주세요!",
+                "핵심 쟁점, 의견 남겨주세요!",
+            ]
             if theme == "news"
-            else "궁금한 점은 댓글로 물어보세요!"
+            else [
+                "오늘 내용, 어떻게 보셨나요?",
+                "우리 아이 운동 이야기 나눠요!",
+                "궁금한 주제 댓글로 추천해요!",
+                "오늘 핵심 포인트 저장해 두세요!",
+            ]
         )
+        seed = sum(ord(ch) for ch in f"{memo}:{dojang_name}:{scene_count}")
+        ending_cta = pool[seed % len(pool)]
 
     title = " ".join(str(parsed.get("title") or "").strip().split())
     if not title:
@@ -355,8 +366,8 @@ class ShortsCopywriter:
             )
         else:
             cta_rule = (
-                "5. ending_cta: 영상 맨 끝에 띄울 댓글 유도 질문 1줄 (공백 포함 22자 이내! 이모지 금지! 전화번호/상담홍보 금지! "
-                "기획되지 않은 가짜 '다음 편에서 비법 공개' 같은 낚시성 예고 절대 금지! 예: \"여러분 생각은? 댓글로 알려주세요!\")."
+                "5. ending_cta: 영상 맨 끝에 띄울 주제 맞춤형 댓글 유도 질문 1줄 (공백 포함 22자 이내! 이모지 금지! 전화번호/상담홍보 금지! "
+                "기획되지 않은 가짜 '다음 편에서 비법 공개' 같은 낚시성 예고와 '우리 아이 성장 고민, 댓글로 나눠주세요' 같은 상투적 복붙 문구 절대 금지! 이번 영상 주제에 맞게 매번 다르게 작성하세요)."
             )
 
         return f"""당신은 대한민국 조회수 높은 숏폼(유튜브 쇼츠 · 인스타 릴스 · 페이스북 릴스) 전문 PD 겸 카피라이터입니다.

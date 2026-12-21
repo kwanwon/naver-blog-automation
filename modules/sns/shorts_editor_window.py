@@ -30,6 +30,7 @@ from modules.sns.blog_to_shorts import (
 from modules.sns.card_renderer import build_thumbnail_series_texts, render_thumbnail_card
 from modules.sns.media_utils import (
     IMAGE_EXTS,
+    MOTION_EXTS,
     VIDEO_EXTS,
     detect_media_type,
     pick_files_cross_platform,
@@ -2123,7 +2124,7 @@ def build_shorts_editor_view(
         _safe_page_update(page)
 
     # --- File Pickers for Adding/Replacing Scene Media ---
-    allowed_exts = sorted(ext.lstrip(".") for ext in (IMAGE_EXTS | VIDEO_EXTS))
+    allowed_exts = sorted(ext.lstrip(".") for ext in (IMAGE_EXTS | VIDEO_EXTS | MOTION_EXTS))
     add_picker_slot: Dict[str, Any] = {"fn": None}
     replace_picker_slot: Dict[str, Any] = {"fn": None}
 

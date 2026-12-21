@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -20,12 +21,13 @@ from modules.sns.card_renderer import (
     build_thumbnail_series_texts,
     prepare_photo_canvas,
     render_caption_overlay,
+    render_edu_info_card,
     render_outro_card,
     render_score_popup_badge,
     render_thumbnail_card,
     render_top_ticker_strip,
 )
-from modules.sns.media_utils import find_ffmpeg, find_ffprobe, probe_media, run_subprocess_safe
+from modules.sns.media_utils import find_ffmpeg, find_ffprobe, is_animated_media, probe_media, run_subprocess_safe
 from modules.sns.models import RenderConfig, SceneItem, ShortsStoryboard
 from modules.sns.privacy_blur import (
     blur_image_referee_faces_tight,
@@ -34,6 +36,7 @@ from modules.sns.privacy_blur import (
     prepare_safe_thumbnail_source,
 )
 from modules.sns.tts_narrator import compute_scene_voice_padding, probe_audio_duration, synthesize_storyboard_voices
+from modules.sns.visual_cards import get_visual_card_spec_path
 
 _VARIETY_MOTION_CYCLE = ("zoom_punch", "pan_diag_tl_br", "zoom_out", "pan_diag_tr_bl", "zoom_in")
 
@@ -528,6 +531,246 @@ class ShortsMaker:
         ov_filter = f"[1:v]fps={fps},format=rgba[ov];[bg][ov]overlay=0:0:eof_action=repeat:shortest=1,format=yuv420p[vout]"
         return ov_input, ov_filter
 
+    def _render_motion_edu_card_scene(
+        self,
+        scene: SceneItem,
+        idx: int,
+        total_scenes: int,
+        storyboard: ShortsStoryboard,
+        work_dir: str,
+        out_path: str,
+        clip_dur: float,
+        has_voice: bool,
+        lead_pad: float,
+        tail_pad: float,
+    ) -> bool:
+        """Render an animated multi-step reveal motion infographic card (0-won FFmpeg xfade)."""
+        if clip_dur < 1.8:
+            return False
+        spec_path = get_visual_card_spec_path(scene.media_path)
+        if not spec_path or not os.path.isfile(spec_path):
+            return False
+        try:
+            with open(spec_path, "r", encoding="utf-8") as sf:
+                spec = json.load(sf)
+            if not isinstance(spec, dict):
+                return False
+        except Exception:
+            return False
+
+        cfg = storyboard.render
+        kind = str(spec.get("kind") or "step_guide").strip().lower()
+
+        try:
+            card_kw = dict(
+                kind=kind,
+                title=str(spec.get("title") or ""),
+                kicker=str(spec.get("kicker") or ""),
+                items=list(spec.get("items") or []),
+                left_title=str(spec.get("left_title") or ""),
+                left_items=list(spec.get("left_items") or []),
+                right_title=str(spec.get("right_title") or ""),
+                right_items=list(spec.get("right_items") or []),
+                illustration_path=str(spec.get("illustration_path") or ""),
+                backdrop_image_path=str(spec.get("backdrop_image_path") or ""),
+                width=1080,
+                height=1920,
+                font_path=cfg.font_path,
+            )
+            layout: dict = {}
+            full_img = render_edu_info_card(
+                **card_kw, reveal_step=None, progress_ratio=1.0, include_vs=False, out_layout=layout
+            )
+            empty_img = render_edu_info_card(**card_kw, reveal_step=0, progress_ratio=0.10, include_vs=False)
+            vs_full_img = (
+                render_edu_info_card(**card_kw, reveal_step=None, progress_ratio=1.0, include_vs=True)
+                if kind == "compare_table"
+                else None
+            )
+            item_rects = [tuple(int(v) for v in r) for r in (layout.get("item_rects") or [])]
+            progress_rect = layout.get("progress_rect")
+            vs_rect = layout.get("vs_rect") if kind == "compare_table" else None
+            if not item_rects:
+                return False
+
+            # --- Pick animation style (never the same style twice in a row) ---
+            style_pool = ("slide_right_in", "wipe_text", "fade_pop", "mixed_random")
+            style = str(spec.get("anim_style") or "").strip().lower()
+            if style not in style_pool:
+                last_style = getattr(self, "_last_card_anim_style", "")
+                cands = [s for s in style_pool if s != last_style] or list(style_pool)
+                style = random.choice(cands)
+            self._last_card_anim_style = style
+            per_item_pool = ("slideleft", "wiperight", "fade", "slideright")
+            style_map = {"slide_right_in": "slideleft", "wipe_text": "wiperight", "fade_pop": "fade"}
+            n_items = len(item_rects)
+            item_trans = [
+                random.choice(per_item_pool) if style == "mixed_random" else style_map[style]
+                for _ in range(n_items)
+            ]
+
+            # --- Timing ---
+            tr_dur = round(max(0.16, min(0.34, clip_dur * 0.12)), 3)
+            t0 = 0.28
+            t_end_reveal = max(t0 + 0.5, clip_dur * 0.68)
+            if n_items > 1:
+                gap = max(tr_dur * 0.9, (t_end_reveal - t0 - tr_dur) / float(n_items - 1))
+            else:
+                gap = 0.0
+            t_starts = [round(min(max(0.1, clip_dur - tr_dur - 0.12), t0 + i * gap), 3) for i in range(n_items)]
+
+            def _save_patch(img, rect, name: str) -> str:
+                p = os.path.join(work_dir, f"scene_{idx:02d}_{name}.png")
+                img.crop(rect).convert("RGB").save(p, format="PNG")
+                return p
+
+            base_path = os.path.join(work_dir, f"scene_{idx:02d}_cardbase.png")
+            empty_img.convert("RGB").save(base_path, format="PNG")
+
+            fps = cfg.fps
+            std = f"fps={fps},setsar=1,format=yuv420p"
+            inputs: List[str] = ["-loop", "1", "-t", f"{clip_dur:.3f}", "-i", base_path]
+            parts: List[str] = [f"[0:v]{std}[b0]"]
+            cur = "b0"
+            in_n = 1
+
+            def _add_xfade(rect, e_img, f_img, name: str, trans: str, off: float, dur: float, gate: bool = False) -> None:
+                nonlocal cur, in_n, inputs
+                pe = _save_patch(e_img, rect, f"{name}_e")
+                pf = _save_patch(f_img, rect, f"{name}_f")
+                t_a = off + dur + 0.15
+                t_b = max(0.5, clip_dur - off + 0.35)
+                inputs += ["-loop", "1", "-t", f"{t_a:.3f}", "-i", pe]
+                inputs += ["-loop", "1", "-t", f"{t_b:.3f}", "-i", pf]
+                ia, ib = in_n, in_n + 1
+                in_n += 2
+                parts.append(f"[{ia}:v]{std}[{name}a]")
+                parts.append(f"[{ib}:v]{std}[{name}b]")
+                parts.append(f"[{name}a][{name}b]xfade=transition={trans}:duration={dur:.3f}:offset={off:.3f}[{name}x]")
+                nxt = f"{name}o"
+                gate_expr = f":enable='gte(t,{max(0.0, off - 0.02):.3f})'" if gate else ""
+                parts.append(
+                    f"[{cur}][{name}x]overlay=x={rect[0]}:y={rect[1]}{gate_expr}:eof_action=pass[{nxt}]"
+                )
+                cur = nxt
+
+            if progress_rect:
+                _add_xfade(tuple(progress_rect), empty_img, full_img, "pbar", "wiperight", 0.20, 0.50)
+            for k, rect in enumerate(item_rects):
+                _add_xfade(rect, empty_img, full_img, f"it{k}", item_trans[k], t_starts[k], tr_dur)
+            if vs_rect and vs_full_img is not None:
+                t_vs = round(min(max(0.2, clip_dur - 0.45), t_starts[-1] + tr_dur * 0.7), 3)
+                _add_xfade(tuple(vs_rect), full_img, vs_full_img, "vs", "fade", t_vs, 0.24, gate=True)
+
+            overlay_paths, time_windows = self._render_scene_overlays(
+                scene,
+                idx,
+                total_scenes,
+                clip_dur,
+                storyboard,
+                work_dir,
+                voice_lead_sec=lead_pad,
+                voice_tail_sec=tail_pad,
+            )
+            overlay_inputs, overlay_chain = self._build_overlay_input_and_filter(
+                overlay_paths, time_windows, clip_dur, cfg.fps, work_dir, idx
+            )
+            ov_in_idx = in_n
+            aud_in_idx = in_n + 1
+            overlay_chain = overlay_chain.replace("[1:v]", f"[{ov_in_idx}:v]")
+
+            if has_voice:
+                delay_ms = max(0, int(round(lead_pad * 1000)))
+                delay_expr = f"adelay={delay_ms}|{delay_ms}," if delay_ms > 0 else ""
+                audio_input = ["-i", scene.voice_path]
+                audio_filter = (
+                    f";[{aud_in_idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
+                    f"afade=t=in:st=0:d=0.04,{delay_expr}"
+                    f"apad=whole_dur={clip_dur:.3f},atrim=duration={clip_dur:.3f}[aout]"
+                )
+                audio_map = "[aout]"
+            else:
+                audio_input = ["-f", "lavfi", "-t", f"{clip_dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
+                audio_filter = ""
+                audio_map = f"{aud_in_idx}:a"
+
+            if (int(cfg.width), int(cfg.height)) != (1080, 1920):
+                tail_fmt = f";[{cur}]scale={cfg.width}:{cfg.height}:flags=lanczos,setsar=1,format=rgba[bg];"
+            else:
+                tail_fmt = f";[{cur}]format=rgba[bg];"
+            bg_chain = ";".join(parts) + tail_fmt
+            filter_complex = f"{bg_chain}{overlay_chain}{audio_filter}"
+
+            base_cmd = [
+                *inputs,
+                *overlay_inputs,
+                *audio_input,
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "[vout]",
+                "-map",
+                audio_map,
+                "-t",
+                f"{clip_dur:.3f}",
+                "-r",
+                str(cfg.fps),
+                "-c:a",
+                "aac",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-b:a",
+                cfg.audio_bitrate,
+            ]
+            self._run_ffmpeg_with_fallback(base_cmd, cfg, out_path)
+            return os.path.isfile(out_path) and os.path.getsize(out_path) > 1024
+        except Exception as motion_err:
+            print(f"[Step 2] [ShortsMaker] 모션 인포카드 폴백(정지 카드 전환): {motion_err}")
+            return False
+
+    @staticmethod
+    def _sticker_overlay_parts(
+        sticker_path: str,
+        sticker_pos: str,
+        clip_dur: float,
+        fps: int,
+        in_idx: int,
+        bg_in: str,
+        bg_out: str,
+        width: int = 1080,
+        height: int = 1920,
+    ) -> Tuple[List[str], str]:
+        """Build (input args, filter chunk) for a small animated reaction sticker overlay.
+
+        Placed inside the safe zone (below the hook, above the subtitles). Never uses shortest=1,
+        so scene duration is never truncated by a short GIF.
+        """
+        ext = os.path.splitext(sticker_path)[1].lower()
+        if ext == ".gif":
+            in_args = ["-ignore_loop", "0", "-t", f"{clip_dur + 0.3:.3f}", "-i", sticker_path]
+        else:
+            in_args = ["-loop", "1", "-t", f"{clip_dur + 0.3:.3f}", "-i", sticker_path]
+        mx = max(14, int(round(width * (36.0 / 1080.0))))
+        stk_w = max(64, int(round(width * (176.0 / 1080.0))) & ~1)
+        ty = int(round(height * (432.0 / 1920.0)))
+        my = int(round(height * (710.0 / 1920.0)))
+        by = int(round(height * (1040.0 / 1920.0)))
+        coords = {
+            "top_right": (f"W-w-{mx}", str(ty)),
+            "top_left": (str(mx), str(ty)),
+            "mid_right": (f"W-w-{mx}", str(my)),
+            "bottom_right": (f"W-w-{mx}", str(by)),
+        }
+        sx, sy = coords.get(sticker_pos, coords["top_right"])
+        flt = (
+            f"[{in_idx}:v]fps={fps},format=rgba,scale={stk_w}:{stk_w}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"fade=t=in:st=0.28:d=0.22:alpha=1[stk];"
+            f"[{bg_in}][stk]overlay=x={sx}:y={sy}:enable='gte(t,0.25)':eof_action=repeat,format=rgba[{bg_out}]"
+        )
+        return in_args, flt
+
     def _render_photo_scene(
         self,
         scene: SceneItem,
@@ -538,26 +781,6 @@ class ShortsMaker:
         out_path: str,
     ) -> bool:
         cfg = storyboard.render
-        if str(getattr(scene, "caption_mode", "") or "") == "snapshot":
-            from PIL import Image as _PilImage, ImageOps as _PilImageOps
-
-            with _PilImage.open(scene.media_path) as _snap_raw:
-                snap_rgb = _PilImageOps.exif_transpose(_snap_raw).convert("RGB")
-            sw = int(round(cfg.width * 1.06))
-            sh = int(round(cfg.height * 1.06))
-            sw += sw % 2
-            sh += sh % 2
-            canvas_img = snap_rgb.resize((sw, sh), _PilImage.Resampling.LANCZOS)
-        else:
-            canvas_img = prepare_photo_canvas(
-                scene.media_path,
-                width=cfg.width,
-                height=cfg.height,
-                scale_factor=1.12,
-            )
-        canvas_path = os.path.join(work_dir, f"scene_{idx:02d}_canvas.png")
-        canvas_img.save(canvas_path, format="PNG")
-
         dur = scene.duration
         has_voice = bool(scene.voice_path and os.path.isfile(scene.voice_path))
         tight_pad = (
@@ -580,6 +803,45 @@ class ShortsMaker:
 
         frames = max(1, int(math.ceil(dur * cfg.fps)))
         clip_dur = frames / float(cfg.fps)
+
+        if (
+            str(getattr(scene, "caption_mode", "") or "") != "snapshot"
+            and is_visual_card_path(scene.media_path)
+            and os.path.isfile(get_visual_card_spec_path(scene.media_path))
+        ):
+            if self._render_motion_edu_card_scene(
+                scene=scene,
+                idx=idx,
+                total_scenes=total_scenes,
+                storyboard=storyboard,
+                work_dir=work_dir,
+                out_path=out_path,
+                clip_dur=clip_dur,
+                has_voice=has_voice,
+                lead_pad=lead_pad,
+                tail_pad=tail_pad,
+            ):
+                return has_voice
+
+        if str(getattr(scene, "caption_mode", "") or "") == "snapshot":
+            from PIL import Image as _PilImage, ImageOps as _PilImageOps
+
+            with _PilImage.open(scene.media_path) as _snap_raw:
+                snap_rgb = _PilImageOps.exif_transpose(_snap_raw).convert("RGB")
+            sw = int(round(cfg.width * 1.06))
+            sh = int(round(cfg.height * 1.06))
+            sw += sw % 2
+            sh += sh % 2
+            canvas_img = snap_rgb.resize((sw, sh), _PilImage.Resampling.LANCZOS)
+        else:
+            canvas_img = prepare_photo_canvas(
+                scene.media_path,
+                width=cfg.width,
+                height=cfg.height,
+                scale_factor=1.12,
+            )
+        canvas_path = os.path.join(work_dir, f"scene_{idx:02d}_canvas.png")
+        canvas_img.save(canvas_path, format="PNG")
 
         overlay_paths, time_windows = self._render_scene_overlays(
             scene,
@@ -633,6 +895,21 @@ class ShortsMaker:
                 f"setsar=1,format=rgba[bg];"
             )
 
+        sticker_inputs: List[str] = []
+        stk_path = str(getattr(scene, "sticker_path", "") or "")
+        if (
+            stk_path
+            and os.path.isfile(stk_path)
+            and not is_visual_card_path(scene.media_path)
+            and str(getattr(scene, "caption_mode", "") or "") != "snapshot"
+            and bg_chain.endswith("[bg];")
+        ):
+            sticker_inputs, stk_filter = self._sticker_overlay_parts(
+                stk_path, str(getattr(scene, "sticker_pos", "top_right") or "top_right"),
+                clip_dur, cfg.fps, 3, "bg_pre", "bg", cfg.width, cfg.height,
+            )
+            bg_chain = bg_chain[: -len("[bg];")] + "[bg_pre];" + stk_filter + ";"
+
         filter_complex = (
             f"{bg_chain}"
             f"{overlay_chain}"
@@ -645,6 +922,7 @@ class ShortsMaker:
             canvas_path,
             *overlay_inputs,
             *audio_input,
+            *sticker_inputs,
             "-filter_complex",
             filter_complex,
             "-map",
@@ -684,8 +962,10 @@ class ShortsMaker:
         src_w = int(info.get("width") or 0)
         src_h = int(info.get("height") or 0)
 
+        is_gif = bool(info.get("is_gif") or is_animated_media(scene.media_path))
+        ext_low = os.path.splitext(scene.media_path)[1].lower()
         dur = scene.duration
-        start_sec = scene.start_sec
+        start_sec = 0.0 if is_gif else scene.start_sec
         is_reverse = bool(getattr(scene, "reverse", False))
         speed = max(0.20, min(2.20, float(getattr(scene, "speed_factor", 1.0) or 1.0)))
         has_speed_change = abs(speed - 1.0) > 0.03
@@ -693,7 +973,7 @@ class ShortsMaker:
         pad_tail_sec = 0.0
         src_span = dur * speed
         min_dur_floor = 0.55 if is_reverse else 1.0
-        if vid_dur > 0:
+        if vid_dur > 0 and not is_gif:
             if not has_voice:
                 if has_speed_change or is_reverse:
                     max_start = max(0.0, vid_dur - src_span)
@@ -701,6 +981,9 @@ class ShortsMaker:
                     avail_src = max(0.35, vid_dur - start_sec)
                     if src_span > avail_src and not is_reverse:
                         pad_tail_sec = (src_span - avail_src) / speed + 0.25
+                elif storyboard.theme != "reel" and not scene.keep_original_audio and vid_dur < dur - 0.15:
+                    # Short ambient motion clip in Shorts: keep full scene duration via seamless loop
+                    start_sec = 0.0
                 else:
                     dur = max(min_dur_floor, min(dur, vid_dur))
                     src_span = dur
@@ -727,12 +1010,24 @@ class ShortsMaker:
             if actual_voice_dur > 0.2:
                 dur = max(dur, round(actual_voice_dur + lead_pad + tail_pad, 3))
             src_span = dur * speed
-            if vid_dur > 0:
+            if vid_dur > 0 and not is_gif:
                 avail_vid = max(0.5, vid_dur - start_sec)
                 if src_span > avail_vid:
                     pad_tail_sec = (src_span - avail_vid) / speed + 0.25
         else:
             lead_pad, tail_pad = 0.0, 0.0
+
+        should_loop_motion = (
+            (not is_reverse)
+            and (storyboard.theme != "reel")
+            and (
+                is_gif
+                or (vid_dur > 0.1 and vid_dur < (dur * speed) - 0.15 and not scene.keep_original_audio)
+            )
+        )
+        if should_loop_motion:
+            pad_tail_sec = 0.0
+            start_sec = 0.0
 
         overlay_paths, time_windows = self._render_scene_overlays(
             scene,
@@ -830,6 +1125,7 @@ class ShortsMaker:
         v_fx = max(0.05, min(0.95, float(getattr(scene, "video_focus_x", 0.5) or 0.5)))
         v_fy = max(0.05, min(0.95, float(getattr(scene, "video_focus_y", 0.5) or 0.5)))
 
+        gif_pre = "format=rgba," if is_gif else ""
         if is_portrait:
             if v_zoom > 1.02 and src_w >= 120 and src_h >= 120:
                 cw = max(64, int(round(src_w / v_zoom)))
@@ -846,7 +1142,7 @@ class ShortsMaker:
                 sharp_p = ""
                 scale_flags_p = ""
             base_v = (
-                f"[0:v]{zoom_crop_p}scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase{scale_flags_p},"
+                f"[0:v]{gif_pre}{zoom_crop_p}scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase{scale_flags_p},"
                 f"crop={cfg.width}:{cfg.height}{sharp_p}{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
             )
         elif storyboard.theme == "reel":
@@ -885,7 +1181,7 @@ class ShortsMaker:
                 )
         else:
             base_v = (
-                f"[0:v]split[bg_raw][fg_raw];"
+                f"[0:v]{gif_pre}split[bg_raw][fg_raw];"
                 f"[bg_raw]scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase,"
                 f"crop={cfg.width}:{cfg.height},boxblur=24:4,eq=brightness=-0.18[bg2];"
                 f"[fg_raw]scale={int(cfg.width * 0.94)}:{int(cfg.height * 0.48)}:force_original_aspect_ratio=decrease[fg2];"
@@ -992,6 +1288,16 @@ class ShortsMaker:
             )
             audio_map = "[aout]"
 
+        sticker_inputs_v: List[str] = []
+        stk_path_v = str(getattr(scene, "sticker_path", "") or "")
+        if stk_path_v and os.path.isfile(stk_path_v) and storyboard.theme != "reel" and base_v.endswith("[bg]"):
+            sticker_inputs_v, stk_filter_v = self._sticker_overlay_parts(
+                stk_path_v, str(getattr(scene, "sticker_pos", "top_right") or "top_right"),
+                dur, cfg.fps, next_in_idx, "bg_pre", "bg", cfg.width, cfg.height,
+            )
+            base_v = base_v[: -len("[bg]")] + "[bg_pre];" + stk_filter_v
+            next_in_idx += 1
+
         filter_complex = (
             f"{base_v};"
             f"{overlay_chain}"
@@ -1025,16 +1331,40 @@ class ShortsMaker:
                     f"[Step 2] [ShortsMaker] 장면 {idx + 1} 심판 얼굴 블러 폴백(원본 유지): {blur_err} (상태: 실패)"
                 )
 
+        if should_loop_motion and ext_low == ".gif":
+            media_input_args = [
+                "-ignore_loop",
+                "0",
+                "-t",
+                f"{input_read_dur:.3f}",
+                "-i",
+                eff_media_path,
+            ]
+        elif should_loop_motion:
+            media_input_args = [
+                "-stream_loop",
+                "-1",
+                "-t",
+                f"{input_read_dur:.3f}",
+                "-i",
+                eff_media_path,
+            ]
+        else:
+            media_input_args = [
+                "-ss",
+                f"{eff_start_sec:.3f}",
+                "-t",
+                f"{input_read_dur:.3f}",
+                "-i",
+                eff_media_path,
+            ]
+
         base_cmd = [
-            "-ss",
-            f"{eff_start_sec:.3f}",
-            "-t",
-            f"{input_read_dur:.3f}",
-            "-i",
-            eff_media_path,
+            *media_input_args,
             *overlay_inputs,
             *popup_inputs,
             *audio_inputs,
+            *sticker_inputs_v,
             "-filter_complex",
             filter_complex,
             "-map",

@@ -255,6 +255,13 @@ def _coerce_str_list(val: Any) -> List[str]:
     return []
 
 
+def get_visual_card_spec_path(card_path: str) -> str:
+    """Return sidecar JSON spec path used to render animated motion infographic cards."""
+    if not card_path:
+        return ""
+    return f"{os.path.splitext(str(card_path))[0]}.spec.json"
+
+
 def materialize_visual_card(
     spec: Dict[str, Any],
     shared_illustration_path: str = "",
@@ -301,6 +308,24 @@ def materialize_visual_card(
 
     out_path = os.path.join(target_dir, f"edu_card_{int(time.time())}_{secrets.token_hex(3)}.jpg")
     img.save(out_path, format="JPEG", quality=92)
+    try:
+        spec_payload = {
+            "kind": kind,
+            "title": str(spec.get("title") or ""),
+            "kicker": str(spec.get("kicker") or ""),
+            "items": _coerce_str_list(spec.get("items")),
+            "left_title": str(spec.get("left_title") or ""),
+            "left_items": _coerce_str_list(spec.get("left_items")),
+            "right_title": str(spec.get("right_title") or ""),
+            "right_items": _coerce_str_list(spec.get("right_items")),
+            "illustration_path": used_illust,
+            "backdrop_image_path": backdrop_image_path,
+        }
+        spec_path = get_visual_card_spec_path(out_path)
+        with open(spec_path, "w", encoding="utf-8") as sf:
+            json.dump(spec_payload, sf, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
     return out_path, used_illust
 
 
