@@ -197,7 +197,7 @@ def get_studio_ui_defaults(settings_path: Optional[str] = None) -> Dict[str, str
     return {
         "theme": str(data.get("studio_default_theme") or "action").strip() or "action",
         "pace": str(data.get("studio_default_pace") or "standard").strip() or "standard",
-        "voice": str(data.get("studio_default_voice") or "female_bright").strip() or "female_bright",
+        "voice": str(data.get("studio_default_voice") or "gemini_bright_f").strip() or "gemini_bright_f",
         "bgm": str(data.get("studio_default_bgm") or "auto").strip() or "auto",
     }
 
@@ -415,7 +415,7 @@ def build_daily_band_digest_draft(
     date_str: Optional[str] = None,
     force: bool = False,
     use_ai: bool = True,
-    voice_style: str = "female_bright",
+    voice_style: str = "gemini_bright_f",
     pool_path: Optional[str] = None,
     queue_path: Optional[str] = None,
     target_duration_sec: Optional[float] = None,
@@ -626,7 +626,7 @@ def on_informative_blog_published(
     is_field_post: bool = False,
     is_detection_mode: bool = False,
     dojang_name: str = "",
-    voice_style: str = "female_bright",
+    voice_style: str = "gemini_bright_f",
     use_ai: bool = True,
     queue_path: Optional[str] = None,
     async_run: bool = False,
@@ -767,7 +767,7 @@ def get_pending_shorts_summary(
             "episode_number": int(d.get("episode_number") or 0),
             "total_episodes": int(d.get("total_episodes") or 0),
             "scene_count": len(scenes),
-            "voice_style": str(sb.get("voice_style") or "female_bright"),
+            "voice_style": str(sb.get("voice_style") or "gemini_bright_f"),
             "preview_storage_path": str(d.get("preview_storage_path") or ""),
             "script_lines": script_lines,
             "created_at": str(d.get("created_at") or ""),

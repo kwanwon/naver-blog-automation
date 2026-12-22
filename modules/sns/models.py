@@ -42,6 +42,7 @@ VALID_VOICES = (
 VALID_CAPTION_MODES = ("auto", "summary", "full", "snapshot")
 VALID_SCORE_SIDES = ("blue", "red", "gold")
 VALID_STICKER_POS = ("top_right", "top_left", "mid_right", "bottom_right")
+VALID_FRAMING_MODES = ("", "fullscreen_track", "group_pan")
 
 
 def _coerce_rgb(value: Any, default: Tuple[int, int, int]) -> Tuple[int, int, int]:
@@ -112,6 +113,12 @@ class SceneItem:
     score_popups: List[Dict[str, Any]] = field(default_factory=list)
     sticker_path: str = ""
     sticker_pos: str = "top_right"
+    framing_mode: str = ""
+    track_points: List[List[float]] = field(default_factory=list)
+    impact_zoom_start: float = 0.0
+    impact_zoom_at_sec: float = 0.0
+    impact_point_x: float = 0.0
+    impact_point_y: float = 0.0
 
     def __post_init__(self) -> None:
         self.media_type = self.media_type if self.media_type in VALID_MEDIA_TYPES else "image"
@@ -160,6 +167,25 @@ class SceneItem:
         self.sticker_path = _safe_str(self.sticker_path).strip()
         st_pos = _safe_str(self.sticker_pos, "top_right").strip().lower()
         self.sticker_pos = st_pos if st_pos in VALID_STICKER_POS else "top_right"
+        f_mode = _safe_str(self.framing_mode, "").strip().lower()
+        self.framing_mode = f_mode if f_mode in VALID_FRAMING_MODES else ""
+        raw_tp = self.track_points if isinstance(self.track_points, list) else []
+        cleaned_tp: List[List[float]] = []
+        for pt in raw_tp[:60]:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 3:
+                t_rel = max(0.0, _safe_float(pt[0], 0.0))
+                cx_n = max(0.05, min(0.95, _safe_float(pt[1], 0.5)))
+                cy_n = max(0.05, min(0.95, _safe_float(pt[2], 0.55)))
+                cleaned_tp.append([round(t_rel, 3), round(cx_n, 4), round(cy_n, 4)])
+        cleaned_tp.sort(key=lambda item: item[0])
+        self.track_points = cleaned_tp
+        iz0 = _safe_float(self.impact_zoom_start, 0.0)
+        self.impact_zoom_start = 0.0 if iz0 <= 0.0 else max(1.0, min(2.20, iz0))
+        self.impact_zoom_at_sec = max(0.0, min(15.0, _safe_float(self.impact_zoom_at_sec, 0.0)))
+        ipx = _safe_float(self.impact_point_x, 0.0)
+        ipy = _safe_float(self.impact_point_y, 0.0)
+        self.impact_point_x = 0.0 if ipx <= 0.0 else max(0.05, min(0.95, ipx))
+        self.impact_point_y = 0.0 if ipy <= 0.0 else max(0.05, min(0.95, ipy))
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -194,6 +220,12 @@ class SceneItem:
             score_popups=list(data.get("score_popups")) if isinstance(data.get("score_popups"), list) else [],
             sticker_path=_safe_str(data.get("sticker_path"), ""),
             sticker_pos=_safe_str(data.get("sticker_pos"), "top_right"),
+            framing_mode=_safe_str(data.get("framing_mode"), ""),
+            track_points=list(data.get("track_points")) if isinstance(data.get("track_points"), list) else [],
+            impact_zoom_start=_safe_float(data.get("impact_zoom_start"), 0.0),
+            impact_zoom_at_sec=_safe_float(data.get("impact_zoom_at_sec"), 0.0),
+            impact_point_x=_safe_float(data.get("impact_point_x"), 0.0),
+            impact_point_y=_safe_float(data.get("impact_point_y"), 0.0),
         )
 
 
@@ -333,7 +365,7 @@ class ShortsStoryboard:
 
     mode: str = "auto"
     theme: str = "action"
-    voice_style: str = "female_bright"
+    voice_style: str = "gemini_bright_f"
     series_name: str = ""
     episode_number: int = 0
     total_episodes: int = 0
@@ -356,7 +388,7 @@ class ShortsStoryboard:
     def __post_init__(self) -> None:
         self.mode = self.mode if self.mode in VALID_MODES else "auto"
         self.theme = self.theme if self.theme in VALID_THEMES else "action"
-        self.voice_style = self.voice_style if self.voice_style in VALID_VOICES else "female_bright"
+        self.voice_style = self.voice_style if self.voice_style in VALID_VOICES else "gemini_bright_f"
         self.series_name = _safe_str(self.series_name).strip()
         self.episode_number = max(0, _safe_int(self.episode_number, 0))
         self.total_episodes = max(0, _safe_int(self.total_episodes, 0))
@@ -425,7 +457,7 @@ class ShortsStoryboard:
         return cls(
             mode=_safe_str(data.get("mode"), "auto"),
             theme=_safe_str(data.get("theme"), "action"),
-            voice_style=_safe_str(data.get("voice_style"), "female_bright"),
+            voice_style=_safe_str(data.get("voice_style"), "gemini_bright_f"),
             series_name=_safe_str(data.get("series_name"), ""),
             episode_number=_safe_int(data.get("episode_number"), 0),
             total_episodes=_safe_int(data.get("total_episodes"), 0),

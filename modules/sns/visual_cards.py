@@ -62,7 +62,7 @@ def _iso_week_key(dt: Optional[datetime] = None) -> str:
 def load_visual_budget(budget_path: Optional[str] = None) -> Dict[str, Any]:
     """Load weekly AI illustration budget configuration and usage history."""
     path = os.path.abspath(budget_path) if budget_path else _get_visual_budget_path()
-    default_data: Dict[str, Any] = {"enabled": True, "weekly_limit": 2, "history": []}
+    default_data: Dict[str, Any] = {"enabled": False, "weekly_limit": 2, "history": []}
     with _BUDGET_LOCK:
         if not os.path.isfile(path):
             return default_data
@@ -73,7 +73,7 @@ def load_visual_budget(budget_path: Optional[str] = None) -> Dict[str, Any]:
                 return default_data
             raw_limit = data.get("weekly_limit")
             return {
-                "enabled": bool(data.get("enabled", True)),
+                "enabled": bool(data.get("enabled", False)),
                 "weekly_limit": max(0, int(raw_limit) if raw_limit is not None else 2),
                 "history": [h for h in (data.get("history") or []) if isinstance(h, dict)][-60:],
             }
@@ -87,7 +87,7 @@ def save_visual_budget(data: Dict[str, Any], budget_path: Optional[str] = None) 
     os.makedirs(os.path.dirname(path), exist_ok=True)
     raw_limit = data.get("weekly_limit")
     trimmed = {
-        "enabled": bool(data.get("enabled", True)),
+        "enabled": bool(data.get("enabled", False)),
         "weekly_limit": max(0, int(raw_limit) if raw_limit is not None else 2),
         "history": [h for h in (data.get("history") or []) if isinstance(h, dict)][-60:],
     }
@@ -132,7 +132,7 @@ def get_ai_illustration_budget_status(
         1 for entry in (data.get("history") or []) if str(entry.get("week_key") or "") == week_key
     )
     limit = max(0, int(data.get("weekly_limit", 2)))
-    enabled = bool(data.get("enabled", True))
+    enabled = bool(data.get("enabled", False))
     remaining = max(0, limit - used_this_week) if enabled else 0
     return {
         "enabled": enabled,

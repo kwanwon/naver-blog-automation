@@ -817,7 +817,7 @@ def build_shorts_editor_view(
                     "sb": ShortsStoryboard(
                         mode="semi",
                         theme="news",
-                        voice_style="hyunsu_news" if "hyunsu_news" in VOICE_PROFILES else "female_bright",
+                        voice_style="gemini_news" if "gemini_news" in VOICE_PROFILES else "gemini_bright_f",
                         bgm_path="auto",
                         title="새 합기도 뉴스 #Shorts",
                         hook_text="뉴스 핵심 훅 문구",
@@ -838,7 +838,7 @@ def build_shorts_editor_view(
                     "sb": ShortsStoryboard(
                         mode="semi",
                         theme="action",
-                        voice_style="female_bright",
+                        voice_style="gemini_bright_f",
                         title="새 라이온 숏츠 #Shorts",
                         hook_text="여기에 상단 훅 문구 입력",
                         thumbnail_title="커버 *핵심* 문구",
@@ -995,7 +995,7 @@ def build_shorts_editor_view(
     )
     voice_dd = ft.Dropdown(
         label="AI 성우",
-        value="female_bright",
+        value="gemini_bright_f",
         width=260,
         dense=True,
         text_size=12,
@@ -1951,7 +1951,7 @@ def build_shorts_editor_view(
             cta_field.value = sb.ending_cta
             tags_field.value = " ".join(f"#{t}" for t in sb.hashtags)
             theme_dd.value = sb.theme if any(k == sb.theme for k, _ in _SHORTS_THEME_OPTIONS) else "action"
-            voice_dd.value = sb.voice_style if sb.voice_style in VOICE_PROFILES else ("hyunsu_news" if mode == "news" and "hyunsu_news" in VOICE_PROFILES else "female_bright")
+            voice_dd.value = sb.voice_style if sb.voice_style in VOICE_PROFILES else ("gemini_news" if mode == "news" and "gemini_news" in VOICE_PROFILES else "gemini_bright_f")
             rp_val = str(getattr(sb.render, "reel_preset", "auto") or "auto")
             reel_preset_dd.value = rp_val if any(k == rp_val for k, _ in _REEL_PRESET_OPTIONS) else "auto"
             cg_val = str(getattr(sb.render, "color_grade", "") or "")
@@ -2616,6 +2616,31 @@ def build_shorts_editor_view(
                         item["output_mp4"] = ""
                         item["thumbnail_path"] = ""
                     else:
+                        try:
+                            from modules.sns.storage_cleanup import (
+                                archive_athlete_shorts_video,
+                                extract_athlete_name_for_archive,
+                            )
+
+                            eff_app_dir = os.path.dirname(os.path.abspath(queue_path)) if queue_path else None
+                            ath_name = extract_athlete_name_for_archive(
+                                title=title_for_dlg or sb.title or "",
+                                series_name=sb.series_name,
+                                source_type=str(item.get("source_type") or ""),
+                                theme=str(getattr(sb, "theme", "") or ""),
+                            )
+                            cand_mp4 = str(item.get("output_mp4") or "")
+                            if ath_name and cand_mp4 and os.path.isfile(cand_mp4):
+                                archive_athlete_shorts_video(
+                                    cand_mp4,
+                                    ath_name,
+                                    storyboard=sb,
+                                    title=title_for_dlg or sb.title or "",
+                                    app_data_dir=eff_app_dir,
+                                    move=True,
+                                )
+                        except Exception:
+                            pass
                         try:
                             removed = remove_managed_output_artifacts(
                                 mp4_path=str(item.get("output_mp4") or ""),

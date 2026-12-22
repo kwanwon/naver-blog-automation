@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from typing import Callable, List, Optional, Tuple
 
 from modules.sns.bgm_generator import build_scene_score_sfx_track
@@ -39,6 +40,59 @@ from modules.sns.tts_narrator import compute_scene_voice_padding, probe_audio_du
 from modules.sns.visual_cards import get_visual_card_spec_path
 
 _VARIETY_MOTION_CYCLE = ("zoom_punch", "pan_diag_tl_br", "zoom_out", "pan_diag_tr_bl", "zoom_in")
+
+
+def _build_piecewise_linear_expr(points: List[Tuple[float, float]], default_val: float) -> str:
+    """Build a safe FFmpeg piecewise linear expression across sorted (t_sec, px_val) keyframes."""
+    cleaned: List[Tuple[float, float]] = []
+    for t_raw, v_raw in sorted(points, key=lambda item: float(item[0])):
+        t_val = max(0.0, float(t_raw))
+        v_val = float(v_raw)
+        if not cleaned or (t_val - cleaned[-1][0]) >= 0.05:
+            cleaned.append((t_val, v_val))
+        else:
+            cleaned[-1] = (cleaned[-1][0], v_val)
+    if len(cleaned) < 2:
+        val = cleaned[0][1] if cleaned else float(default_val)
+        return str(int(round(val)))
+    expr = f"{cleaned[-1][1]:.1f}"
+    for i in range(len(cleaned) - 2, -1, -1):
+        t0, v0 = cleaned[i]
+        t1, v1 = cleaned[i + 1]
+        dt = max(0.05, t1 - t0)
+        slope = (v1 - v0) / dt
+        if abs(slope) < 0.01:
+            seg = f"{v0:.1f}"
+        else:
+            seg = f"({v0:.1f}+({slope:.3f})*(t-{t0:.3f}))"
+        expr = f"if(lt(t,{t1:.3f}),{seg},{expr})"
+    return expr
+
+
+def _eval_piecewise_linear(points: List[Tuple[float, float]], t_sec: float, default_val: float) -> float:
+    """Evaluate the exact same piecewise-linear curve used by _build_piecewise_linear_expr()."""
+    cleaned: List[Tuple[float, float]] = []
+    for t_raw, v_raw in sorted(points, key=lambda item: float(item[0])):
+        t_val = max(0.0, float(t_raw))
+        v_val = float(v_raw)
+        if not cleaned or (t_val - cleaned[-1][0]) >= 0.05:
+            cleaned.append((t_val, v_val))
+        else:
+            cleaned[-1] = (cleaned[-1][0], v_val)
+    if not cleaned:
+        return float(default_val)
+    if len(cleaned) == 1 or t_sec <= cleaned[0][0]:
+        return float(cleaned[0][1])
+    if t_sec >= cleaned[-1][0]:
+        return float(cleaned[-1][1])
+    for i in range(len(cleaned) - 1):
+        t0, v0 = cleaned[i]
+        t1, v1 = cleaned[i + 1]
+        if t0 <= t_sec <= t1:
+            dt = max(0.05, t1 - t0)
+            frac = max(0.0, min(1.0, (t_sec - t0) / dt))
+            return float(v0 + (v1 - v0) * frac)
+    return float(cleaned[-1][1])
 
 ProgressCallback = Optional[Callable[[int, int, str], None]]
 
@@ -1017,17 +1071,43 @@ class ShortsMaker:
         else:
             lead_pad, tail_pad = 0.0, 0.0
 
-        should_loop_motion = (
+        _nfc_media_bn = unicodedata.normalize("NFC", os.path.basename(str(scene.media_path or "")))
+        _is_combined_motion = "합본" in _nfc_media_bn
+        _is_short_ambient_motion = (
             (not is_reverse)
+            and (not has_speed_change)
             and (storyboard.theme != "reel")
-            and (
-                is_gif
-                or (vid_dur > 0.1 and vid_dur < (dur * speed) - 0.15 and not scene.keep_original_audio)
-            )
+            and (not scene.keep_original_audio)
+            and (vid_dur > 0.1)
+            and (vid_dur < dur - 0.15)
         )
-        if should_loop_motion:
-            pad_tail_sec = 0.0
+        play_once_fit = _is_short_ambient_motion and (
+            _is_combined_motion or ((not is_gif) and vid_dur >= 2.2)
+        )
+        if play_once_fit:
+            should_loop_motion = False
             start_sec = 0.0
+            speed = round(max(0.45, min(0.98, vid_dur / max(0.5, dur))), 4)
+            has_speed_change = True
+            src_span = vid_dur
+            stretched_dur = vid_dur / speed
+            pad_tail_sec = (dur - stretched_dur + 0.25) if (dur > stretched_dur + 0.04) else 0.0
+            print(
+                f"[Step 2] [ShortsMaker] 장면 {idx + 1} 모션 클립 단일재생 시간맞춤 "
+                f"({vid_dur:.2f}s -> {dur:.2f}s, 속도 {speed:.2f}x · 반복 차단)"
+            )
+        else:
+            should_loop_motion = (
+                (not is_reverse)
+                and (storyboard.theme != "reel")
+                and (
+                    (is_gif and not _is_combined_motion)
+                    or (vid_dur > 0.1 and vid_dur < (dur * speed) - 0.15 and not scene.keep_original_audio)
+                )
+            )
+            if should_loop_motion:
+                pad_tail_sec = 0.0
+                start_sec = 0.0
 
         overlay_paths, time_windows = self._render_scene_overlays(
             scene,
@@ -1113,7 +1193,7 @@ class ShortsMaker:
         if is_reverse:
             time_expr = f",reverse,setpts=(PTS-STARTPTS)/{speed:.4f}"
         elif has_speed_change:
-            time_expr = f",setpts=PTS/{speed:.4f}"
+            time_expr = f",setpts=(PTS-STARTPTS)/{speed:.4f}"
         else:
             time_expr = ""
 
@@ -1124,10 +1204,30 @@ class ShortsMaker:
         v_zoom = max(1.0, min(4.50, float(getattr(scene, "video_zoom", 1.0) or 1.0)))
         v_fx = max(0.05, min(0.95, float(getattr(scene, "video_focus_x", 0.5) or 0.5)))
         v_fy = max(0.05, min(0.95, float(getattr(scene, "video_focus_y", 0.5) or 0.5)))
+        impact_z0 = float(getattr(scene, "impact_zoom_start", 0.0) or 0.0)
+        impact_at = float(getattr(scene, "impact_zoom_at_sec", 0.0) or 0.0)
+        imp_px = float(getattr(scene, "impact_point_x", 0.0) or 0.0)
+        imp_py = float(getattr(scene, "impact_point_y", 0.0) or 0.0)
 
         gif_pre = "format=rgba," if is_gif else ""
         if is_portrait:
-            if v_zoom > 1.02 and src_w >= 120 and src_h >= 120:
+            use_impact_punch_p = (not is_reverse) and impact_z0 >= 1.0 and v_zoom >= impact_z0 + 0.10
+            if use_impact_punch_p:
+                eff_zp = max(1.0, min(2.20, v_zoom))
+                fx_imp_p = imp_px if imp_px > 0.01 else v_fx
+                fy_imp_p = imp_py if imp_py > 0.01 else v_fy
+                peak_f_p = max(4, int(round((impact_at if impact_at > 0.10 else dur * 0.42) * cfg.fps)))
+                u_p = f"min(1,on/{peak_f_p})"
+                z_expr_p = f"{impact_z0:.3f}+{eff_zp - impact_z0:.4f}*{u_p}*{u_p}*(3-2*{u_p})"
+                zp_x_p = f"max(0,min(iw-iw/zoom,iw*{fx_imp_p:.4f}-(iw/zoom/2)))"
+                zp_y_p = f"max(0,min(ih-ih/zoom,ih*{fy_imp_p:.4f}-(ih/zoom/2)))"
+                base_v = (
+                    f"[0:v]{gif_pre}scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase:flags=lanczos,"
+                    f"crop={cfg.width}:{cfg.height}{time_expr}{tpad_expr},fps={cfg.fps},"
+                    f"zoompan=z='{z_expr_p}':x='{zp_x_p}':y='{zp_y_p}':d=1:s={cfg.width}x{cfg.height}:fps={cfg.fps},"
+                    f"unsharp=5:5:0.45:3:3:0.0,setsar=1{grade_expr},format=rgba[bg]"
+                )
+            elif v_zoom > 1.02 and src_w >= 120 and src_h >= 120:
                 cw = max(64, int(round(src_w / v_zoom)))
                 ch = max(64, int(round(src_h / v_zoom)))
                 cw -= cw % 2
@@ -1137,16 +1237,105 @@ class ShortsMaker:
                 zoom_crop_p = f"crop={cw}:{ch}:{cx}:{cy},"
                 sharp_p = ",unsharp=5:5:0.42:3:3:0.0" if v_zoom >= 1.35 else ""
                 scale_flags_p = ":flags=lanczos"
+                base_v = (
+                    f"[0:v]{gif_pre}{zoom_crop_p}scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase{scale_flags_p},"
+                    f"crop={cfg.width}:{cfg.height}{sharp_p}{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
+                )
             else:
-                zoom_crop_p = ""
-                sharp_p = ""
-                scale_flags_p = ""
-            base_v = (
-                f"[0:v]{gif_pre}{zoom_crop_p}scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase{scale_flags_p},"
-                f"crop={cfg.width}:{cfg.height}{sharp_p}{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
-            )
+                base_v = (
+                    f"[0:v]{gif_pre}scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase,"
+                    f"crop={cfg.width}:{cfg.height}{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
+                )
         elif storyboard.theme == "reel":
-            if v_zoom > 1.02 and src_w >= 120 and src_h >= 120:
+            f_mode = str(getattr(scene, "framing_mode", "") or "").strip().lower()
+            if f_mode in ("fullscreen_track", "group_pan") and src_w >= 120 and src_h >= 120:
+                eff_zoom = max(1.0, min(2.20, v_zoom))
+                target_ar = cfg.width / float(max(1, cfg.height))
+                use_impact_punch = (not is_reverse) and f_mode == "fullscreen_track" and impact_z0 >= 1.0 and eff_zoom >= impact_z0 + 0.10
+                if use_impact_punch:
+                    base_h = max(64, int(src_h) - (int(src_h) % 2))
+                    base_w = max(64, min(src_w, int(round(base_h * target_ar))))
+                    base_w -= base_w % 2
+                    base_h = max(64, min(src_h, int(round(base_w / target_ar))))
+                    base_h -= base_h % 2
+                    b_max_x = max(0, src_w - base_w)
+                    b_max_y = max(0, src_h - base_h)
+                    b_def_x = max(0.0, min(float(b_max_x), v_fx * src_w - base_w * 0.5))
+                    b_def_y = max(0.0, min(float(b_max_y), v_fy * src_h - base_h * 0.5))
+                    tp_raw = list(getattr(scene, "track_points", None) or [])
+                    bx_pts: List[Tuple[float, float]] = []
+                    by_pts: List[Tuple[float, float]] = []
+                    for pt in tp_raw:
+                        if isinstance(pt, (list, tuple)) and len(pt) >= 3:
+                            t_r = max(0.0, float(pt[0]))
+                            bx_px = max(0.0, min(float(b_max_x), float(pt[1]) * src_w - base_w * 0.5))
+                            by_px = max(0.0, min(float(b_max_y), float(pt[2]) * src_h - base_h * 0.5))
+                            bx_pts.append((t_r, bx_px))
+                            by_pts.append((t_r, by_px))
+                    if len(bx_pts) >= 2:
+                        bx_expr = _build_piecewise_linear_expr(bx_pts, b_def_x)
+                        by_expr = _build_piecewise_linear_expr(by_pts, b_def_y)
+                    else:
+                        bx_expr = str(int(round(b_def_x)))
+                        by_expr = str(int(round(b_def_y)))
+                    t_src_imp = max(0.0, (impact_at if impact_at > 0.05 else dur * 0.42) * speed)
+                    bx_at_imp = _eval_piecewise_linear(bx_pts, t_src_imp, b_def_x)
+                    by_at_imp = _eval_piecewise_linear(by_pts, t_src_imp, b_def_y)
+                    fx_imp = imp_px if imp_px > 0.01 else v_fx
+                    fy_imp = imp_py if imp_py > 0.01 else v_fy
+                    rx = max(0.14, min(0.86, (fx_imp * src_w - bx_at_imp) / float(max(1, base_w))))
+                    ry = max(0.14, min(0.86, (fy_imp * src_h - by_at_imp) / float(max(1, base_h))))
+                    peak_f = max(4, int(round((impact_at if impact_at > 0.10 else dur * 0.42) * cfg.fps)))
+                    u_expr = f"min(1,on/{peak_f})"
+                    z_expr = f"{impact_z0:.3f}+{eff_zoom - impact_z0:.4f}*{u_expr}*{u_expr}*(3-2*{u_expr})"
+                    zp_x = f"max(0,min(iw-iw/zoom,iw*{rx:.4f}-(iw/zoom/2)))"
+                    zp_y = f"max(0,min(ih-ih/zoom,ih*{ry:.4f}-(ih/zoom/2)))"
+                    base_v = (
+                        f"[0:v]{gif_pre}crop={base_w}:{base_h}:'{bx_expr}':'{by_expr}'{time_expr}{tpad_expr},"
+                        f"fps={cfg.fps},zoompan=z='{z_expr}':x='{zp_x}':y='{zp_y}':d=1:s={cfg.width}x{cfg.height}:fps={cfg.fps},"
+                        f"unsharp=5:5:0.45:3:3:0.0,setsar=1{grade_expr},format=rgba[bg]"
+                    )
+                else:
+                    crop_h = max(64, int(round(src_h / eff_zoom)))
+                    crop_h -= crop_h % 2
+                    crop_w = max(64, min(src_w, int(round(crop_h * target_ar))))
+                    crop_w -= crop_w % 2
+                    crop_h = max(64, min(src_h, int(round(crop_w / target_ar))))
+                    crop_h -= crop_h % 2
+                    max_x = max(0, src_w - crop_w)
+                    max_y = max(0, src_h - crop_h)
+                    def_x = max(0.0, min(float(max_x), v_fx * src_w - crop_w * 0.5))
+                    def_y = max(0.0, min(float(max_y), v_fy * src_h - crop_h * 0.5))
+                    tp_raw = list(getattr(scene, "track_points", None) or [])
+                    if f_mode == "fullscreen_track" and len(tp_raw) >= 2:
+                        x_pts: List[Tuple[float, float]] = []
+                        y_pts: List[Tuple[float, float]] = []
+                        for pt in tp_raw:
+                            if isinstance(pt, (list, tuple)) and len(pt) >= 3:
+                                t_r = max(0.0, float(pt[0]))
+                                cx_px = max(0.0, min(float(max_x), float(pt[1]) * src_w - crop_w * 0.5))
+                                cy_px = max(0.0, min(float(max_y), float(pt[2]) * src_h - crop_h * 0.5))
+                                x_pts.append((t_r, cx_px))
+                                y_pts.append((t_r, cy_px))
+                        x_expr = _build_piecewise_linear_expr(x_pts, def_x)
+                        y_expr = _build_piecewise_linear_expr(y_pts, def_y)
+                    elif f_mode == "group_pan":
+                        pan_lo = float(max_x) * 0.175
+                        pan_hi = float(max_x) * 0.825
+                        pan_dur = max(0.5, float(src_span))
+                        x_expr = _build_piecewise_linear_expr([(0.0, pan_lo), (pan_dur, pan_hi)], def_x)
+                        y_expr = str(int(round(def_y)))
+                    else:
+                        x_expr = str(int(round(def_x)))
+                        y_expr = str(int(round(def_y)))
+                    # Place dynamic crop BEFORE time_expr so `t` tracks source timestamps accurately
+                    base_v = (
+                        f"[0:v]{gif_pre}crop={crop_w}:{crop_h}:'{x_expr}':'{y_expr}',"
+                        f"scale={cfg.width}:{cfg.height}:flags=lanczos,"
+                        f"unsharp=5:5:0.45:3:3:0.0{time_expr}{tpad_expr},"
+                        f"fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
+                    )
+            elif v_zoom > 1.02 and src_w >= 120 and src_h >= 120:
                 crop_h = max(64, int(round(src_h / v_zoom)))
                 crop_h -= crop_h % 2
                 if v_zoom >= 2.20:
@@ -1246,8 +1435,9 @@ class ShortsMaker:
                     fade_in_d = 0.18
                     fade_out_d = 0.14
                     fade_out_st = max(0.0, dur - fade_out_d)
+                    tempo_expr = f",atempo={min(2.0, speed):.4f}" if (has_speed_change and speed >= 1.02) else ""
                     audio_filter = (
-                        f";[0:a]aresample=48000,aformat=channel_layouts=stereo,"
+                        f";[0:a]aresample=48000,aformat=channel_layouts=stereo{tempo_expr},"
                         f"highpass=f=80,dynaudnorm=f=150:g=11:m=6.0:s=8.0,"
                         f"afade=t=in:st=0:d={fade_in_d:.2f},afade=t=out:st={fade_out_st:.3f}:d={fade_out_d:.2f},"
                         f"apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}{base_a_tag}"
@@ -1807,9 +1997,10 @@ class ShortsMaker:
                 except Exception as ref_thumb_err:
                     print(f"[Step 2] [ShortsMaker] 릴스 썸네일 심판 블러 건너뜀: {ref_thumb_err}")
 
-            # Apply zoom focus crop to video-frame Reel thumbnails when first_scene zooms onto athletes
+            # Apply zoom/fullscreen focus crop to video-frame Reel thumbnails when first_scene zooms onto athletes
             t_zoom = float(getattr(first_scene, "video_zoom", 1.0) or 1.0)
-            if storyboard.theme == "reel" and first_scene.media_type == "video" and t_zoom > 1.02:
+            t_fmode = str(getattr(first_scene, "framing_mode", "") or "").strip().lower()
+            if storyboard.theme == "reel" and first_scene.media_type == "video" and (t_zoom > 1.02 or t_fmode == "fullscreen_track"):
                 try:
                     from PIL import Image as _PilImage, ImageOps as _PilImageOps
 
@@ -1819,8 +2010,15 @@ class ShortsMaker:
                     if tw_src >= 120 and th_src >= 120:
                         t_fx = max(0.05, min(0.95, float(getattr(first_scene, "video_focus_x", 0.5) or 0.5)))
                         t_fy = max(0.05, min(0.95, float(getattr(first_scene, "video_focus_y", 0.5) or 0.5)))
-                        ch = max(64, int(round(th_src / t_zoom)))
-                        cw = max(64, min(tw_src, int(round(ch * 1.12))))
+                        if t_fmode == "fullscreen_track":
+                            eff_z = max(1.0, min(2.20, t_zoom))
+                            t_ar = storyboard.render.width / float(max(1, storyboard.render.height))
+                            ch = max(64, int(round(th_src / eff_z)))
+                            cw = max(64, min(tw_src, int(round(ch * t_ar))))
+                            ch = max(64, min(th_src, int(round(cw / t_ar))))
+                        else:
+                            ch = max(64, int(round(th_src / t_zoom)))
+                            cw = max(64, min(tw_src, int(round(ch * 1.12))))
                         cx0 = max(0, min(tw_src - cw, int(round(t_fx * tw_src - cw * 0.5))))
                         cy0 = max(0, min(th_src - ch, int(round(t_fy * th_src - ch * 0.5))))
                         zoomed_th = os.path.join(work_dir, "thumb_zoomed.jpg")

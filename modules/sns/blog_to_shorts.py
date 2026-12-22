@@ -723,7 +723,7 @@ def plan_blog_to_shorts(
     body: str,
     media_paths: Optional[List[str]] = None,
     dojang_name: str = "",
-    voice_style: str = "female_bright",
+    voice_style: str = "gemini_bright_f",
     use_ai: bool = True,
     max_parts: int = 2,
     include_visual_cards: bool = True,
@@ -814,7 +814,7 @@ def plan_blog_to_shorts(
             canonical_series_name = series_title
     theme = "series" if n_parts > 1 else "kids"
 
-    desired_motion_cuts = 1 if eff_target <= 33.0 else 2
+    desired_motion_cuts = 1
     motion_clips: List[str] = []
     if include_motion_clips is not False:
         has_existing_motion = any(detect_media_type(p) == "video" for p in resolved_media if os.path.isfile(p))
@@ -919,6 +919,9 @@ def plan_blog_to_shorts(
         motion_slot_map: Dict[int, str] = {}
         if motion_clips:
             avail_slots = [s_i for s_i in (1, 3, 4) if s_i < scenes_per_part and s_i not in card_map]
+            avail_slots.sort(
+                key=lambda s_i: (len(str(narrations[s_i] or "").strip()) if s_i < len(narrations) else 999, s_i)
+            )
             max_mix = min(desired_motion_cuts, len(avail_slots), len(motion_clips))
             for slot_i in avail_slots[:max_mix]:
                 motion_slot_map[slot_i] = motion_clips[motion_cursor % len(motion_clips)]
@@ -1354,6 +1357,34 @@ def approve_and_publish_draft(
             updates["last_error"] = combined_err or "업로드 실패"
         _commit_draft_fields(updates)
         if updates.get("status") == "published" and not is_news_draft:
+            try:
+                from modules.sns.storage_cleanup import (
+                    archive_athlete_shorts_video,
+                    extract_athlete_name_for_archive,
+                )
+
+                eff_app_dir = os.path.dirname(os.path.abspath(queue_path)) if queue_path else None
+                ath_name = extract_athlete_name_for_archive(
+                    title=sb.title or target.get("title") or "",
+                    series_name=sb.series_name,
+                    parsed_meta=target.get("parsed_filename_meta"),
+                    source_files=target.get("source_drive_files"),
+                    source_type=str(target.get("source_type") or ""),
+                    theme=str(getattr(sb, "theme", "") or ""),
+                )
+                if ath_name and mp4_path and os.path.isfile(mp4_path):
+                    archived_p = archive_athlete_shorts_video(
+                        mp4_path,
+                        ath_name,
+                        storyboard=sb,
+                        title=sb.title or target.get("title") or "",
+                        app_data_dir=eff_app_dir,
+                        move=True,
+                    )
+                    if archived_p:
+                        _commit_draft_fields({"archived_mp4": archived_p})
+            except Exception as arc_err:
+                print(f"[Step 3] [ShortsQueue] 선수별 보관함 자동 이동 건너뜀: {arc_err}")
             try:
                 remove_managed_output_artifacts(
                     mp4_path=mp4_path,

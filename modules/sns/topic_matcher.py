@@ -25,42 +25,42 @@ TOPIC_PRESETS: Dict[str, Dict[str, Any]] = {
         "keywords": ["낙법"],
         "theme": "action",
         "mood": "energetic",
-        "voice": "female_bright",
+        "voice": "gemini_bright_f",
         "pace": "fast",
     },
     "음악 줄넘기": {
         "keywords": ["줄넘기", "음악줄넘기"],
         "theme": "action",
         "mood": "jump",
-        "voice": "female_bright",
+        "voice": "gemini_bright_f",
         "pace": "fast",
     },
     "레크레이션": {
         "keywords": ["레크레이션", "놀이"],
         "theme": "kids",
         "mood": "fun",
-        "voice": "female_bright",
+        "voice": "gemini_bright_f",
         "pace": "fast",
     },
     "라이온 티칭": {
         "keywords": ["호신술", "낙법", "발차기", "기계체조", "자세교정"],
         "theme": "series",
         "mood": "energetic",
-        "voice": "hyunsu_news",
+        "voice": "gemini_news",
         "pace": "teaching",
     },
     "라이온 체육관 홍보": {
         "keywords": ["시범", "행사", "캠프", "예절", "인성", "외발자전거"],
         "theme": "kids",
         "mood": "warm",
-        "voice": "female_bright",
+        "voice": "gemini_bright_f",
         "pace": "standard",
     },
     "합기도 뉴스": {
         "keywords": ["대회", "시범", "default_images"],
         "theme": "news",
         "mood": "news",
-        "voice": "hyunsu_news",
+        "voice": "gemini_news",
         "pace": "news",
     },
 }
@@ -398,7 +398,7 @@ def _resolve_preset_meta(topic: str) -> Dict[str, Any]:
         "keywords": [tok for tok in re.split(r"[\s,]+", nfc_topic) if tok],
         "theme": "action",
         "mood": "energetic",
-        "voice": "female_bright",
+        "voice": "gemini_bright_f",
         "pace": "standard",
     }
 
@@ -550,7 +550,7 @@ def match_topic_media(
         "low_fresh_media_warning": low_fresh_warning,
         "recommended_theme": preset.get("theme", "action"),
         "recommended_mood": preset.get("mood", "energetic"),
-        "recommended_voice": preset.get("voice", "female_bright"),
+        "recommended_voice": preset.get("voice", "gemini_bright_f"),
         "recommended_pace": preset.get("pace", "standard"),
     }
 

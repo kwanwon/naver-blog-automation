@@ -1100,7 +1100,7 @@ def plan_case_storyline(
     series_name: str = "",
     target_episodes: int = 0,
     anonymize: bool = True,
-    voice_style: str = "hyunsu_news",
+    voice_style: str = "gemini_news",
     source_note: str = "출처: 공식 규정·제출 자료·녹취 기록 요약",
     extra_names: Optional[Sequence[str]] = None,
     run_fact_check: bool = True,
@@ -1475,7 +1475,7 @@ def generate_news_series_plan(
     series_name: str = "합기도 현장 점검",
     episodes: int = 3,
     anonymize: bool = True,
-    voice_style: str = "hyunsu_news",
+    voice_style: str = "gemini_news",
     source_note: str = "출처: 공개 규정·제출 자료 요약",
     extra_names: Optional[Sequence[str]] = None,
 ) -> List[ShortsStoryboard]:

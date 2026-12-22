@@ -87,7 +87,7 @@ def build_storyboard(
     pace: str = "standard",
     topic: str = "",
     theme: str = "action",
-    voice_style: str = "female_bright",
+    voice_style: str = "gemini_bright_f",
     series_name: str = "",
     episode_number: int = 0,
     source_note: str = "",
@@ -278,7 +278,7 @@ def create_shorts_auto(
     pace: str = "standard",
     topic: str = "",
     theme: str = "action",
-    voice_style: str = "female_bright",
+    voice_style: str = "gemini_bright_f",
     series_name: str = "",
     episode_number: int = 0,
     on_progress: ProgressCallback = None,
@@ -416,7 +416,7 @@ def estimate_storyboard_duration(storyboard: ShortsStoryboard) -> Tuple[int, flo
     t_sec = float(getattr(cfg, "transition_sec", 0.22) or 0.0)
     target_dur = float(getattr(cfg, "target_duration_sec", 0.0) or 0.0)
     tight = (speed == "fast") or (0.0 < target_dur <= 45.0)
-    use_tts = str(getattr(storyboard, "voice_style", "female_bright") or "female_bright") != "none"
+    use_tts = str(getattr(storyboard, "voice_style", "gemini_bright_f") or "gemini_bright_f") != "none"
 
     total_chars = 0
     scene_durs: List[float] = []

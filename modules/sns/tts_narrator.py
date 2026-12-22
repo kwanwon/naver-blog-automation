@@ -18,13 +18,43 @@ from modules.sns.media_utils import find_ffmpeg, find_ffprobe, run_subprocess_sa
 from modules.sns.models import ShortsStoryboard
 
 VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "gemini_bright_f": {
+        "engine": "gemini",
+        "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
+        "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
+        "voice": "Kore",
+        "tempo": 1.08,
+        "speech_style": "bright, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, crisp conversational rhythm, never flat or robotic",
+        "fallback": "female_bright",
+        "label": "✨ 밝고 통통 튀는 여성 초실사 성우 (Gemini 3.8 Lite · 기본 추천 · 1분 12~24원)",
+    },
+    "gemini_news": {
+        "engine": "gemini",
+        "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
+        "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
+        "voice": "Charon",
+        "tempo": 1.10,
+        "speech_style": "sharp, urgent, fast-paced investigative news YouTuber voice with crisp punchy emphasis",
+        "fallback": "hyunsu_news",
+        "label": "🔥 뉴스·탐사 남성 초실사 성우 (Gemini 3.8 Lite · 뉴스 기본 · 1분 12~24원)",
+    },
+    "gemini_story": {
+        "engine": "gemini",
+        "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
+        "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
+        "voice": "Puck",
+        "tempo": 1.08,
+        "speech_style": "energetic, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, lively pitch variation, never flat or robotic",
+        "fallback": "hyunsu_bright",
+        "label": "⚡ 활기찬 남성 쇼츠 크리에이터 (Gemini 3.8 Lite · 1분 12~24원)",
+    },
     "female_bright": {
         "engine": "edge",
         "voice": "ko-KR-SunHiNeural",
         "rate": "+26%",
         "pitch": "+4Hz",
         "fallback": "",
-        "label": "🎙️ 여성 밝고 빠른 쇼츠 톤 (무료 0원 · 기본 추천)",
+        "label": "🎙️ 여성 밝고 빠른 쇼츠 톤 (무료 0원 · 절약형)",
     },
     "hyunsu_news": {
         "engine": "edge",
@@ -32,7 +62,7 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
         "rate": "+28%",
         "pitch": "+0Hz",
         "fallback": "male_calm",
-        "label": "🎙️ 남성 초고속 뉴스·해설 (무료 0원 · 뉴스 추천)",
+        "label": "🎙️ 남성 초고속 뉴스·해설 (무료 0원 · 절약형)",
     },
     "hyunsu_bright": {
         "engine": "edge",
@@ -56,36 +86,6 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
         "rate": "+12%",
         "pitch": "-2Hz",
         "label": "🎙️ 남성 차분한 아나운서 (무료 0원)",
-    },
-    "gemini_story": {
-        "engine": "gemini",
-        "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
-        "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
-        "voice": "Puck",
-        "tempo": 1.08,
-        "speech_style": "energetic, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, lively pitch variation, never flat or robotic",
-        "fallback": "hyunsu_bright",
-        "label": "⚡ 활기찬 쇼츠 크리에이터 (Gemini 3.8 Lite · 선택/약 12원)",
-    },
-    "gemini_news": {
-        "engine": "gemini",
-        "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
-        "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
-        "voice": "Charon",
-        "tempo": 1.10,
-        "speech_style": "sharp, urgent, fast-paced investigative news YouTuber voice with crisp punchy emphasis",
-        "fallback": "hyunsu_news",
-        "label": "🔥 뉴스·탐사 초실사 성우 (Gemini 3.8 Lite · 선택/약 12원)",
-    },
-    "gemini_bright_f": {
-        "engine": "gemini",
-        "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
-        "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
-        "voice": "Kore",
-        "tempo": 1.08,
-        "speech_style": "bright, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, crisp conversational rhythm, never flat or robotic",
-        "fallback": "female_bright",
-        "label": "✨ 밝고 통통 튀는 여성 성우 (Gemini 3.8 Lite · 선택/약 12원)",
     },
     "openai_news": {
         "engine": "openai",
@@ -665,13 +665,13 @@ def _synthesize_with_profile(
 def synthesize_text(
     text: str,
     out_mp3: str,
-    voice_style: str = "female_bright",
+    voice_style: str = "gemini_bright_f",
     timeout_sec: float = 65.0,
     speech_speed: str = "normal",
     allow_fallback: bool = True,
 ) -> Tuple[str, float]:
     """Synthesize spoken Korean MP3 and return (file_path, exact_duration_sec)."""
-    profile = VOICE_PROFILES.get(voice_style) or VOICE_PROFILES["female_bright"]
+    profile = VOICE_PROFILES.get(voice_style) or VOICE_PROFILES["gemini_bright_f"]
     engine = str(profile.get("engine") or "edge")
     clean = _clean_tts_text(text)
     if engine == "none" or not clean:
@@ -688,7 +688,7 @@ def synthesize_text(
     os.close(fd)
     try:
         tempo = 1.0
-        active_key = voice_style if voice_style in VOICE_PROFILES else "female_bright"
+        active_key = voice_style if voice_style in VOICE_PROFILES else "gemini_bright_f"
         tried_keys: set[str] = set()
         while True:
             tried_keys.add(active_key)
@@ -746,7 +746,7 @@ def synthesize_storyboard_voices(
     tight_pad = (speech_speed == "fast") or (0.0 < target_dur <= 45.0)
 
     # Build whole-storyboard single-voice fallback chain so a video NEVER mixes two different narrators
-    start_key = storyboard.voice_style if storyboard.voice_style in VOICE_PROFILES else "female_bright"
+    start_key = storyboard.voice_style if storyboard.voice_style in VOICE_PROFILES else "gemini_bright_f"
     voice_chain: list[str] = []
     cur_key = start_key
     while cur_key and cur_key in VOICE_PROFILES and cur_key not in voice_chain:

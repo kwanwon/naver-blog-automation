@@ -1591,6 +1591,8 @@ class TestShortsEngine(unittest.TestCase):
 
         budget_p = os.path.join(self.tmp_dir, "weekly_budget.json")
         mon = datetime(2026, 12, 14, 10, 0, 0)
+        self.assertFalse(can_use_ai_illustration(budget_path=budget_p, now=mon))
+        set_ai_illustration_enabled(True, budget_path=budget_p)
         self.assertTrue(can_use_ai_illustration(budget_path=budget_p, now=mon))
         record_ai_illustration_use("대련", illust_img, budget_path=budget_p, now=mon)
         self.assertEqual(get_ai_illustration_budget_status(budget_path=budget_p, now=mon)["used_this_week"], 1)
@@ -1994,12 +1996,13 @@ class TestShortsEngine(unittest.TestCase):
         from modules.sns.topic_matcher import TOPIC_PRESETS
         from modules.sns.tts_narrator import VOICE_PROFILES
 
-        # 1) Default voices across models/profiles/presets are free Edge TTS
-        self.assertEqual(ShortsStoryboard().voice_style, "female_bright")
-        self.assertEqual(list(VOICE_PROFILES.keys())[0], "female_bright")
-        self.assertEqual(VOICE_PROFILES["female_bright"]["engine"], "edge")
-        self.assertEqual(TOPIC_PRESETS["낙법"]["voice"], "female_bright")
-        self.assertEqual(TOPIC_PRESETS["합기도 뉴스"]["voice"], "hyunsu_news")
+        # 1) Default voices across models/profiles/presets are paid ultra-realistic Gemini 3.8 Lite with free Edge fallback
+        self.assertEqual(ShortsStoryboard().voice_style, "gemini_bright_f")
+        self.assertEqual(list(VOICE_PROFILES.keys())[0], "gemini_bright_f")
+        self.assertEqual(VOICE_PROFILES["gemini_bright_f"]["engine"], "gemini")
+        self.assertEqual(VOICE_PROFILES["gemini_bright_f"]["fallback"], "female_bright")
+        self.assertEqual(TOPIC_PRESETS["낙법"]["voice"], "gemini_bright_f")
+        self.assertEqual(TOPIC_PRESETS["합기도 뉴스"]["voice"], "gemini_news")
 
         # 2) Active-draft-safe cleanup deletes stale junk while strictly protecting queued drafts & caches
         app_dir = os.path.join(self.tmp_dir, "fake_app_data")
@@ -5106,7 +5109,7 @@ class TestShortsEngine(unittest.TestCase):
         init = get_studio_ui_defaults(settings_path=s_path)
         self.assertEqual(init["theme"], "action")
         self.assertEqual(init["pace"], "standard")
-        self.assertEqual(init["voice"], "female_bright")
+        self.assertEqual(init["voice"], "gemini_bright_f")
         self.assertEqual(init["bgm"], "auto")
 
         # Save user preferences -> must persist & not clobber auto_shorts_target_sec
@@ -8000,7 +8003,7 @@ class TestShortsEngine(unittest.TestCase):
             )
             self.assertEqual(motion_cnt_30, 1)
 
-            # Default 40s (>33s) mixes 2 motion clip cuts per part when 2+ clips exist
+            # Both 30s and 40s mix exactly 1 motion clip cut per part
             plan_default = plan_blog_to_shorts(
                 title="초등학생 거북목 예방과 바른 자세 습관",
                 body="거북목 예방은 바른 자세와 꾸준한 전신 운동이 중요합니다. " * 25,
@@ -8016,7 +8019,7 @@ class TestShortsEngine(unittest.TestCase):
             motion_cnt_40 = sum(
                 1 for sc in plan_default["storyboards"][0].scenes if sc.media_type == "video" and sc.media_path.endswith(".gif")
             )
-            self.assertEqual(motion_cnt_40, 2)
+            self.assertEqual(motion_cnt_40, 1)
 
             # Explicit include_motion_clips=False disables motion clip mixing
             plan_off = plan_blog_to_shorts(
@@ -8609,6 +8612,886 @@ class TestShortsEngine(unittest.TestCase):
         self.assertIsNone(h_none.blog_expert.openai_client)
         self.assertIsNone(h_none.cafe_expert.openai_client)
         self.assertIsNone(h_none.social_expert.openai_client)
+
+    def test_fullscreen_dynamic_tracking_2pass_verifier_and_no_double_render(self) -> None:
+        import json as _json
+        import subprocess
+        from unittest.mock import patch
+        from PIL import Image
+        from modules.sns.media_utils import find_ffmpeg, probe_media
+        from modules.sns.models import RenderConfig, SceneItem, ShortsStoryboard
+        from modules.sns.reel_editor import _refine_and_verify_match_highlights
+        from modules.sns.shorts_maker import ShortsMaker
+
+        # 1) SceneItem round-trip for framing_mode & track_points
+        sc_rt = SceneItem(
+            media_path="match.mp4",
+            media_type="video",
+            duration=2.8,
+            framing_mode="fullscreen_track",
+            track_points=[[0.0, 0.35, 0.55], [1.4, 0.62, 0.52], [2.8, 0.50, 0.54]],
+        )
+        sc_back = SceneItem.from_dict(sc_rt.to_dict())
+        self.assertEqual(sc_back.framing_mode, "fullscreen_track")
+        self.assertEqual(len(sc_back.track_points), 3)
+        self.assertAlmostEqual(sc_back.track_points[1][1], 0.62, delta=0.001)
+
+        sc_invalid = SceneItem(media_path="x.mp4", media_type="video", framing_mode="bogus_mode")
+        self.assertEqual(sc_invalid.framing_mode, "")
+
+        # 2) ShortsMaker fullscreen_track + multi-keyframe pan + 1.10x audio tempo sync
+        ffmpeg = find_ffmpeg()
+        src_land = os.path.join(self.tmp_dir, "land_track_src.mp4")
+        subprocess.run(
+            [
+                ffmpeg, "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=5",
+                "-f", "lavfi", "-i", "sine=frequency=520:sample_rate=48000:duration=5",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "48000", "-ac", "2",
+                src_land,
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        sb = ShortsStoryboard(
+            mode="auto",
+            theme="reel",
+            voice_style="none",
+            hook_text="테스트 추적",
+            title="풀스크린 동적 추적 테스트",
+            scenes=[
+                SceneItem(
+                    media_path=src_land,
+                    media_type="video",
+                    duration=2.4,
+                    start_sec=0.2,
+                    speed_factor=1.10,
+                    keep_original_audio=True,
+                    framing_mode="fullscreen_track",
+                    track_points=[[0.0, 0.25, 0.50], [1.2, 0.60, 0.50], [2.6, 0.75, 0.50]],
+                    order=0,
+                )
+            ],
+            render=RenderConfig(
+                width=540, height=960, fps=24, transition_sec=0.0,
+                show_top_ticker=False, reel_preset="action_match",
+            ),
+        )
+        out_mp4 = os.path.join(self.tmp_dir, "fullscreen_track_out.mp4")
+        ShortsMaker().render(sb, out_mp4)
+        self.assertTrue(os.path.isfile(out_mp4))
+        pinfo = probe_media(out_mp4)
+        self.assertEqual(pinfo["width"], 540)
+        self.assertEqual(pinfo["height"], 960)
+        self.assertTrue(pinfo["has_audio"])
+
+        # 3) _refine_and_verify_match_highlights strictly drops opponent red attack & idle cuts
+        fake_scan = {"timeline": [], "clash_peaks": [30.0, 60.0], "ceremony_peak": 115.0}
+        fake_reviews = _json.dumps({
+            "reviews": [
+                {"row": 1, "keep": True, "attacker": "blue", "refined_start_sec": 28.5, "refined_end_sec": 31.2, "impact_sec": 30.0, "impact_score": 9, "is_climax_replay_worthy": True, "caption_ko": "청 선수 결정적 타격"},
+                {"row": 2, "keep": True, "attacker": "red", "refined_start_sec": 58.5, "refined_end_sec": 61.2, "impact_sec": 60.0, "impact_score": 9, "is_climax_replay_worthy": True, "caption_ko": "홍 선수 반격"},
+                {"row": 3, "keep": False, "attacker": "idle", "refined_start_sec": 80.0, "refined_end_sec": 82.5, "impact_sec": 81.0, "impact_score": 2, "is_climax_replay_worthy": False, "caption_ko": "대기"},
+                {"row": 4, "keep": True, "attacker": "ceremony", "refined_start_sec": 113.5, "refined_end_sec": 116.5, "impact_sec": 115.0, "impact_score": 8, "is_climax_replay_worthy": False, "caption_ko": "종료 직전 총력전"},
+            ]
+        }, ensure_ascii=False)
+        with (
+            patch("modules.sns.reel_editor._scan_match_activity_timeline", return_value=fake_scan),
+            patch("modules.sns.reel_editor._build_candidate_verification_sheets", return_value=[b"fakejpg"]),
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("", "oai_test")),
+            patch("config.config.Config.call_openai_chat_rest", return_value=fake_reviews),
+        ):
+            verified = _refine_and_verify_match_highlights(
+                src_land,
+                raw_highlights=[
+                    {"start_sec": 29.0, "end_sec": 31.0, "impact_score": 8},
+                    {"start_sec": 59.0, "end_sec": 61.0, "impact_score": 8},
+                    {"start_sec": 80.0, "end_sec": 82.0, "impact_score": 5},
+                    {"start_sec": 114.0, "end_sec": 116.0, "impact_score": 7},
+                ],
+                total_dur=120.0,
+                focus_athlete="blue",
+                use_ai=True,
+                use_vision=True,
+            )
+        self.assertEqual(len(verified), 2)
+        self.assertEqual(verified[0]["scorer"], "blue")
+        self.assertTrue(verified[0]["is_climax"])
+        self.assertEqual(verified[0]["speed_factor"], 1.10)
+        self.assertTrue(verified[1]["is_ceremony"])
+        self.assertNotIn("총력전", verified[1]["caption_hint_ko"])
+        self.assertEqual(verified[1]["speed_factor"], 1.0)
+
+    def test_blue_mat_athlete_lock_2pt_rewind_and_auto_archive(self) -> None:
+        import json as _json
+        import subprocess
+        from unittest.mock import patch
+        import cv2
+        import numpy as np
+        from modules.sns.blog_to_shorts import approve_and_publish_draft, enqueue_shorts_draft, load_draft_queue
+        from modules.sns.media_utils import find_ffmpeg, probe_media
+        from modules.sns.models import RenderConfig, SceneItem, ShortsStoryboard
+        from modules.sns.reel_editor import (
+            _refine_and_verify_match_highlights,
+            build_field_reel_storyboard,
+            compute_dynamic_athlete_track,
+        )
+        from modules.sns.shorts_maker import ShortsMaker
+        from modules.sns.storage_cleanup import (
+            archive_athlete_shorts_video,
+            extract_athlete_name_for_archive,
+        )
+
+        # 1) Blue-mat immunity + hero lock (BLUE at x=0.72, RED at x=0.28, BLUE drops out on middle frames)
+        mat_vid = os.path.join(self.tmp_dir, "blue_mat_synth.mp4")
+        w, h, fps = 640, 360, 12
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(mat_vid, fourcc, float(fps), (w, h))
+        blue_mat_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[108, 198, 245]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        blue_hogu_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[120, 175, 130]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        red_hogu_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[2, 190, 190]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        for fi in range(fps * 3):
+            frame = np.full((h, w, 3), blue_mat_bgr, dtype=np.uint8)
+            # RED athlete (left, x=0.28)
+            rx = int(w * 0.28)
+            cv2.rectangle(frame, (rx - 14, 150), (rx + 14, 260), (245, 245, 245), -1)  # white dobok
+            cv2.rectangle(frame, (rx - 12, 162), (rx + 12, 204), red_hogu_bgr, -1)     # red hogu
+            cv2.circle(frame, (rx, 140), 9, red_hogu_bgr, -1)                          # red headgear
+            # BLUE athlete (right, x=0.72) — hidden on frames 12..19 to test hero-lock interpolation
+            if not (12 <= fi <= 19):
+                bx = int(w * 0.72)
+                cv2.rectangle(frame, (bx - 14, 150), (bx + 14, 260), (245, 245, 245), -1)  # white dobok
+                cv2.rectangle(frame, (bx - 12, 162), (bx + 12, 204), blue_hogu_bgr, -1)    # blue hogu
+                cv2.circle(frame, (bx, 140), 9, blue_hogu_bgr, -1)                         # blue headgear
+            writer.write(frame)
+        writer.release()
+
+        trk = compute_dynamic_athlete_track(mat_vid, start_sec=0.0, duration=2.5, focus_athlete="blue")
+        self.assertGreaterEqual(len(trk["track_points"]), 3)
+        self.assertGreaterEqual(trk["focus_x"], 0.58)
+        self.assertTrue(all(pt[1] >= 0.55 for pt in trk["track_points"]))
+
+        # 1b) Corner-judge red-tie & wide white-banner immunity for RED athlete tracking
+        judge_vid = os.path.join(self.tmp_dir, "red_tie_judge_banner_synth.mp4")
+        jw = cv2.VideoWriter(judge_vid, fourcc, float(fps), (w, h))
+        crimson_hogu_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[175, 165, 120]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        tie_red_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[2, 180, 210]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        for _fi in range(fps * 2):
+            jf = np.full((h, w, 3), blue_mat_bgr, dtype=np.uint8)
+            # Wide white horizontal banner behind athlete (y=115..165)
+            cv2.rectangle(jf, (0, 115), (w, 165), (242, 242, 242), -1)
+            # RED athlete at x=0.35 (white dobok + deep crimson red hogu)
+            ax = int(w * 0.35)
+            cv2.rectangle(jf, (ax - 16, 138), (ax + 16, 250), (238, 238, 238), -1)
+            cv2.rectangle(jf, (ax - 14, 152), (ax + 14, 198), crimson_hogu_bgr, -1)
+            cv2.circle(jf, (ax, 136), 10, crimson_hogu_bgr, -1)
+            # Corner judge on right at x=0.80 (white shirt + thin red tie + black trousers)
+            jx = int(w * 0.80)
+            cv2.rectangle(jf, (jx - 16, 115), (jx + 16, 175), (248, 248, 248), -1)
+            cv2.rectangle(jf, (jx - 2, 122), (jx + 2, 168), tie_red_bgr, -1)
+            cv2.rectangle(jf, (jx - 16, 175), (jx + 16, 265), (20, 20, 20), -1)
+            jw.write(jf)
+        jw.release()
+
+        red_trk = compute_dynamic_athlete_track(judge_vid, start_sec=0.0, duration=1.5, focus_athlete="red")
+        self.assertGreaterEqual(len(red_trk["track_points"]), 3)
+        self.assertLess(red_trk["focus_x"], 0.55)
+        self.assertTrue(all(pt[1] < 0.60 for pt in red_trk["track_points"]))
+
+        # 2) 2-pass verifier: opponent dropped, +2pt boosted to climax, opponent-win strips '승리'
+        fake_scan = {"timeline": [], "clash_peaks": [148.0, 195.0], "ceremony_peak": 229.0}
+        fake_reviews = _json.dumps({
+            "reviews": [
+                {
+                    "row": 1, "keep": True, "attacker": "blue",
+                    "hero_scored_points": 2, "ceremony_winner": "unknown",
+                    "refined_start_sec": 146.6, "refined_end_sec": 150.2,
+                    "impact_sec": 148.2, "impact_score": 8,
+                    "is_climax_replay_worthy": True, "caption_ko": "청 이예린 +2점 득점",
+                },
+                {
+                    "row": 2, "keep": True, "attacker": "red",
+                    "hero_scored_points": 0, "ceremony_winner": "unknown",
+                    "refined_start_sec": 194.5, "refined_end_sec": 197.5,
+                    "impact_sec": 195.5, "impact_score": 9,
+                    "is_climax_replay_worthy": True, "caption_ko": "홍 반격 득점",
+                },
+                {
+                    "row": 3, "keep": True, "attacker": "ceremony",
+                    "hero_scored_points": 0, "ceremony_winner": "red",
+                    "refined_start_sec": 226.0, "refined_end_sec": 228.5,
+                    "impact_sec": 227.0, "impact_score": 8,
+                    "is_climax_replay_worthy": False, "caption_ko": "승리의 순간 · 무도의 예의",
+                },
+            ]
+        }, ensure_ascii=False)
+        with (
+            patch("modules.sns.reel_editor._scan_match_activity_timeline", return_value=fake_scan),
+            patch("modules.sns.reel_editor._build_candidate_verification_sheets", return_value=[b"fakejpg"]),
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("", "oai_test")),
+            patch("config.config.Config.call_openai_chat_rest", return_value=fake_reviews),
+        ):
+            ver = _refine_and_verify_match_highlights(
+                mat_vid,
+                raw_highlights=[
+                    {"start_sec": 146.5, "end_sec": 150.0, "impact_score": 8},
+                    {"start_sec": 194.5, "end_sec": 197.5, "impact_score": 9},
+                    {"start_sec": 226.0, "end_sec": 228.5, "impact_score": 8},
+                ],
+                total_dur=231.5,
+                focus_athlete="blue",
+                use_ai=True,
+                use_vision=True,
+                athlete_name="이예린",
+            )
+        self.assertEqual(len(ver), 2)
+        self.assertEqual(ver[0]["points"], 2)
+        self.assertEqual(ver[0]["impact_score"], 10)
+        self.assertTrue(ver[0]["is_climax"])
+        self.assertTrue(ver[0]["needs_replay"])
+        self.assertIs(ver[1]["hero_won"], False)
+        self.assertNotIn("승리", ver[1]["caption_hint_ko"])
+        self.assertGreaterEqual(ver[1]["start_sec"], 228.0)
+
+        # Auto-mode storyboard inserts BOTH reverse rewind AND zoomed slow-mo (fullscreen_track)
+        fake_nv = {
+            "event_category": "sparring_competition",
+            "preset": "action_match",
+            "highlights": [{"start_sec": 0.4, "end_sec": 2.4, "impact_score": 9, "is_climax": True}],
+            "scene_summary": "대통령기 청 이예린",
+            "finish_time": None,
+        }
+        fake_ver_auto = [{
+            "media_path": mat_vid,
+            "media_type": "video",
+            "start_sec": 0.2,
+            "end_sec": 2.4,
+            "duration": 2.2,
+            "score": 1.0,
+            "impact_score": 10,
+            "video_duration": 3.0,
+            "speed_factor": 1.05,
+            "is_climax": True,
+            "is_ceremony": False,
+            "action_tag": "body_kick",
+            "caption_hint_ko": "청 이예린 +2점 득점",
+            "caption_verified": True,
+            "scorer": "blue",
+            "points": 2,
+            "impact_sec": 1.2,
+            "needs_replay": True,
+            "hero_won": False,
+        }]
+        with (
+            patch("modules.sns.reel_editor.direct_reel_video_with_gemini", return_value=fake_nv),
+            patch("modules.sns.reel_editor._refine_and_verify_match_highlights", return_value=fake_ver_auto),
+            patch("modules.sns.reel_editor.probe_media", return_value={"duration": 30.0, "is_portrait": False, "width": 1920, "height": 1080, "has_audio": False}),
+            patch("modules.sns.reel_editor._analyze_reel_copy_with_vision", return_value={
+                "preset": "action_match", "hook_text": "대통령기 청 이예린",
+                "scene_captions": ["청 이예린 +2점 득점"], "ending_text": "청 이예린 승리 · 라이온",
+                "title": "대통령기 청 이예린 승리", "caption": "본문", "hashtags": ["합기도", "대련", "라이온합기도", "무도"],
+            }),
+        ):
+            sb_auto = build_field_reel_storyboard(
+                [mat_vid], memo="대통령기 청(이예린) 하이라이트", preset="action_match",
+                use_ai=True, use_vision=True, include_finish_snapshot=False, focus_athlete="blue",
+            )
+        self.assertEqual(len(sb_auto.scenes), 3)
+        self.assertTrue(sb_auto.scenes[1].reverse)
+        self.assertEqual(sb_auto.scenes[1].framing_mode, "fullscreen_track")
+        self.assertGreaterEqual(sb_auto.scenes[2].speed_factor, 0.48)
+        self.assertLessEqual(sb_auto.scenes[2].speed_factor, 0.65)
+        self.assertEqual(sb_auto.scenes[2].framing_mode, "fullscreen_track")
+        self.assertNotIn("승리", sb_auto.ending_cta)
+        self.assertNotIn("승리", sb_auto.title)
+
+        # 3) Real FFmpeg render smoke test: fullscreen_track + reverse=True + speed_factor=0.65
+        ffmpeg = find_ffmpeg()
+        src_rev = os.path.join(self.tmp_dir, "rev_track_src.mp4")
+        subprocess.run(
+            [
+                ffmpeg, "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=4",
+                "-f", "lavfi", "-i", "sine=frequency=480:sample_rate=48000:duration=4",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "48000", "-ac", "2",
+                src_rev,
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        sb_rev = ShortsStoryboard(
+            mode="auto", theme="reel", voice_style="none", title="역재생 추적 테스트",
+            scenes=[
+                SceneItem(
+                    media_path=src_rev, media_type="video", duration=1.05, start_sec=0.5,
+                    speed_factor=0.65, reverse=True, keep_original_audio=False,
+                    video_zoom=1.18, framing_mode="fullscreen_track",
+                    track_points=[[0.0, 0.30, 0.50], [0.8, 0.65, 0.50], [1.6, 0.72, 0.50]],
+                ),
+            ],
+            render=RenderConfig(width=540, height=960, fps=24, transition_sec=0.0, show_top_ticker=False, reel_preset="action_match"),
+        )
+        out_rev = os.path.join(self.tmp_dir, "rev_track_out.mp4")
+        ShortsMaker().render(sb_rev, out_rev)
+        pinfo = probe_media(out_rev)
+        self.assertEqual(pinfo["width"], 540)
+        self.assertEqual(pinfo["height"], 960)
+        self.assertGreater(float(pinfo["duration"]), 0.8)
+
+        # 4) Athlete Shorts auto-archive (extract, move MP4 only, create folder, ignore news/blog)
+        self.assertEqual(extract_athlete_name_for_archive(title="대통령기 대회 청(이예린) 하이라이트", source_type="drive_reel"), "이예린")
+        self.assertEqual(extract_athlete_name_for_archive(title="홍 이서율 선수 결승전", source_type="field_reel"), "이서율")
+        self.assertEqual(extract_athlete_name_for_archive(title="대통령기 청(이예린)", source_type="news"), "")
+        self.assertEqual(extract_athlete_name_for_archive(title="대통령기 청(이예린)", source_type="blog"), "")
+
+        arc_base = os.path.join(self.tmp_dir, "arc_app_data")
+        out_dir = os.path.join(arc_base, "sns_outputs")
+        os.makedirs(out_dir, exist_ok=True)
+        q_path = os.path.join(arc_base, "sns_draft_queue.json")
+        fake_mp4 = os.path.join(out_dir, "대통령기_청(이예린)_dabcdef.mp4")
+        fake_thumb = os.path.join(out_dir, "대통령기_청(이예린)_dabcdef_thumb.jpg")
+        with open(fake_mp4, "wb") as fp:
+            fp.write(b"mp4data" * 50)
+        with open(fake_thumb, "wb") as fp:
+            fp.write(b"jpgdata" * 20)
+
+        sb_arc = ShortsStoryboard(mode="auto", theme="reel", voice_style="none", title="대통령기 대회 청(이예린)")
+        dr = enqueue_shorts_draft(sb_arc, source_type="drive_reel", output_mp4=fake_mp4, thumbnail_path=fake_thumb, queue_path=q_path)
+        with patch("modules.sns.blog_to_shorts.publish_video_to_platforms", return_value={"succeeded": ["youtube"], "failed": [], "results": {}, "success_msgs": ["ok"], "failure_msgs": []}):
+            approve_and_publish_draft(dr["draft_id"], platforms=["youtube"], queue_path=q_path)
+
+        saved_q = load_draft_queue(queue_path=q_path)
+        self.assertEqual(saved_q[0]["status"], "published")
+        arc_mp4 = saved_q[0].get("archived_mp4", "")
+        self.assertTrue(arc_mp4 and os.path.isfile(arc_mp4))
+        self.assertIn(os.path.join("선수별_하이라이트", "이예린"), arc_mp4)
+        self.assertFalse(os.path.isfile(fake_mp4))
+        # Direct archive helper preserves .mp4-only folder semantics
+        self.assertTrue(all(fn.endswith(".mp4") for fn in os.listdir(os.path.dirname(arc_mp4))))
+        arc_copy = archive_athlete_shorts_video(arc_mp4, "이예린", title="대통령기 대회 청(이예린)", app_data_dir=arc_base, move=False)
+        self.assertTrue(os.path.isfile(arc_copy))
+
+        # 5) Score-jump gap auto-zoom catches BLUE +2pt between Row #1 (0:0 @ 146s) and Row #2 (0:2 @ 155s)
+        gap_sheet_1 = _json.dumps({
+            "reviews": [
+                {
+                    "row": 1, "score_start": "0:0", "score_end": "0:0",
+                    "keep": True, "attacker": "blue", "hero_scored_points": 0,
+                    "ceremony_winner": "unknown", "refined_start_sec": 144.6, "refined_end_sec": 147.2,
+                    "impact_sec": 146.2, "impact_score": 6, "is_climax_replay_worthy": False,
+                    "caption_ko": "청 이예린 압박 전진",
+                },
+                {
+                    "row": 2, "score_start": "0:2", "score_end": "0:2",
+                    "keep": False, "attacker": "idle", "hero_scored_points": 0,
+                    "ceremony_winner": "unknown", "refined_start_sec": 154.0, "refined_end_sec": 156.5,
+                    "impact_sec": 155.0, "impact_score": 1, "is_climax_replay_worthy": False,
+                    "caption_ko": "경기 재정비",
+                },
+            ]
+        }, ensure_ascii=False)
+        gap_sheet_zoom = _json.dumps({
+            "reviews": [
+                {
+                    "row": 1, "score_start": "0:0", "score_end": "0:2",
+                    "keep": True, "attacker": "blue", "hero_scored_points": 2,
+                    "ceremony_winner": "unknown", "refined_start_sec": 146.6, "refined_end_sec": 150.2,
+                    "impact_sec": 148.2, "impact_score": 9, "is_climax_replay_worthy": True,
+                    "caption_ko": "청 이예린 +2점 득점",
+                },
+            ]
+        }, ensure_ascii=False)
+        with (
+            patch("modules.sns.reel_editor._scan_match_activity_timeline", return_value={"timeline": [], "clash_peaks": [146.0, 155.0], "ceremony_peak": None}),
+            patch("modules.sns.reel_editor._build_candidate_verification_sheets", return_value=[b"fakejpg"]),
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("", "oai_test")),
+            patch("modules.sns.reel_editor._inspect_scoring_impacts_with_vision", side_effect=lambda **kw: kw["action_cuts"]),
+            patch("config.config.Config.call_openai_chat_rest", side_effect=[gap_sheet_1, gap_sheet_zoom]) as mock_gap_oai,
+        ):
+            gap_ver = _refine_and_verify_match_highlights(
+                mat_vid,
+                raw_highlights=[],
+                total_dur=231.5,
+                focus_athlete="blue",
+                use_ai=True,
+                use_vision=True,
+                athlete_name="이예린",
+            )
+        self.assertEqual(mock_gap_oai.call_count, 2)
+        self.assertEqual(len(gap_ver), 2)
+        scored_2pt = [g for g in gap_ver if g["points"] == 2]
+        self.assertEqual(len(scored_2pt), 1)
+        self.assertTrue(scored_2pt[0]["is_climax"])
+        self.assertTrue(scored_2pt[0]["needs_replay"])
+
+    def test_motion_clip_single_play_fit_prevents_combined_clip_loop(self) -> None:
+        import subprocess
+        import cv2
+        from unittest.mock import patch
+        from modules.sns.blog_to_shorts import plan_blog_to_shorts
+        from modules.sns.media_utils import find_ffmpeg, probe_media
+        from modules.sns.models import RenderConfig, SceneItem, ShortsStoryboard
+        from modules.sns.shorts_maker import ShortsMaker
+
+        ffmpeg = find_ffmpeg()
+
+        def _make_two_color_mp4(out_path: str, c1: str, d1: float, c2: str, d2: float) -> None:
+            cmd = [
+                ffmpeg, "-y",
+                "-f", "lavfi", "-i", f"color=c={c1}:s=360x480:d={d1}:r=20",
+                "-f", "lavfi", "-i", f"color=c={c2}:s=360x480:d={d2}:r=20",
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                out_path,
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, f"FFmpeg synth failed: {res.stderr[-300:]}")
+
+        def _mean_rgb(video_path: str, t_sec: float):
+            cap = cv2.VideoCapture(video_path)
+            cap.set(cv2.CAP_PROP_POS_MSEC, t_sec * 1000.0)
+            ok, bgr = cap.read()
+            cap.release()
+            self.assertTrue(ok, f"Failed reading frame at {t_sec}s from {video_path}")
+            h, w = bgr.shape[:2]
+            patch_bgr = bgr[h // 3 : 2 * h // 3, w // 3 : 2 * w // 3]
+            mean_bgr = patch_bgr.mean(axis=(0, 1))
+            return float(mean_bgr[2]), float(mean_bgr[1]), float(mean_bgr[0])
+
+        # 1) Combined clip ("합본", 4.0s red->blue) rendered at 6.8s must NOT loop back to red
+        combo_mp4 = os.path.join(self.tmp_dir, "테스트_장면A_장면B_합본.mp4")
+        _make_two_color_mp4(combo_mp4, "red", 2.0, "blue", 2.0)
+        sb_combo = ShortsStoryboard(
+            mode="auto",
+            theme="kids",
+            voice_style="none",
+            hook_text="",
+            ending_cta="",
+            title="합본 단일재생 테스트",
+            scenes=[
+                SceneItem(
+                    media_path=combo_mp4,
+                    media_type="video",
+                    duration=6.8,
+                    caption="",
+                    motion="none",
+                    keep_original_audio=False,
+                    order=0,
+                )
+            ],
+            render=RenderConfig(width=360, height=640, fps=20, transition_sec=0.0),
+        )
+        out_combo = os.path.join(self.tmp_dir, "out_combo.mp4")
+        ShortsMaker().render(sb_combo, out_combo)
+        combo_info = probe_media(out_combo)
+        self.assertGreaterEqual(combo_info["duration"], 6.3)
+        self.assertLessEqual(combo_info["duration"], 7.3)
+        r1, _g1, b1 = _mean_rgb(out_combo, 1.2)
+        self.assertGreater(r1, b1 + 60.0)
+        for late_t in (5.2, 6.2):
+            rl, _gl, bl = _mean_rgb(out_combo, late_t)
+            self.assertGreater(bl, rl + 60.0, f"Combined clip restarted to red at t={late_t}s: R={rl}, B={bl}")
+
+        # 2) Regular non-merged MP4 >= 2.2s (3.0s green->yellow) rendered at 5.4s must NOT loop back to green
+        single_mp4 = os.path.join(self.tmp_dir, "단일클립.mp4")
+        _make_two_color_mp4(single_mp4, "green", 1.5, "yellow", 1.5)
+        sb_single = ShortsStoryboard(
+            mode="auto",
+            theme="kids",
+            voice_style="none",
+            hook_text="",
+            ending_cta="",
+            title="단일클립 단일재생 테스트",
+            scenes=[
+                SceneItem(
+                    media_path=single_mp4,
+                    media_type="video",
+                    duration=5.4,
+                    caption="",
+                    motion="none",
+                    keep_original_audio=False,
+                    order=0,
+                )
+            ],
+            render=RenderConfig(width=360, height=640, fps=20, transition_sec=0.0),
+        )
+        out_single = os.path.join(self.tmp_dir, "out_single.mp4")
+        ShortsMaker().render(sb_single, out_single)
+        r_mid, g_mid, b_mid = _mean_rgb(out_single, 1.0)
+        self.assertGreater(g_mid, r_mid + 60.0)
+        r_late, g_late, b_late = _mean_rgb(out_single, 4.6)
+        self.assertGreater(r_late, b_late + 60.0, f"Single MP4 restarted to green at t=4.6s: R={r_late}, G={g_late}, B={b_late}")
+        self.assertGreater(g_late, b_late + 60.0)
+
+        # 3) plan_blog_to_shorts picks the shortest-narration slot among (1, 3, 4)
+        photo_p = _create_synthetic_image(os.path.join(self.tmp_dir, "slot_photo.jpg"), (900, 1200), (45, 90, 130))
+        mock_parts = [
+            {
+                "part_number": 1,
+                "hook_text": "테스트",
+                "thumbnail_title": "테스트",
+                "scene_captions": ["c0", "c1", "c2", "c3", "c4", "c5"],
+                "scene_narrations": [
+                    "장면 영번 설명 문장입니다.",
+                    "아주 길고 자세한 장면 일번의 나레이션 설명 문장입니다. 여기에는 많은 내용이 들어갑니다.",
+                    "장면 이번 카드 설명입니다.",
+                    "짧은 설명.",
+                    "중간 길이의 장면 사번 나레이션 문장입니다.",
+                    "마무리 문장입니다.",
+                ],
+                "visual_cards": [
+                    {"scene_index": 2, "kind": "key_points", "kicker": "핵심", "title": "제목", "items": ["하나", "둘"]}
+                ],
+                "ending_cta": "함께 실천해보세요!",
+                "title": "테스트 #Shorts",
+                "description": "설명",
+                "hashtags": ["합기도"],
+                "mood": "warm",
+            }
+        ]
+        with (
+            patch("modules.sns.blog_to_shorts._call_gemini_blog_parts", return_value=mock_parts),
+            patch("modules.sns.blog_to_shorts.pick_dojo_motion_clips", return_value=[combo_mp4]),
+        ):
+            plan = plan_blog_to_shorts(
+                title="짧은 슬롯 우선 테스트",
+                body="테스트 본문입니다. " * 20,
+                media_paths=[photo_p],
+                voice_style="none",
+                use_ai=True,
+                allow_ai_illustration=False,
+                include_reaction_stickers=False,
+                include_stock_videos=False,
+                auto_privacy_blur=False,
+                target_duration_sec=30.0,
+                visual_budget_path=os.path.join(self.tmp_dir, "slot_budget.json"),
+            )
+        chosen_slots = [i for i, sc in enumerate(plan["storyboards"][0].scenes) if sc.media_path == combo_mp4]
+        self.assertEqual(chosen_slots, [3])
+
+    def test_scoreboard_anchored_bot_parity_and_filename_typo_fix(self) -> None:
+        import json as _json
+        import cv2
+        import numpy as np
+        from unittest.mock import patch
+        from modules.sns.reel_drive_watcher import parse_reel_filename_metadata
+        from modules.sns.reel_editor import (
+            _detect_scoreboard_bbox_in_frame,
+            _refine_and_verify_match_highlights,
+            build_field_reel_storyboard,
+        )
+
+        # 1) Typo-tolerant open-paren filename parsing
+        meta = parse_reel_filename_metadata(["00_대통령기대회 홍선수(이예린 하아라이트.mp4"])
+        self.assertTrue(meta["has_custom_metadata"])
+        self.assertFalse(meta["needs_custom_setup"])
+        self.assertEqual(meta["focus_athlete"], "red")
+        self.assertEqual(meta["athlete_name"], "이예린")
+        self.assertEqual(meta["preset"], "action_match")
+        self.assertIn("하이라이트", meta["title_hint"])
+
+        # 2) Dark-bezel scoreboard detector ignores bright red+blue mat and locks on real monitor
+        w, h = 640, 360
+        mat_only = np.full((h, w, 3), (240, 175, 45), dtype=np.uint8)
+        cv2.rectangle(mat_only, (120, 40), (260, 130), (110, 110, 235), -1)
+        cv2.rectangle(mat_only, (270, 40), (410, 130), (235, 160, 50), -1)
+        self.assertIsNone(_detect_scoreboard_bbox_in_frame(mat_only))
+
+        with_sb = mat_only.copy()
+        cv2.rectangle(with_sb, (430, 30), (570, 120), (32, 32, 36), -1)  # dark monitor bezel
+        cv2.rectangle(with_sb, (440, 48), (496, 98), (75, 45, 175), -1)  # vivid dark red panel
+        cv2.rectangle(with_sb, (504, 48), (560, 98), (185, 95, 25), -1)  # vivid dark blue panel
+        bb = _detect_scoreboard_bbox_in_frame(with_sb)
+        self.assertIsNotNone(bb)
+        self.assertGreaterEqual(bb[0], 410)
+        self.assertLessEqual(bb[2], 590)
+
+        # 2b) Dark-bezel monitor overlapping bright red+blue mat directly behind it
+        overlap_sb = np.full((h, w, 3), (235, 165, 50), dtype=np.uint8)
+        cv2.rectangle(overlap_sb, (280, 10), (430, 150), (115, 110, 232), -1)  # bright red mat behind monitor
+        cv2.rectangle(overlap_sb, (430, 10), (580, 150), (232, 165, 50), -1)  # bright blue mat behind monitor
+        cv2.rectangle(overlap_sb, (395, 45), (505, 125), (34, 34, 40), -1)    # dark monitor bezel
+        cv2.rectangle(overlap_sb, (405, 62), (446, 106), (72, 42, 165), -1)   # red LED panel
+        cv2.rectangle(overlap_sb, (454, 62), (495, 106), (172, 92, 28), -1)   # blue LED panel
+        bb_ov = _detect_scoreboard_bbox_in_frame(overlap_sb)
+        self.assertIsNotNone(bb_ov)
+        self.assertGreaterEqual(bb_ov[0], 375)
+        self.assertLessEqual(bb_ov[2], 525)
+
+        # 3) Scoreboard-confirmed hero +2pt jump preserved even if Vision returns keep=false / localized attacker
+        synth_vid = os.path.join(self.tmp_dir, "sb_parity_synth.mp4")
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        vw = cv2.VideoWriter(synth_vid, fourcc, 10.0, (640, 360))
+        for _ in range(90 * 10):
+            vw.write(with_sb)
+        vw.release()
+
+        fake_sb_scan = {
+            "hero_score_jumps": [
+                {"prev_t": 18.0, "jump_t": 22.0, "points": 2, "score_before": "0:0", "score_after": "2:0"},
+                {"prev_t": 24.0, "jump_t": 26.0, "points": 1, "score_before": "2:0", "score_after": "3:0"},
+                {"prev_t": 58.0, "jump_t": 62.0, "points": 2, "score_before": "3:1", "score_after": "5:1"},
+            ],
+            "opponent_score_windows": [(32.5, 37.5)],
+            "final_score": (5, 1),
+            "hero_won": True,
+            "final_scoreboard_clip": {"start_sec": 87.5, "end_sec": 89.5, "final_r": 5, "final_b": 1, "hero_won": True},
+        }
+        fake_revs = _json.dumps({
+            "reviews": [
+                {"row": 1, "keep": False, "attacker": "홍 이예린", "hero_scored_points": 0, "refined_start_sec": None, "refined_end_sec": None, "impact_sec": None, "impact_score": 2, "caption_ko": ""},
+                {"row": 2, "keep": True, "attacker": "red", "hero_scored_points": 1, "refined_start_sec": 24.5, "refined_end_sec": 26.8, "impact_sec": 25.5, "impact_score": 8, "caption_ko": "빈틈 포착 득점"},
+                {"row": 3, "keep": False, "attacker": "none", "hero_scored_points": 0, "refined_start_sec": None, "refined_end_sec": None, "impact_sec": None, "impact_score": 1, "caption_ko": ""},
+                {"row": 4, "keep": False, "attacker": "ceremony", "hero_scored_points": 0, "refined_start_sec": 83.0, "refined_end_sec": 86.0, "impact_sec": 84.5, "impact_score": 7, "caption_ko": ""},
+            ]
+        }, ensure_ascii=False)
+        with (
+            patch("modules.sns.reel_editor._scan_match_activity_timeline", return_value={"timeline": [], "clash_peaks": [35.0], "ceremony_peak": 84.5}),
+            patch("modules.sns.reel_editor._scan_scoreboard_timeline_with_vision", return_value=fake_sb_scan),
+            patch("modules.sns.reel_editor._build_candidate_verification_sheets", return_value=[b"fakejpg"]),
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("", "oai_test")),
+            patch("config.config.Config.call_openai_chat_rest", return_value=fake_revs),
+        ):
+            ver = _refine_and_verify_match_highlights(
+                synth_vid,
+                raw_highlights=[{"start_sec": 34.0, "end_sec": 36.5, "impact_score": 9}],
+                total_dur=90.0,
+                focus_athlete="red",
+                use_ai=True,
+                use_vision=True,
+                athlete_name="이예린",
+            )
+        # Opponent window at 35s must be blacklisted, all 3 hero jumps + ceremony preserved
+        self.assertFalse(any(32.5 <= c["start_sec"] <= 37.5 for c in ver))
+        self.assertGreaterEqual(len([c for c in ver if c.get("points", 0) >= 2]), 2)
+        self.assertTrue(any(c.get("is_ceremony") for c in ver))
+        self.assertEqual(ver[-1]["final_scoreboard_clip"]["final_r"], 5)
+
+        sb = build_field_reel_storyboard(
+            media_paths=[synth_vid],
+            memo="대통령기대회 홍(이예린) 하이라이트",
+            preset="action_match",
+            target_duration_sec=28.0,
+            use_ai=False,
+            use_vision=False,
+            preselected_cuts=ver,
+            focus_athlete="red",
+            event_category="sparring_competition",
+        )
+        # Custom preselected_cuts preserves scoreboard ending clip
+        self.assertEqual(sb.scenes[-1].media_type, "video")
+        self.assertIn("5 : 1", sb.scenes[-1].caption)
+
+    def test_hapkido_impact_microscope_rules_popup_projection_and_impact_zoom(self) -> None:
+        import json as _json
+        import subprocess
+        import cv2
+        import numpy as np
+        from unittest.mock import patch
+        from modules.sns.media_utils import find_ffmpeg, probe_media
+        from modules.sns.models import RenderConfig, SceneItem, ShortsStoryboard
+        from modules.sns.reel_editor import (
+            _locate_strike_impact_point,
+            _project_point_to_fullscreen_canvas,
+            _refine_and_verify_match_highlights,
+            build_field_reel_storyboard,
+        )
+        from modules.sns.shorts_maker import ShortsMaker
+
+        # 1) _locate_strike_impact_point distinguishes head vs body Y coordinates
+        w, h, fps = 640, 360, 10
+        blue_mat_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[105, 195, 225]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        red_hogu_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[4, 210, 180]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        blue_hogu_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[120, 210, 155]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        vid_path = os.path.join(self.tmp_dir, "hapkido_rules_synth.mp4")
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        vw = cv2.VideoWriter(vid_path, fourcc, float(fps), (w, h))
+        for _ in range(90 * fps):
+            fr = np.full((h, w, 3), blue_mat_bgr, dtype=np.uint8)
+            rx, bx = int(w * 0.36), int(w * 0.56)
+            # RED athlete
+            cv2.rectangle(fr, (rx - 14, 148), (rx + 14, 260), (240, 240, 240), -1)
+            cv2.rectangle(fr, (rx - 12, 166), (rx + 12, 212), red_hogu_bgr, -1)
+            cv2.circle(fr, (rx, 142), 10, red_hogu_bgr, -1)
+            # BLUE athlete
+            cv2.rectangle(fr, (bx - 14, 148), (bx + 14, 260), (240, 240, 240), -1)
+            cv2.rectangle(fr, (bx - 12, 166), (bx + 12, 212), blue_hogu_bgr, -1)
+            cv2.circle(fr, (bx, 142), 10, blue_hogu_bgr, -1)
+            vw.write(fr)
+        vw.release()
+
+        loc_head = _locate_strike_impact_point(vid_path, 20.0, focus_athlete="red", hit_zone="head")
+        loc_body = _locate_strike_impact_point(vid_path, 20.0, focus_athlete="red", hit_zone="body")
+        self.assertLess(loc_head["impact_y"], loc_body["impact_y"] - 0.04)
+        self.assertGreater(loc_head["impact_x"], 0.45)
+
+        # 2) Projection maps off-center point accurately (not hardcoded 0.50) and punch-in centers target
+        px_off, py_off = _project_point_to_fullscreen_canvas(
+            1920, 1080, 1080, 1920,
+            impact_x=0.62, impact_y=0.52, t_src=0.5,
+            track_points=[[0.0, 0.50, 0.54], [1.0, 0.50, 0.54]],
+            default_fx=0.50, default_fy=0.54, video_zoom=1.12,
+        )
+        self.assertGreater(px_off, 0.65)
+        px_zoom, _py_zoom = _project_point_to_fullscreen_canvas(
+            1920, 1080, 1080, 1920,
+            impact_x=0.62, impact_y=0.52, t_src=0.5,
+            track_points=[[0.0, 0.50, 0.54], [1.0, 0.50, 0.54]],
+            default_fx=0.50, default_fy=0.54, video_zoom=1.80,
+            impact_zoom_start=1.12, zoom_target_x=0.62, zoom_target_y=0.52,
+        )
+        self.assertGreater(px_zoom, 0.45)
+        self.assertLess(px_zoom, 0.80)
+
+        # 3) Verifier + Impact Microscope enforces warning foul removal, 1+1 split, sb_pts==1 cap, head_kick climax & ceremony fix
+        fake_sb = {
+            "hero_score_jumps": [
+                {"prev_t": 18.0, "jump_t": 22.0, "points": 2, "score_before": "0:0", "score_after": "2:0"},
+                {"prev_t": 58.0, "jump_t": 62.0, "points": 2, "score_before": "3:1", "score_after": "5:1"},
+                {"prev_t": 78.0, "jump_t": 81.0, "points": 1, "score_before": "5:1", "score_after": "6:1"},
+            ],
+            "opponent_score_windows": [],
+            "final_score": (6, 1),
+            "hero_won": True,
+            "final_scoreboard_clip": {"start_sec": 88.0, "end_sec": 89.8, "final_r": 6, "final_b": 1, "hero_won": True},
+        }
+        sheet_revs = _json.dumps({
+            "reviews": [
+                {"row": 1, "keep": True, "attacker": "red", "hero_scored_points": 2, "refined_start_sec": 18.6, "refined_end_sec": 21.8, "impact_sec": 20.0, "impact_score": 9, "caption_ko": "홍 이예린 2연속 득점"},
+                {"row": 2, "keep": True, "attacker": "red", "hero_scored_points": 0, "refined_start_sec": 40.0, "refined_end_sec": 42.5, "impact_sec": 41.0, "impact_score": 7, "caption_ko": "발차기"},
+                {"row": 3, "keep": True, "attacker": "red", "hero_scored_points": 2, "refined_start_sec": 59.5, "refined_end_sec": 62.2, "impact_sec": 60.8, "impact_score": 10, "caption_ko": "헤드기어 적중"},
+                {"row": 4, "keep": True, "attacker": "red", "hero_scored_points": 1, "refined_start_sec": 78.0, "refined_end_sec": 80.5, "impact_sec": 79.2, "impact_score": 8, "caption_ko": "홍 이예린 +2점 결정타"},
+                {"row": 5, "keep": True, "attacker": "ceremony", "hero_scored_points": 0, "ceremony_winner": "red", "refined_start_sec": 83.0, "refined_end_sec": 86.2, "impact_sec": 84.5, "impact_score": 8, "caption_ko": "경기 잠시 중단"},
+            ]
+        }, ensure_ascii=False)
+        micro_revs = _json.dumps({
+            "cuts": [
+                {
+                    "cut": 1, "is_valid_hero_action": True, "is_warning_foul": False, "foul_reason": "",
+                    "strikes": [
+                        {"impact_sec": 19.35, "strike_type": "body_kick", "points": 1, "hit_zone": "body"},
+                        {"impact_sec": 20.95, "strike_type": "body_kick", "points": 1, "hit_zone": "body"},
+                    ],
+                    "clip_start_sec": 18.5, "clip_end_sec": 22.1, "caption_ko": "홍 이예린 연속 득점",
+                },
+                {
+                    "cut": 2, "is_valid_hero_action": False, "is_warning_foul": True, "foul_reason": "몸통 보호장비 아래 경고",
+                    "strikes": [{"impact_sec": 41.0, "strike_type": "foul_low_kick", "points": 0, "hit_zone": "body"}],
+                    "clip_start_sec": 40.0, "clip_end_sec": 42.5, "caption_ko": "경고",
+                },
+                {
+                    "cut": 3, "is_valid_hero_action": True, "is_warning_foul": False, "foul_reason": "",
+                    "strikes": [{"impact_sec": 60.80, "strike_type": "head_kick", "points": 2, "hit_zone": "head"}],
+                    "clip_start_sec": 59.95, "clip_end_sec": 62.0, "caption_ko": "홍 이예린 헤드기어 +2점",
+                },
+                {
+                    "cut": 4, "is_valid_hero_action": True, "is_warning_foul": False, "foul_reason": "",
+                    "strikes": [{"impact_sec": 79.25, "strike_type": "head_kick", "points": 2, "hit_zone": "head"}],
+                    "clip_start_sec": 78.4, "clip_end_sec": 80.5, "caption_ko": "홍 이예린 +2점 마무리",
+                },
+            ]
+        }, ensure_ascii=False)
+        with (
+            patch("modules.sns.reel_editor._scan_match_activity_timeline", return_value={"timeline": [], "clash_peaks": [41.0], "ceremony_peak": 84.5}),
+            patch("modules.sns.reel_editor._scan_scoreboard_timeline_with_vision", return_value=fake_sb),
+            patch("modules.sns.reel_editor._build_candidate_verification_sheets", return_value=[b"fakejpg"]),
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("", "oai_test")),
+            patch("config.config.Config.call_openai_chat_rest", side_effect=[sheet_revs, micro_revs]) as mock_oai_micro,
+        ):
+            ver = _refine_and_verify_match_highlights(
+                vid_path,
+                raw_highlights=[],
+                total_dur=90.0,
+                focus_athlete="red",
+                use_ai=True,
+                use_vision=True,
+                athlete_name="이예린",
+            )
+        from config.config import Config
+        self.assertEqual(mock_oai_micro.call_count, 2)
+        self.assertEqual(mock_oai_micro.call_args_list[0].kwargs.get("model"), Config.get_model("main"))
+        self.assertEqual(mock_oai_micro.call_args_list[1].kwargs.get("model"), Config.get_model("high"))
+        # Warning foul at 41s dropped; remaining 3 action cuts + ceremony = 4
+        self.assertEqual(len(ver), 4)
+        self.assertFalse(any(39.0 <= c["start_sec"] <= 43.0 for c in ver))
+        # Cut 1 split into two +1pt body kicks (max_single_strike_pts == 1)
+        self.assertEqual(len(ver[0]["verified_strikes"]), 2)
+        self.assertEqual(ver[0]["max_single_strike_pts"], 1)
+        # Cut 2 (60.80s head_kick) wins climax over 1+1 and over sb_pts==1 capped cut
+        self.assertTrue(ver[1]["is_climax"])
+        self.assertEqual(ver[1]["primary_strike_type"], "head_kick")
+        # Cut 3 (79.25s, sb_pts==1) capped to 1pt even though Vision claimed head_kick/+2
+        self.assertEqual(ver[2]["points"], 1)
+        self.assertNotIn("+2점", ver[2]["caption_hint_ko"])
+        # Ceremony '경기 잠시 중단' replaced with victory bow text
+        self.assertNotIn("중단", ver[3]["caption_hint_ko"])
+        self.assertIn("완승", ver[3]["caption_hint_ko"])
+
+        # 4) Storyboard builds 2 timed popups on 1+1 cut and dynamic punch-in zoom slow-mo on head_kick
+        with (
+            patch("modules.sns.reel_editor.direct_reel_video_with_gemini", return_value={"event_category": "sparring_competition", "preset": "action_match", "highlights": [{"start_sec": 18.6, "end_sec": 22.0, "impact_score": 9}], "scene_summary": "홍 이예린", "finish_time": None}),
+            patch("modules.sns.reel_editor._refine_and_verify_match_highlights", return_value=ver),
+            patch("modules.sns.reel_editor.probe_media", return_value={"duration": 90.0, "is_portrait": False, "width": 1920, "height": 1080, "has_audio": False}),
+            patch("modules.sns.reel_editor._analyze_reel_copy_with_vision", return_value={"preset": "action_match", "hook_text": "홍 이예린", "scene_captions": ["", "", "", ""], "ending_text": "완승", "title": "홍 이예린", "caption": "본문", "hashtags": ["합기도", "대련", "라이온합기도", "무도"]}),
+        ):
+            sb_auto = build_field_reel_storyboard(
+                [vid_path], memo="대통령기 홍(이예린) 하이라이트", preset="action_match",
+                use_ai=True, use_vision=True, include_finish_snapshot=False, focus_athlete="red",
+            )
+        self.assertEqual(len(sb_auto.scenes[0].score_popups), 2)
+        self.assertLess(sb_auto.scenes[0].score_popups[0]["delay"], sb_auto.scenes[0].score_popups[1]["delay"])
+        slow_scenes = [s for s in sb_auto.scenes if float(s.impact_zoom_start or 0.0) >= 1.0]
+        self.assertGreaterEqual(len(slow_scenes), 1)
+        sl = slow_scenes[0]
+        self.assertEqual(sl.impact_zoom_start, 1.12)
+        self.assertGreaterEqual(sl.video_zoom, 1.65)
+        self.assertAlmostEqual(sl.impact_zoom_at_sec, sl.score_popup_delay, delta=0.10)
+        self.assertIn("헤드기어", sl.caption)
+
+        # 5) Real FFmpeg render smoke test: verify punch-in zoom actually enlarges center target box
+        ffmpeg = find_ffmpeg()
+        src_z = os.path.join(self.tmp_dir, "punch_zoom_src.mp4")
+        subprocess.run(
+            [
+                ffmpeg, "-y",
+                "-f", "lavfi", "-i", "color=c=black:s=640x360:r=24:d=2.2",
+                "-vf", "drawbox=x=290:y=150:w=60:h=60:color=white@1:t=fill",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                src_z,
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        sb_z = ShortsStoryboard(
+            mode="auto", theme="reel", voice_style="none", title="펀치인 줌 테스트",
+            scenes=[
+                SceneItem(
+                    media_path=src_z, media_type="video", duration=2.0, start_sec=0.0,
+                    speed_factor=0.60, reverse=False, keep_original_audio=False,
+                    video_zoom=1.80, video_focus_x=0.50, video_focus_y=0.50,
+                    framing_mode="fullscreen_track",
+                    track_points=[[0.0, 0.50, 0.50], [1.2, 0.50, 0.50]],
+                    impact_zoom_start=1.12, impact_zoom_at_sec=1.0,
+                    impact_point_x=0.50, impact_point_y=0.50,
+                )
+            ],
+            render=RenderConfig(width=360, height=640, fps=24, transition_sec=0.0, show_top_ticker=False, reel_preset="action_match"),
+        )
+        out_z = os.path.join(self.tmp_dir, "punch_zoom_out.mp4")
+        ShortsMaker().render(sb_z, out_z)
+        z_info = probe_media(out_z)
+        self.assertEqual((z_info["width"], z_info["height"]), (360, 640))
+        self.assertAlmostEqual(float(z_info["duration"]), 2.0, delta=0.25)
+
+        cap_z = cv2.VideoCapture(out_z)
+        white_counts = []
+        for t_chk in (0.1, 1.2):
+            cap_z.set(cv2.CAP_PROP_POS_MSEC, t_chk * 1000.0)
+            ok_z, fr_z = cap_z.read()
+            self.assertTrue(ok_z and fr_z is not None)
+            gray_z = cv2.cvtColor(fr_z, cv2.COLOR_BGR2GRAY)
+            white_counts.append(int(np.count_nonzero(gray_z > 200)))
+        cap_z.release()
+        self.assertGreater(white_counts[1], white_counts[0] * 1.9)
 
 
 if __name__ == "__main__":

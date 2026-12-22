@@ -590,7 +590,7 @@ def build_shorts_studio_tab(
     _valid_pace_keys = {k for k, _ in _DOJANG_PACE_OPTIONS}
     _init_theme = _saved_studio["theme"] if _saved_studio["theme"] in _valid_theme_keys else "action"
     _init_pace = _saved_studio["pace"] if _saved_studio["pace"] in _valid_pace_keys else "standard"
-    default_voice = _saved_studio["voice"] if _saved_studio["voice"] in VOICE_PROFILES else "female_bright"
+    default_voice = _saved_studio["voice"] if _saved_studio["voice"] in VOICE_PROFILES else "gemini_bright_f"
 
     def _on_studio_default_change(_e=None) -> None:
         try:
@@ -649,7 +649,7 @@ def build_shorts_studio_tab(
     )
     _blog_auto_dur_sync_targets.append(blog_auto_dur_dd)
     voice_dropdown = ft.Dropdown(
-        label="AI 성우 목소리 (기본 0원 · 유료 초실사 선택)",
+        label="AI 성우 목소리 (기본 유료 초실사 · 무료 0원 선택 가능)",
         value=default_voice,
         width=300,
         options=[ft.dropdown.Option(k, lbl) for k, lbl in _VOICE_OPTIONS],
@@ -821,7 +821,7 @@ def build_shorts_studio_tab(
         rec_pace = str(res.get("recommended_pace") or "standard")
         theme_dropdown.value = rec_theme if rec_theme in _valid_theme_keys else "action"
         pace_dropdown.value = rec_pace if rec_pace in _valid_pace_keys else "standard"
-        voice_dropdown.value = res.get("recommended_voice", "female_bright")
+        voice_dropdown.value = res.get("recommended_voice", "gemini_bright_f")
 
         if clean == "라이온 티칭" or theme_dropdown.value == "series":
             if not (series_field.value or "").strip():
@@ -869,7 +869,7 @@ def build_shorts_studio_tab(
         _refresh_media_summary()
 
     # --- Dedicated News Workspace Controls (Sub-tab 3: Isolated from Dojang Studio) ---
-    news_default_voice = "hyunsu_news" if "hyunsu_news" in VOICE_PROFILES else default_voice
+    news_default_voice = "gemini_news" if "gemini_news" in VOICE_PROFILES else default_voice
     news_series_field = ft.TextField(
         label="뉴스 시리즈 이름 (선택)",
         hint_text="예: 합기도 뉴스, 대회 이슈 브리핑",
@@ -3173,6 +3173,27 @@ def build_shorts_studio_tab(
                 msgs = list(res.get("success_msgs") or []) + list(res.get("failure_msgs") or [])
                 is_all_ok = bool(res.get("succeeded")) and not bool(res.get("failed"))
                 if is_all_ok:
+                    try:
+                        from modules.sns.storage_cleanup import (
+                            archive_athlete_shorts_video,
+                            extract_athlete_name_for_archive,
+                        )
+
+                        ath_name = extract_athlete_name_for_archive(
+                            title=title_txt or (sb.title if sb else ""),
+                            series_name=(sb.series_name if sb else ""),
+                            theme=(str(getattr(sb, "theme", "") or "") if sb else ""),
+                        )
+                        if ath_name and mp4 and os.path.isfile(mp4):
+                            archive_athlete_shorts_video(
+                                mp4,
+                                ath_name,
+                                storyboard=sb,
+                                title=title_txt,
+                                move=True,
+                            )
+                    except Exception:
+                        pass
                     try:
                         removed = remove_managed_output_artifacts(mp4_path=mp4, thumb_path=thumb)
                         if removed > 0:

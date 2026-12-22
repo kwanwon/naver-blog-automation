@@ -229,6 +229,8 @@ _WEIGHT_TYPO_FIXES: tuple[tuple[str, str], ...] = (
     ("헤비금", "헤비급"),
     ("핀금", "핀급"),
     ("미들헤비금", "미들헤비급"),
+    ("하아라이트", "하이라이트"),
+    ("하일라이트", "하이라이트"),
 )
 
 _NON_ATHLETE_SIDE_WORDS: tuple[str, ...] = (
@@ -304,8 +306,11 @@ def parse_reel_filename_metadata(paths: Sequence[str]) -> Dict[str, Any]:
     focus_athlete = ""
     athlete_name = ""
 
-    # Pattern A: 청(이서율) or 홍(이예린)
-    m_paren = re.search(r"(?:^|\s|\[)(청|홍)\s*\(\s*([가-힣]{2,4})\s*(?:선수)?\s*\)", text)
+    # Pattern A: 청(이서율), 홍(이예린), or typo-tolerant 홍선수(이예린 (with optional closing paren)
+    m_paren = re.search(
+        r"(?:^|\s|\[)(청|홍)(?:선수|코너|측)?\s*\(\s*([가-힣]{2,4})\s*(?:선수)?\s*(?:\)|(?=\s|$))",
+        text,
+    )
     if m_paren:
         focus_athlete = "blue" if m_paren.group(1) == "청" else "red"
         cand_name = m_paren.group(2).strip()
@@ -360,7 +365,7 @@ def parse_reel_filename_metadata(paths: Sequence[str]) -> Dict[str, Any]:
             continue
         if re.fullmatch(r"[1-3]부작|1[~,\-·][23]부|1부2부", tok):
             continue
-        if re.fullmatch(r"(?:청|홍)\([가-힣]{2,4}(?:선수)?\)", tok):
+        if re.fullmatch(r"(?:청|홍)(?:선수|코너|측)?\([가-힣]{2,4}(?:선수)?\)?", tok):
             continue
         if athlete_name and tok in (athlete_name, f"{athlete_name}선수", f"청{athlete_name}", f"홍{athlete_name}", f"청{athlete_name}선수", f"홍{athlete_name}선수"):
             continue
@@ -678,21 +683,53 @@ def maybe_process_reel_drive_folder(
         )
 
         created_drafts: List[Dict[str, Any]] = []
-        for sb in storyboards:
-            entry = enqueue_shorts_draft(
-                sb,
-                source_type="drive_reel",
-                queue_path=queue_path,
-                extra_fields={
-                    "source_drive_files": list(ready_paths),
-                    "source_media_paths": list(staged_videos),
-                    "staged_source_dir": stage_dir,
-                    "preferred_platforms": list(drive_plats),
-                    "parsed_filename_meta": dict(parsed_meta),
-                    "custom_focus_athlete": eff_focus,
-                },
+        scheduled_res: List[Dict[str, Any]] = []
+        extra_base = {
+            "source_drive_files": list(ready_paths),
+            "source_media_paths": list(staged_videos),
+            "staged_source_dir": stage_dir,
+            "preferred_platforms": list(drive_plats),
+            "parsed_filename_meta": dict(parsed_meta),
+            "custom_focus_athlete": eff_focus,
+        }
+
+        if cfg.get("auto_schedule", False):
+            for sb in storyboards:
+                entry = enqueue_shorts_draft(
+                    sb,
+                    source_type="drive_reel",
+                    queue_path=queue_path,
+                    extra_fields=extra_base,
+                )
+                created_drafts.append(entry)
+        else:
+            # Manual review mode: render preview MP4 + thumbnail BEFORE enqueueing so UI never double-renders
+            eff_out_dir = (
+                os.path.abspath(output_dir)
+                if output_dir
+                else os.path.join(get_app_data_dir(), "sns_outputs")
             )
-            created_drafts.append(entry)
+            os.makedirs(eff_out_dir, exist_ok=True)
+            for sb in storyboards:
+                rendered_mp4 = ""
+                thumb_path = ""
+                try:
+                    pre_tag = f"draft_{int(time.time())}_{secrets.token_hex(3)}"
+                    out_mp4 = os.path.join(eff_out_dir, build_readable_output_filename(sb, draft_id=pre_tag))
+                    rendered_mp4 = render_storyboard(sb, out_mp4)
+                    thumb_cand = f"{os.path.splitext(rendered_mp4)[0]}_thumb.jpg"
+                    thumb_path = thumb_cand if os.path.isfile(thumb_cand) else ""
+                except Exception as ren_err:
+                    print(f"[Step 3] [ReelDrive] 미리보기 렌더링 건너뜀: {ren_err}")
+                entry = enqueue_shorts_draft(
+                    sb,
+                    source_type="drive_reel",
+                    output_mp4=rendered_mp4,
+                    thumbnail_path=thumb_path,
+                    queue_path=queue_path,
+                    extra_fields=extra_base,
+                )
+                created_drafts.append(entry)
 
         # Persist processed signatures so we never re-ingest while parts wait 2h apart
         for vp, sig in ready_sigs.items():
@@ -706,7 +743,6 @@ def maybe_process_reel_drive_folder(
         state["processed_signatures"] = processed
         _save_watcher_state(state, state_path=state_path)
 
-        scheduled_res: List[Dict[str, Any]] = []
         if cfg.get("auto_schedule", False) and created_drafts:
             scheduled_res = schedule_drafts_in_order(
                 draft_ids=[d["draft_id"] for d in created_drafts],
@@ -724,29 +760,6 @@ def maybe_process_reel_drive_folder(
                 f"(유튜브·인스타·페북 시리즈 20분 간격 예약 {len(scheduled_res)}건) (상태: 성공)"
             )
         elif created_drafts:
-            eff_out_dir = (
-                os.path.abspath(output_dir)
-                if output_dir
-                else os.path.join(get_app_data_dir(), "sns_outputs")
-            )
-            os.makedirs(eff_out_dir, exist_ok=True)
-            for sb, entry in zip(storyboards, created_drafts):
-                did = str(entry.get("draft_id") or "")
-                try:
-                    out_mp4 = os.path.join(eff_out_dir, build_readable_output_filename(sb, draft_id=did))
-                    rendered_mp4 = render_storyboard(sb, out_mp4)
-                    thumb_cand = f"{os.path.splitext(rendered_mp4)[0]}_thumb.jpg"
-                    thumb_path = thumb_cand if os.path.isfile(thumb_cand) else ""
-                    update_draft_preview_info(
-                        did,
-                        output_mp4=rendered_mp4,
-                        thumbnail_path=thumb_path,
-                        queue_path=queue_path,
-                    )
-                    entry["output_mp4"] = rendered_mp4
-                    entry["thumbnail_path"] = thumb_path
-                except Exception as ren_err:
-                    print(f"[Step 3] [ReelDrive] 미리보기 렌더링 건너뜀 ({did}): {ren_err}")
             print(
                 f"[Step 3] [ReelDrive] 구글 드라이브 릴스 {len(created_drafts)}부작 편집·미리보기 저장 완료 "
                 f"(자동 업로드 OFF — 대기함에서 직접 재생·확인 후 수동 업로드) (상태: 성공)"

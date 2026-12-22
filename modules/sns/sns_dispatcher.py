@@ -438,7 +438,7 @@ def publish_portal_media_to_sns(
         topic="합기도 뉴스" if reporter_mode else "라이온 체육관 홍보",
         theme="news" if reporter_mode else "kids",
         pace="standard",
-        voice_style="female_bright" if not reporter_mode else "hyunsu_news",
+        voice_style="gemini_bright_f" if not reporter_mode else "gemini_news",
         use_ai=True,
         use_vision=True,
     )

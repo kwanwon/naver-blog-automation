@@ -43,6 +43,118 @@ _WIN_RESERVED_STEMS = {
     "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 }
 
+_ARCHIVE_NOT_PERSON_NAMES: Set[str] = {
+    "하이라이트", "결승", "결승전", "준결승", "예선", "대련", "겨루기", "시합", "경기",
+    "영상", "실전", "선수", "코너", "부작", "시리즈", "합기도", "라이온", "대회",
+    "남자", "여자", "일반부", "고등부", "중등부", "초등부", "유치부",
+    "밴텀급", "페더급", "플라이급", "라이트급", "웰터급", "미들급", "헤비급", "핀급",
+    "청선수", "홍선수", "대표", "우리", "도장", "아이", "초등", "중등", "고등", "대학",
+}
+
+_ATHLETE_PAT_PAREN = re.compile(r"(?:^|[\s\[_])(?:청|홍)\s*\(\s*([가-힣]{2,4})\s*(?:선수)?\s*\)")
+_ATHLETE_PAT_SIDE = re.compile(r"(?:^|[\s\[_])(?:청|홍)[\s]+([가-힣]{2,4})(?:\s*선수)?(?:[\s\]\.\(\),_-]|$)")
+_ATHLETE_PAT_SUFFIX = re.compile(r"([가-힣]{2,4})\s*선수")
+
+
+def _clean_valid_athlete_name(raw_name: str) -> str:
+    clean = unicodedata.normalize("NFC", str(raw_name or "")).strip()
+    clean = re.sub(r"선수$", "", clean).strip()
+    clean = re.sub(r"[^가-힣A-Za-z0-9]", "", clean)
+    if not clean or len(clean) < 2 or len(clean) > 4:
+        return ""
+    if clean in _ARCHIVE_NOT_PERSON_NAMES:
+        return ""
+    if "/" in clean or "\\" in clean or ".." in clean:
+        return ""
+    return clean
+
+
+def extract_athlete_name_for_archive(
+    title: str = "",
+    series_name: str = "",
+    parsed_meta: Optional[Dict[str, Any]] = None,
+    source_files: Optional[Sequence[str]] = None,
+    source_type: str = "",
+    theme: str = "",
+) -> str:
+    """Extract a valid athlete folder name for archiving finished athlete Shorts/Reels (MP4-only)."""
+    st = str(source_type or "").strip().lower()
+    th = str(theme or "").strip().lower()
+    if st in ("news", "blog") or th == "news":
+        return ""
+
+    if isinstance(parsed_meta, dict):
+        meta_name = _clean_valid_athlete_name(str(parsed_meta.get("athlete_name") or ""))
+        if meta_name:
+            return meta_name
+
+    texts: List[str] = []
+    if title:
+        texts.append(unicodedata.normalize("NFC", str(title)))
+    if series_name:
+        texts.append(unicodedata.normalize("NFC", str(series_name)))
+    for sf in (source_files or ()):
+        if sf:
+            stem = os.path.splitext(os.path.basename(str(sf)))[0]
+            texts.append(unicodedata.normalize("NFC", stem))
+
+    for pat in (_ATHLETE_PAT_PAREN, _ATHLETE_PAT_SIDE, _ATHLETE_PAT_SUFFIX):
+        for txt in texts:
+            m = pat.search(txt)
+            if m:
+                cand = _clean_valid_athlete_name(m.group(1))
+                if cand:
+                    return cand
+    return ""
+
+
+def archive_athlete_shorts_video(
+    mp4_path: str,
+    athlete_name: str,
+    *,
+    storyboard: Any = None,
+    title: str = "",
+    app_data_dir: Optional[str] = None,
+    move: bool = True,
+) -> str:
+    """Move (or copy) a finished athlete Shorts/Reel MP4 into '<app_data_dir>/선수별_하이라이트/<선수명>/'."""
+    src = str(mp4_path or "").strip()
+    if not src or not os.path.isfile(src) or not src.lower().endswith(".mp4"):
+        return ""
+    safe_name = _clean_valid_athlete_name(athlete_name)
+    if not safe_name:
+        return ""
+
+    base = os.path.abspath(app_data_dir) if app_data_dir else get_app_data_dir()
+    dest_dir = os.path.join(base, "선수별_하이라이트", safe_name)
+    os.makedirs(dest_dir, exist_ok=True)
+
+    # Derive clean MP4 filename stripped of internal draft/timestamp suffixes
+    raw_name = build_readable_output_filename(storyboard=storyboard, title=title)
+    stem = os.path.splitext(raw_name)[0]
+    stem = re.sub(r"_d[0-9a-fA-F]{6,}$", "", stem)
+    stem = re.sub(r"_\d{4}_\d{6}$", "", stem)
+    stem = re.sub(r"_\d{8}_\d{6}$", "", stem)
+    stem = re.sub(r"_\d{6}_\d{6}$", "", stem).strip(" _-.")
+    if not stem:
+        orig_stem = os.path.splitext(os.path.basename(src))[0]
+        stem = re.sub(r"_d?[0-9a-fA-F]{6,}$", "", unicodedata.normalize("NFC", orig_stem)).strip(" _-.") or f"{safe_name}_하이라이트"
+
+    dest_path = os.path.join(dest_dir, f"{stem}.mp4")
+    if os.path.exists(dest_path):
+        idx = 2
+        while os.path.exists(os.path.join(dest_dir, f"{stem}_{idx}.mp4")):
+            idx += 1
+        dest_path = os.path.join(dest_dir, f"{stem}_{idx}.mp4")
+
+    outputs_dir = os.path.join(base, "sns_outputs")
+    if move and _is_path_inside_dir(src, outputs_dir):
+        shutil.move(src, dest_path)
+    else:
+        shutil.copy2(src, dest_path)
+    print(f"[Step 3] [Archive] 선수별 하이라이트 자동 보관: {dest_path} (상태: 성공)")
+    return dest_path
+
 
 def _canonical_draft_token(draft_id: str) -> str:
     """Return a deterministic lowercase hex token for any draft_id."""
