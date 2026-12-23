@@ -630,6 +630,68 @@ def build_readiness_status_bar(
     ai_pill = _make_pill(ai_txt, _go_ai, "클릭하면 AI 연결 설정으로 이동합니다")
     naver_pill = _make_pill(naver_txt, _go_naver, "클릭하면 블로그 시작 탭으로 이동합니다")
     photo_pill = _make_pill(photo_txt, _go_photos, "클릭하면 블로그 사진 폴더를 엽니다")
+    sns_comment_txt = ft.Text("💬 SNS 댓글", size=12, weight=ft.FontWeight.W_600, color=ft.Colors.BLUE_GREY_700)
+
+    def _go_sns_comments(_):
+        for idx, t in enumerate(getattr(tabs_control, "tabs", []) or []):
+            if "숏츠 스튜디오" in str(getattr(t, "text", "") or ""):
+                tabs_control.selected_index = idx
+                break
+        ctrl = getattr(app, "_shorts_studio_ctrl", None)
+        if isinstance(ctrl, dict) and callable(ctrl.get("open_comments_tab")):
+            try:
+                ctrl["open_comments_tab"]()
+            except Exception:
+                pass
+        try:
+            page.update()
+        except Exception:
+            pass
+
+    sns_comment_pill = _make_pill(
+        sns_comment_txt,
+        _go_sns_comments,
+        "클릭하면 유튜브·인스타·페북 댓글함으로 이동합니다",
+    )
+
+    def _refresh_sns_comment_pill():
+        try:
+            from modules.sns.comment_manager import get_comment_notification_summary
+
+            sm = get_comment_notification_summary()
+            by_p = sm.get("by_platform") or {}
+            rec_p = sm.get("recent_unhandled_by_platform") or {}
+            tot_p = sm.get("total_by_platform") or {}
+            yt_a = int(by_p.get("youtube") or 0)
+            ig_a = int(by_p.get("instagram") or 0)
+            fb_a = int(by_p.get("facebook") or 0)
+            tot_alert = yt_a + ig_a + fb_a
+            if tot_alert == 0:
+                yt_r = int(rec_p.get("youtube") or 0)
+                ig_r = int(rec_p.get("instagram") or 0)
+                fb_r = int(rec_p.get("facebook") or 0)
+                if (yt_r + ig_r + fb_r) > 0:
+                    yt_a, ig_a, fb_a = yt_r, ig_r, fb_r
+                    tot_alert = yt_r + ig_r + fb_r
+            if tot_alert > 0:
+                sns_comment_txt.value = f"🔔 댓글 확인: 유튜브 {yt_a} · 인스타 {ig_a} · 페북 {fb_a}"
+                sns_comment_txt.color = ft.Colors.DEEP_ORANGE_900
+                sns_comment_pill.bgcolor = ft.Colors.AMBER_100
+                sns_comment_pill.border = ft.border.all(1, ft.Colors.ORANGE_400)
+            else:
+                sns_comment_txt.value = (
+                    f"💬 SNS 댓글 (유튜브 {int(tot_p.get('youtube') or 0)} · "
+                    f"인스타 {int(tot_p.get('instagram') or 0)} · 페북 {int(tot_p.get('facebook') or 0)})"
+                )
+                sns_comment_txt.color = ft.Colors.GREEN_800
+                sns_comment_pill.bgcolor = ft.Colors.GREEN_50
+                sns_comment_pill.border = ft.border.all(1, ft.Colors.GREEN_200)
+            sns_comment_pill.visible = True
+        except Exception:
+            sns_comment_pill.visible = False
+
+    if isinstance(getattr(app, "_shorts_studio_ctrl", None), dict):
+        app._shorts_studio_ctrl["refresh_global_comment_badge"] = _refresh_sns_comment_pill
 
     def refresh():
         try:
@@ -698,6 +760,8 @@ def build_readiness_status_bar(
             photo_pill.bgcolor = ft.Colors.ORANGE_50
             photo_pill.border = ft.border.all(1, ft.Colors.ORANGE_300)
 
+        _refresh_sns_comment_pill()
+
         try:
             page.update()
         except Exception:
@@ -716,6 +780,7 @@ def build_readiness_status_bar(
         ai_pill,
         naver_pill,
         photo_pill,
+        sns_comment_pill,
         refresh_btn,
     ]
     if on_one_click_start is not None:

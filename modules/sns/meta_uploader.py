@@ -20,6 +20,44 @@ from modules.sns.token_store import (
 
 GRAPH_API_VERSION = "v22.0"
 GRAPH_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+META_RECOMMENDED_SCOPES = (
+    "pages_show_list",
+    "business_management",
+    "instagram_basic",
+    "instagram_manage_comments",
+    "instagram_manage_engagement",
+    "instagram_content_publish",
+    "pages_read_engagement",
+    "pages_manage_posts",
+    "pages_manage_engagement",
+)
+
+
+def _is_meta_permission_error(resp: requests.Response) -> tuple[bool, str]:
+    """Detect Meta Graph API missing-permission errors (codes 10/200) without invalidating the token."""
+    if getattr(resp, "ok", True):
+        return False, ""
+    status_code = getattr(resp, "status_code", 0)
+    if status_code not in (400, 403):
+        return False, ""
+    try:
+        payload = resp.json() or {}
+        if isinstance(payload, dict):
+            err = payload.get("error") or {}
+            if isinstance(err, dict):
+                code = err.get("code")
+                msg = str(err.get("error_user_msg") or err.get("message") or "").strip()
+                msg_l = msg.lower()
+                if str(code) == "190":
+                    return False, ""
+                if code in (10, 200) or str(code) in ("10", "200") or any(
+                    tok in msg_l
+                    for tok in ("permission", "instagram_manage_engagement", "pages_manage_engagement")
+                ):
+                    return True, msg or f"HTTP {status_code} (code={code})"
+    except Exception:
+        pass
+    return False, ""
 
 
 def _sanitize_meta_text(raw: str, secrets: tuple[str, ...] = ()) -> str:
@@ -579,31 +617,112 @@ def fetch_instagram_comments(
     )
     _raise_meta_http_error(media_resp, "인스타그램 댓글 조회", config_path=config_path)
     out: List[Dict[str, Any]] = []
+    own_ig = str(meta.get("ig_username") or "").strip().lstrip("@").lower()
     for m in (media_resp.json().get("data") or []):
         mid = str(m.get("id") or "")
         permalink = str(m.get("permalink") or "")
+        raw_cap = str(m.get("caption") or "").strip()
+        video_title = next((ln.strip() for ln in raw_cap.splitlines() if ln.strip()), "")[:120]
         c_resp = requests.get(
             f"{GRAPH_BASE}/{mid}/comments",
-            params={"fields": "id,text,username,timestamp", "limit": limit_comments, "access_token": token},
+            params={"fields": "id,text,username,timestamp,replies{id,text,username,timestamp}", "limit": limit_comments, "access_token": token},
             timeout=20,
         )
+        if not c_resp.ok:
+            c_resp = requests.get(
+                f"{GRAPH_BASE}/{mid}/comments",
+                params={"fields": "id,text,username,timestamp", "limit": limit_comments, "access_token": token},
+                timeout=20,
+            )
         if not c_resp.ok:
             continue
         for c in (c_resp.json().get("data") or []):
             cid = str(c.get("id") or "")
             if not cid:
                 continue
+            reps_obj = c.get("replies")
+            has_owner_reply: Optional[bool] = None
+            owner_reply_text = ""
+            reply_count = 0
+            if isinstance(reps_obj, dict):
+                reps_list = [r for r in (reps_obj.get("data") or []) if isinstance(r, dict)]
+                reply_count = len(reps_list)
+                has_owner_reply = False
+                for r in reps_list:
+                    r_user = str(r.get("username") or "").strip().lstrip("@").lower()
+                    if own_ig and r_user == own_ig:
+                        has_owner_reply = True
+                        owner_reply_text = str(r.get("text") or "").strip()
+                        break
             out.append({
                 "platform": "instagram",
                 "comment_id": cid,
                 "video_id": mid,
+                "video_title": video_title,
                 "author": str(c.get("username") or "인스타 사용자"),
                 "text": str(c.get("text") or "").strip(),
                 "published_at": str(c.get("timestamp") or ""),
                 "permalink": permalink,
+                "reply_count": reply_count,
+                "has_owner_reply": has_owner_reply,
+                "owner_reply_text": owner_reply_text,
             })
     print(f"[Step 2] [MetaAPI] 인스타그램 댓글 {len(out)}건 조회 완료 (상태: 성공)")
     return out
+
+
+def delete_instagram_comment(
+    comment_id: str,
+    config_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Delete an Instagram comment or reply owned by the connected account."""
+    cid = str(comment_id or "").strip()
+    if not cid:
+        raise ValueError("삭제할 댓글 ID가 필요합니다.")
+    meta = get_meta_config(config_path=config_path)
+    _assert_meta_token_not_expired(meta)
+    token = str(meta.get("page_access_token") or meta.get("user_access_token") or "").strip()
+    if not token:
+        raise RuntimeError("인스타그램 토큰이 없습니다.")
+    resp = requests.delete(
+        f"{GRAPH_BASE}/{cid}",
+        params={"access_token": token},
+        timeout=20,
+    )
+    _raise_meta_http_error(resp, "인스타그램 댓글 삭제", config_path=config_path)
+    return {"platform": "instagram", "comment_id": cid, "deleted": True, "ok": True}
+
+
+def like_instagram_comment(
+    comment_id: str,
+    config_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Like an Instagram comment via POST /{ig_user_id}/likes (requires instagram_manage_engagement)."""
+    cid = str(comment_id or "").strip()
+    if not cid:
+        raise ValueError("좋아요할 댓글 ID가 필요합니다.")
+    meta = get_meta_config(config_path=config_path)
+    _assert_meta_token_not_expired(meta)
+    ig_user_id = str(meta.get("ig_user_id") or "").strip()
+    token = str(meta.get("user_access_token") or meta.get("page_access_token") or "").strip()
+    if not ig_user_id or not token:
+        raise RuntimeError("인스타그램 계정 또는 토큰이 없습니다.")
+    resp = requests.post(
+        f"{GRAPH_BASE}/{ig_user_id}/likes",
+        data={"comment_id": cid, "access_token": token},
+        timeout=20,
+    )
+    is_perm, perm_msg = _is_meta_permission_error(resp)
+    if is_perm:
+        return {
+            "platform": "instagram",
+            "comment_id": cid,
+            "ok": False,
+            "permission_missing": True,
+            "error": perm_msg,
+        }
+    _raise_meta_http_error(resp, "인스타그램 댓글 좋아요", config_path=config_path)
+    return {"platform": "instagram", "comment_id": cid, "ok": True, "liked": True}
 
 
 def reply_instagram_comment(
@@ -642,7 +761,7 @@ def fetch_facebook_comments(
     print("[Step 1] [MetaAPI] 페이스북 댓글 조회 시도 (상태: 시도)")
     posts_resp = requests.get(
         f"{GRAPH_BASE}/{page_id}/posts",
-        params={"fields": "id,permalink_url", "limit": limit_posts, "access_token": token},
+        params={"fields": "id,permalink_url,message", "limit": limit_posts, "access_token": token},
         timeout=20,
     )
     _raise_meta_http_error(posts_resp, "페이스북 댓글 조회", config_path=config_path)
@@ -650,6 +769,8 @@ def fetch_facebook_comments(
     for p in (posts_resp.json().get("data") or []):
         pid = str(p.get("id") or "")
         permalink = str(p.get("permalink_url") or "")
+        raw_msg = str(p.get("message") or "").strip()
+        video_title = next((ln.strip() for ln in raw_msg.splitlines() if ln.strip()), "")[:120]
         c_resp = requests.get(
             f"{GRAPH_BASE}/{pid}/comments",
             params={"fields": "id,message,from,created_time", "limit": limit_comments, "access_token": token},
@@ -666,6 +787,7 @@ def fetch_facebook_comments(
                 "platform": "facebook",
                 "comment_id": cid,
                 "video_id": pid,
+                "video_title": video_title,
                 "author": author,
                 "text": str(c.get("message") or "").strip(),
                 "published_at": str(c.get("created_time") or ""),
@@ -673,6 +795,37 @@ def fetch_facebook_comments(
             })
     print(f"[Step 2] [MetaAPI] 페이스북 댓글 {len(out)}건 조회 완료 (상태: 성공)")
     return out
+
+
+def like_facebook_comment(
+    comment_id: str,
+    config_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Like a Facebook Page comment via POST /{comment_id}/likes (requires pages_manage_engagement)."""
+    cid = str(comment_id or "").strip()
+    if not cid:
+        raise ValueError("좋아요할 댓글 ID가 필요합니다.")
+    meta = get_meta_config(config_path=config_path)
+    _assert_meta_token_not_expired(meta)
+    token = str(meta.get("page_access_token") or meta.get("user_access_token") or "").strip()
+    if not token:
+        raise RuntimeError("페이스북 페이지 토큰이 없습니다.")
+    resp = requests.post(
+        f"{GRAPH_BASE}/{cid}/likes",
+        data={"access_token": token},
+        timeout=20,
+    )
+    is_perm, perm_msg = _is_meta_permission_error(resp)
+    if is_perm:
+        return {
+            "platform": "facebook",
+            "comment_id": cid,
+            "ok": False,
+            "permission_missing": True,
+            "error": perm_msg,
+        }
+    _raise_meta_http_error(resp, "페이스북 댓글 좋아요", config_path=config_path)
+    return {"platform": "facebook", "comment_id": cid, "ok": True, "liked": True}
 
 
 def reply_facebook_comment(

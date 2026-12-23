@@ -679,6 +679,7 @@ def maybe_process_reel_drive_folder(
             include_finish_snapshot=True,
             focus_athlete=eff_focus,
             show_score_popups=False,
+            enable_impact_zoom=False,
             title_override=eff_title_ovr,
         )
 

@@ -52,7 +52,7 @@ _ARCHIVE_NOT_PERSON_NAMES: Set[str] = {
 }
 
 _ATHLETE_PAT_PAREN = re.compile(r"(?:^|[\s\[_])(?:청|홍)\s*\(\s*([가-힣]{2,4})\s*(?:선수)?\s*\)")
-_ATHLETE_PAT_SIDE = re.compile(r"(?:^|[\s\[_])(?:청|홍)[\s]+([가-힣]{2,4})(?:\s*선수)?(?:[\s\]\.\(\),_-]|$)")
+_ATHLETE_PAT_SIDE = re.compile(r"(?:^|[\s\[_])(?:청|홍)(?:\s*선수)?[\s_]+([가-힣]{2,4})(?:\s*선수)?(?:[\s\]\.\(\),_-]|$)")
 _ATHLETE_PAT_SUFFIX = re.compile(r"([가-힣]{2,4})\s*선수")
 
 

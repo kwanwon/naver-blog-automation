@@ -36,6 +36,7 @@ from modules.sns.comment_manager import (
     _get_comment_inbox_path,
     _get_tip_queue_path,
     get_comment_auto_settings,
+    get_comment_notification_summary,
     load_comment_inbox,
     load_tip_queue,
     mark_comment_resolved,
@@ -322,9 +323,11 @@ def build_shorts_studio_tab(
         "bgm_catalog": list_bgm_catalog(),
         "active_subtab": 0,
         "comment_tab": "must_see",
+        "comment_platform_filter": "all",
         "draft_badge_count": 0,
         "tip_count": 0,
         "must_see_count": 0,
+        "seen_comment_ids": set(),
         "seen_needs_setup_ids": set(),
         "seen_auto_popup_ids": set(),
     }
@@ -441,6 +444,8 @@ def build_shorts_studio_tab(
     _comment_auto_cfg = get_comment_auto_settings()
     _saved_auto_sync = bool(_comment_auto_cfg.get("auto_sync_enabled", True))
     _saved_auto_green = bool(_comment_auto_cfg.get("auto_reply_green", True))
+    _saved_auto_like_meta = bool(_comment_auto_cfg.get("auto_like_meta_green", True))
+    _saved_auto_reply_meta = bool(_comment_auto_cfg.get("auto_reply_meta_green", False))
     _saved_auto_red = bool(_comment_auto_cfg.get("auto_reply_red", True))
 
     # --- Top Connection Badges (Header & Settings mirror) ---
@@ -2877,6 +2882,7 @@ def build_shorts_studio_tab(
                     ft.Text("1) 아래 [🌐 1단계] 버튼 클릭 → 우측 [Generate Access Token] 눌러 페이스북 로그인", size=11, color=ft.Colors.INDIGO_900),
                     ft.Text("2) 생성된 토큰을 복사해서 아래 첫 번째 칸에 붙여넣기 (앱 ID·시크릿은 이미 입력됨)", size=11, color=ft.Colors.INDIGO_900),
                     ft.Text("3) [연동 저장] 클릭하면 영구 페이지 토큰으로 자동 변환되어 저장됩니다.", size=11, color=ft.Colors.INDIGO_900),
+                    ft.Text("※ 인스타·페북 댓글 자동 좋아요까지 쓰려면 Graph API Explorer 권한에서 instagram_manage_engagement, pages_manage_engagement 2개를 추가 체크한 뒤 토큰을 발급해 주세요.", size=11, color=ft.Colors.DEEP_ORANGE_800),
                 ],
             ),
         )
@@ -4387,29 +4393,42 @@ def build_shorts_studio_tab(
             save_comment_auto_settings(
                 auto_sync_enabled=bool(cb_auto_sync_comments.value),
                 auto_reply_green=bool(cb_auto_green.value),
+                auto_like_meta_green=bool(cb_auto_like_meta.value),
+                auto_reply_meta_green=bool(cb_auto_reply_meta.value),
                 auto_reply_red=bool(cb_auto_red.value),
             )
         except Exception:
             pass
 
     cb_auto_sync_comments = ft.Switch(
-        label="🤖 15분마다 댓글 자동 수집 · AI 맞춤 답글 ON (직접 확인 댓글 제외)",
+        label="🤖 댓글 자동 수집 (유튜브 15분 · 인스타·페북 2시간)",
         value=_saved_auto_sync,
         on_change=_on_comment_auto_cfg_change,
     )
     cb_auto_green = ft.Checkbox(
-        label="🟢 응원·칭찬 댓글 AI 자동 답글",
+        label="🎬 유튜브 일반 댓글 AI 맞춤 답글 (애매하면 직접 확인함 이동)",
         value=_saved_auto_green,
         on_change=_on_comment_auto_cfg_change,
     )
+    cb_auto_like_meta = ft.Checkbox(
+        label="❤️ 인스타·페북 일반 댓글 자동 좋아요만 (답글 안 닮 · 좋아요 권한 필요)",
+        value=_saved_auto_like_meta,
+        on_change=_on_comment_auto_cfg_change,
+    )
+    cb_auto_reply_meta = ft.Checkbox(
+        label="💬 인스타·페북 일반 댓글에도 AI 답글 달기 (선택)",
+        value=_saved_auto_reply_meta,
+        on_change=_on_comment_auto_cfg_change,
+    )
     cb_auto_red = ft.Checkbox(
-        label="🔴 체험·수강료 문의 1차 AI 안내 답글",
+        label="🔴 체험·수강료 문의 1차 AI 안내 답글 (전 플랫폼)",
         value=_saved_auto_red,
         on_change=_on_comment_auto_cfg_change,
     )
     comment_counts_text = ft.Text("", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.TEAL_800)
     comment_status_text = ft.Text(
-        "🟡 항의·논쟁·전화번호·민감 댓글은 절대 자동 답글하지 않고 [🔔 내가 봐야 할 댓글]에 모아드립니다.",
+        "🟡 항의·논쟁·전화번호·답하기 애매한 댓글은 절대 지어내지 않고 [🔔 내가 봐야 할 댓글]에 모아드립니다.\n"
+        "💡 여기서 [답글 전송]을 누르면 유튜브·인스타·페북에 직접 접속하지 않아도 실제 채널에 바로 답글이 등록됩니다.",
         size=12,
         color=ft.Colors.AMBER_900,
     )
@@ -4419,13 +4438,17 @@ def build_shorts_studio_tab(
         state["comment_tab"] = tab_key
         _render_comment_inbox()
 
+    def _select_comment_platform(plat_key: str) -> None:
+        state["comment_platform_filter"] = plat_key
+        _render_comment_inbox()
+
     btn_cmt_must_see = ft.ElevatedButton(
         text="🔔 내가 봐야 할 댓글 (0)",
         height=34,
         on_click=lambda _: _select_comment_tab("must_see"),
     )
     btn_cmt_replied = ft.ElevatedButton(
-        text="✅ 답글 완료 (0)",
+        text="✅ 답글·좋아요 완료 (0)",
         height=34,
         on_click=lambda _: _select_comment_tab("replied"),
     )
@@ -4440,10 +4463,34 @@ def build_shorts_studio_tab(
         controls=[btn_cmt_must_see, btn_cmt_replied, btn_cmt_all],
     )
 
+    btn_cmt_plat_all = ft.OutlinedButton(text="전체 (0)", height=30, on_click=lambda _: _select_comment_platform("all"))
+    btn_cmt_plat_yt = ft.OutlinedButton(text="🎬 유튜브 (0)", height=30, on_click=lambda _: _select_comment_platform("youtube"))
+    btn_cmt_plat_ig = ft.OutlinedButton(text="📸 인스타 (0)", height=30, on_click=lambda _: _select_comment_platform("instagram"))
+    btn_cmt_plat_fb = ft.OutlinedButton(text="📘 페북 (0)", height=30, on_click=lambda _: _select_comment_platform("facebook"))
+    comment_plat_filter_row = ft.Row(
+        spacing=6,
+        wrap=True,
+        controls=[btn_cmt_plat_all, btn_cmt_plat_yt, btn_cmt_plat_ig, btn_cmt_plat_fb],
+    )
+
+    comment_alert_chip = ft.Container(
+        padding=ft.padding.symmetric(horizontal=8, vertical=4),
+        border_radius=8,
+        bgcolor=ft.Colors.GREY_100,
+        border=ft.border.all(1, ft.Colors.GREY_300),
+        ink=True,
+        tooltip="클릭하면 유튜브·인스타·페북 댓글함으로 이동합니다",
+        on_click=lambda _: (_select_subtab(4), _select_comment_tab("must_see")),
+        content=ft.Text("🔔 댓글: 유튜브 0 · 인스타 0 · 페북 0", size=11, weight=ft.FontWeight.W_600, color=ft.Colors.BLUE_GREY_700),
+    )
+
     def _is_verified_replied(item: Dict[str, Any]) -> bool:
         rep_mode = str(item.get("reply_mode") or "").strip()
         sent_txt = str(item.get("reply_text") or "").strip()
         return bool(item.get("replied")) and (rep_mode in ("auto", "manual", "external") or bool(sent_txt))
+
+    def _is_handled_comment(item: Dict[str, Any]) -> bool:
+        return _is_verified_replied(item) or bool(item.get("liked"))
 
     def _format_comment_pub_date(item: Dict[str, Any]) -> str:
         raw = str(item.get("published_at") or item.get("created_at") or "").strip()
@@ -4457,31 +4504,95 @@ def build_shorts_studio_tab(
         raw_items = load_comment_inbox()
         tips = load_tip_queue()
         newest_items = sort_comments_newest_first(raw_items, attention_first=False)
-        must_see_items = [
+        must_see_all = [
             it
             for it in newest_items
             if (it.get("needs_attention") and not it.get("resolved"))
             or (it.get("reply_pending_ai") and not _is_verified_replied(it) and not it.get("resolved"))
         ]
-        replied_items = [it for it in newest_items if _is_verified_replied(it)]
-        all_sorted = sort_comments_newest_first(raw_items, attention_first=True)
-        state["must_see_count"] = len(must_see_items)
+        replied_all = [it for it in newest_items if _is_handled_comment(it)]
+        all_sorted_full = sort_comments_newest_first(raw_items, attention_first=True)
+
+        yt_ms = sum(1 for it in must_see_all if str(it.get("platform") or "").lower() == "youtube")
+        ig_ms = sum(1 for it in must_see_all if str(it.get("platform") or "").lower() == "instagram")
+        fb_ms = sum(1 for it in must_see_all if str(it.get("platform") or "").lower() == "facebook")
+        total_ms = len(must_see_all)
+        state["must_see_count"] = total_ms
+
+        if total_ms > 0:
+            comment_alert_chip.bgcolor = ft.Colors.AMBER_100
+            comment_alert_chip.border = ft.border.all(1, ft.Colors.ORANGE_400)
+            comment_alert_chip.content = ft.Text(
+                f"🔔 댓글: 유튜브 {yt_ms} · 인스타 {ig_ms} · 페북 {fb_ms}",
+                size=11,
+                weight=ft.FontWeight.BOLD,
+                color=ft.Colors.DEEP_ORANGE_900,
+            )
+        else:
+            comment_alert_chip.bgcolor = ft.Colors.GREEN_50
+            comment_alert_chip.border = ft.border.all(1, ft.Colors.GREEN_200)
+            comment_alert_chip.content = ft.Text(
+                "💬 댓글: 유튜브 0 · 인스타 0 · 페북 0",
+                size=11,
+                weight=ft.FontWeight.W_600,
+                color=ft.Colors.GREEN_800,
+            )
+
+        if isinstance(controller, dict) and callable(controller.get("refresh_global_comment_badge")):
+            try:
+                controller["refresh_global_comment_badge"]()
+            except Exception:
+                pass
+
         _refresh_subtab_labels()
         _render_news_tips()
+
+        cur_cmt_tab = str(state.get("comment_tab") or "must_see")
+        cur_plat_filter = str(state.get("comment_platform_filter") or "all").strip().lower()
+        base_for_plat = must_see_all if cur_cmt_tab == "must_see" else (replied_all if cur_cmt_tab == "replied" else all_sorted_full)
+        p_yt = sum(1 for it in base_for_plat if str(it.get("platform") or "").lower() == "youtube")
+        p_ig = sum(1 for it in base_for_plat if str(it.get("platform") or "").lower() == "instagram")
+        p_fb = sum(1 for it in base_for_plat if str(it.get("platform") or "").lower() == "facebook")
+        btn_cmt_plat_all.text = f"전체 ({len(base_for_plat)})"
+        btn_cmt_plat_yt.text = f"🎬 유튜브 ({p_yt})"
+        btn_cmt_plat_ig.text = f"📸 인스타 ({p_ig})"
+        btn_cmt_plat_fb.text = f"📘 페북 ({p_fb})"
+        for btn_p, key_p in (
+            (btn_cmt_plat_all, "all"),
+            (btn_cmt_plat_yt, "youtube"),
+            (btn_cmt_plat_ig, "instagram"),
+            (btn_cmt_plat_fb, "facebook"),
+        ):
+            active = (cur_plat_filter == key_p)
+            btn_p.style = ft.ButtonStyle(
+                bgcolor=ft.Colors.INDIGO_50 if active else ft.Colors.WHITE,
+                color=ft.Colors.INDIGO_900 if active else ft.Colors.BLUE_GREY_700,
+            )
+
+        def _apply_plat(seq: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            if cur_plat_filter in ("youtube", "instagram", "facebook"):
+                return [it for it in seq if str(it.get("platform") or "").lower() == cur_plat_filter]
+            return seq
+
+        must_see_items = _apply_plat(must_see_all)
+        replied_items = _apply_plat(replied_all)
+        all_sorted = _apply_plat(all_sorted_full)
+
         if state.get("news_unlocked"):
             comment_counts_text.value = (
-                f"📊 전체 {len(all_sorted)}건 · 🔔 내가 봐야 할 댓글 {len(must_see_items)}건 · "
-                f"✅ 답글 완료 {len(replied_items)}건 · 🕵️ 제보(뉴스 탭 분리) {len(tips)}건"
+                f"📊 전체 {len(all_sorted_full)}건 · 🔔 내가 봐야 할 댓글 {len(must_see_all)}건 "
+                f"(유튜브 {yt_ms} · 인스타 {ig_ms} · 페북 {fb_ms}) · "
+                f"✅ 답글·좋아요 완료 {len(replied_all)}건 · 🕵️ 제보(뉴스 탭 분리) {len(tips)}건"
             )
         else:
             comment_counts_text.value = (
-                f"📊 전체 {len(all_sorted)}건 · 🔔 내가 봐야 할 댓글 {len(must_see_items)}건 · ✅ 답글 완료 {len(replied_items)}건"
+                f"📊 전체 {len(all_sorted_full)}건 · 🔔 내가 봐야 할 댓글 {len(must_see_all)}건 "
+                f"(유튜브 {yt_ms} · 인스타 {ig_ms} · 페북 {fb_ms}) · ✅ 답글·좋아요 완료 {len(replied_all)}건"
             )
 
-        cur_cmt_tab = str(state.get("comment_tab") or "must_see")
-        btn_cmt_must_see.text = f"🔔 내가 봐야 할 댓글 ({len(must_see_items)})"
-        btn_cmt_replied.text = f"✅ 답글 완료 ({len(replied_items)})"
-        btn_cmt_all.text = f"📋 전체 댓글 ({len(all_sorted)})"
+        btn_cmt_must_see.text = f"🔔 내가 봐야 할 댓글 ({len(must_see_all)})"
+        btn_cmt_replied.text = f"✅ 답글·좋아요 완료 ({len(replied_all)})"
+        btn_cmt_all.text = f"📋 전체 댓글 ({len(all_sorted_full)})"
         btn_cmt_must_see.bgcolor = ft.Colors.AMBER_800 if cur_cmt_tab == "must_see" else ft.Colors.WHITE
         btn_cmt_must_see.color = ft.Colors.WHITE if cur_cmt_tab == "must_see" else ft.Colors.BLUE_GREY_800
         btn_cmt_replied.bgcolor = ft.Colors.GREEN_700 if cur_cmt_tab == "replied" else ft.Colors.WHITE
@@ -4499,10 +4610,10 @@ def build_shorts_studio_tab(
         cards: List[ft.Control] = []
         if not filtered:
             empty_msg = (
-                "✅ 지금 직접 확인하거나 답글 달아야 할 댓글이 없습니다. 최근 자동 답글 내역은 위 [✅ 답글 완료] 탭에서 최신순으로 확인하세요."
+                "✅ 지금 직접 확인하거나 답글 달아야 할 댓글이 없습니다. 최근 자동 답글·좋아요 내역은 위 [✅ 답글·좋아요 완료] 탭에서 최신순으로 확인하세요."
                 if cur_cmt_tab == "must_see"
                 else (
-                    "아직 답글 완료된 댓글이 없습니다."
+                    "아직 답글·좋아요 완료된 댓글이 없습니다."
                     if cur_cmt_tab == "replied"
                     else "수집된 댓글이 없습니다."
                 )
@@ -4518,8 +4629,11 @@ def build_shorts_studio_tab(
             prio = str(item.get("priority") or "green")
             badge = "🟡 주의·직접확인" if prio == "yellow" else ("🔴 체험·상담문의" if prio == "red" else "🟢 일반응원")
             bg = ft.Colors.AMBER_50 if prio == "yellow" else (ft.Colors.RED_50 if prio == "red" else ft.Colors.GREEN_50)
-            plat_lbl = {"youtube": "유튜브", "instagram": "인스타", "facebook": "페북"}.get(item.get("platform", ""), "SNS")
+            plat_key = str(item.get("platform") or "").strip().lower()
+            plat_lbl = {"youtube": "유튜브", "instagram": "인스타", "facebook": "페북"}.get(plat_key, "SNS")
             is_replied = bool(item.get("replied"))
+            is_liked = bool(item.get("liked"))
+            like_perm_miss = bool(item.get("like_permission_missing"))
             pub_date = _format_comment_pub_date(item)
             vid_title = str(item.get("video_title") or "").strip()
             meta_suffix = f" · {pub_date}" if pub_date else ""
@@ -4528,7 +4642,7 @@ def build_shorts_studio_tab(
 
             def _make_resolve_fn(c_obj: Dict[str, Any]):
                 def _resolve(_ev) -> None:
-                    mark_comment_resolved(str(c_obj["comment_id"]))
+                    mark_comment_resolved(str(c_obj["comment_id"]), platform=str(c_obj.get("platform") or ""))
                     _render_comment_inbox()
 
                 return _resolve
@@ -4538,6 +4652,7 @@ def build_shorts_studio_tab(
             rep_mode = str(item.get("reply_mode") or "").strip()
             sent_txt = str(item.get("reply_text") or "").strip()
             is_verified_replied = _is_verified_replied(item)
+            like_tag = " · ❤️ 좋아요 완료" if is_liked else (" · ⚠️ 좋아요 권한 필요" if like_perm_miss else "")
 
             if is_verified_replied:
                 if rep_mode == "manual":
@@ -4547,7 +4662,7 @@ def build_shorts_studio_tab(
                 else:
                     mode_lbl = "🤖 AI 자동 답글 완료"
                 rep_at = str(item.get("replied_at") or "").replace("T", " ")[5:16]
-                status_tag = f"{mode_lbl} ({rep_at})" if rep_at else mode_lbl
+                status_tag = (f"{mode_lbl} ({rep_at})" if rep_at else mode_lbl) + like_tag
                 bottom_ctrl: ft.Control = ft.Container(
                     padding=ft.padding.symmetric(horizontal=10, vertical=6),
                     border_radius=6,
@@ -4562,16 +4677,18 @@ def build_shorts_studio_tab(
                 )
             else:
                 skip_reason = str(item.get("auto_reply_skipped_reason") or "").strip()
-                if is_replied:
-                    status_tag = "💬 기존 대댓글 있음 (직접 답글 가능)"
+                if is_liked and not is_replied:
+                    status_tag = "❤️ 좋아요 완료"
+                elif is_replied:
+                    status_tag = "💬 기존 대댓글 있음 (직접 답글 가능)" + like_tag
                 elif prio == "yellow":
-                    status_tag = "🟡 직접 답글 필요 (자동 차단)"
+                    status_tag = "🟡 직접 답글 필요 (자동 차단)" + like_tag
                 elif skip_reason:
-                    status_tag = f"⏸️ {skip_reason}"
+                    status_tag = f"⏸️ {skip_reason}" + like_tag
                 elif item.get("reply_pending_ai"):
-                    status_tag = "⏳ AI 답글 대기 중"
+                    status_tag = "⏳ AI 답글 대기 중" + like_tag
                 else:
-                    status_tag = "⏳ 미답글"
+                    status_tag = "⏳ 미답글" + like_tag
 
                 reply_box = ft.TextField(
                     label="직접 답글 작성",
@@ -4581,34 +4698,39 @@ def build_shorts_studio_tab(
                     expand=True,
                 )
 
-                def _make_send_fn(c_obj: Dict[str, Any], r_field: ft.TextField):
+                def _make_send_fn(c_obj: Dict[str, Any], r_field: ft.TextField, p_label: str):
                     def _send(_ev) -> None:
                         r_txt = (r_field.value or "").strip()
                         if not r_txt:
                             return
-                        try:
-                            send_manual_reply(str(c_obj["platform"]), str(c_obj["comment_id"]), r_txt)
-                            _render_comment_inbox()
-                            _notify("댓글 답글을 등록했습니다!", ft.Colors.GREEN_700)
-                        except Exception as ex:
-                            _notify(f"답글 전송 오류: {ex}", ft.Colors.RED_700)
+                        p_code = str(c_obj["platform"])
+                        cid_val = str(c_obj["comment_id"])
+
+                        def _bg_send() -> None:
+                            try:
+                                send_manual_reply(p_code, cid_val, r_txt)
+                                _render_comment_inbox()
+                                _notify(f"✅ [{p_label}] 실제 플랫폼에 답글을 바로 등록했습니다!", ft.Colors.GREEN_700)
+                            except Exception as ex:
+                                _notify(f"답글 전송 오류: {ex}", ft.Colors.RED_700)
+
+                        threading.Thread(target=_bg_send, daemon=True).start()
 
                     return _send
 
                 bottom_ctrl = ft.Row(
-                    [reply_box, ft.ElevatedButton("답글 전송", on_click=_make_send_fn(item, reply_box), height=36)],
+                    [reply_box, ft.ElevatedButton("답글 전송", on_click=_make_send_fn(item, reply_box, plat_lbl), height=36)],
                     spacing=6,
                 )
 
-            header_controls: List[ft.Control] = [
-                ft.Text(
-                    f"[{plat_lbl}] {badge} · {item.get('author', '시청자')}{meta_suffix} ({status_tag})",
-                    size=12,
-                    weight=ft.FontWeight.BOLD,
-                ),
-            ]
-            if not item.get("resolved") and not (cur_cmt_tab == "replied" and is_verified_replied):
-                header_controls.append(ft.TextButton("확인 완료", on_click=res_fn))
+            header_right: List[ft.Control] = []
+            permalink_url = str(item.get("permalink") or "").strip()
+            if permalink_url.startswith(("http://", "https://")):
+                header_right.append(
+                    ft.TextButton("🔗 원글", on_click=lambda _, u=permalink_url: webbrowser.open(u))
+                )
+            if not item.get("resolved") and not (cur_cmt_tab == "replied" and _is_handled_comment(item)):
+                header_right.append(ft.TextButton("확인 완료", on_click=res_fn))
 
             cards.append(
                 ft.Container(
@@ -4621,7 +4743,15 @@ def build_shorts_studio_tab(
                         controls=[
                             ft.Row(
                                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                                controls=header_controls,
+                                wrap=True,
+                                controls=[
+                                    ft.Text(
+                                        f"[{plat_lbl}] {badge} · {item.get('author', '시청자')}{meta_suffix} ({status_tag})",
+                                        size=12,
+                                        weight=ft.FontWeight.BOLD,
+                                    ),
+                                    ft.Row(spacing=2, controls=header_right),
+                                ],
                             ),
                             ft.Text(str(item.get("text") or ""), size=12, color=ft.Colors.BLUE_GREY_900),
                             bottom_ctrl,
@@ -4641,14 +4771,18 @@ def build_shorts_studio_tab(
             try:
                 res = sync_and_triage_comments(
                     auto_reply_green=bool(cb_auto_green.value),
+                    auto_like_meta_green=bool(cb_auto_like_meta.value),
+                    auto_reply_meta_green=bool(cb_auto_reply_meta.value),
                     auto_reply_red=bool(cb_auto_red.value),
                 )
+                perm_note = " · ⚠️ 좋아요 권한 재연결 필요" if res.get("like_permission_missing") else ""
                 comment_status_text.value = (
                     f"✅ 수집 {res['fetched']}건 · 신규 {res['new_count']}건 · "
-                    f"자동답글 {res['auto_replied']}건 · 🔔 꼭 봐야 할 댓글 {res['must_see_count']}건"
+                    f"❤️ 좋아요 {res.get('auto_liked', 0)}건 · 자동답글 {res['auto_replied']}건 · "
+                    f"🔔 꼭 봐야 할 댓글 {res['must_see_count']}건{perm_note}"
                 )
                 _render_comment_inbox()
-                _notify("댓글 동기화 및 자동 답글 완료!")
+                _notify("댓글 동기화 · 좋아요 · 자동 답글 완료!")
             except Exception as ex:
                 _notify(f"댓글 수집 오류: {ex}", ft.Colors.RED_700)
             finally:
@@ -5729,20 +5863,20 @@ def build_shorts_studio_tab(
                 ),
             ),
             _build_section_card(
-                "🔔 댓글함 (내가 봐야 할 댓글 · 답글 완료 분리)",
-                "응원·문의 댓글은 15분마다 AI가 댓글 내용에 맞춰 자연스럽게 자동 답글하고, 항의·논쟁·전화번호 포함 댓글은 절대 자동 답글하지 않고 [🔔 내가 봐야 할 댓글] 탭에 모아드립니다.",
+                "🔔 댓글함 (내가 봐야 할 댓글 · 답글·좋아요 완료 분리)",
+                "유튜브 일반 댓글은 AI가 사실 기반으로 맞춤 답글하고, 인스타·페북 일반 댓글은 자동 좋아요만(답글 OFF) 남깁니다. 항의·논쟁·애매한 댓글은 절대 지어내지 않고 [🔔 내가 봐야 할 댓글] 탭에 모아드립니다.",
                 ft.Column(
                     spacing=10,
                     controls=[
                         comment_counts_text,
                         cb_auto_sync_comments,
-                        ft.Row(spacing=10, wrap=True, controls=[cb_auto_green, cb_auto_red]),
+                        ft.Column(spacing=2, controls=[cb_auto_green, cb_auto_like_meta, cb_auto_reply_meta, cb_auto_red]),
                         ft.Row(
                             spacing=10,
                             wrap=True,
                             controls=[
                                 ft.ElevatedButton(
-                                    text="🔄 새 댓글 가져오기 + 자동 답글 실행",
+                                    text="🔄 새 댓글 가져오기 + 좋아요 · 답글 실행",
                                     icon=ft.Icons.FORUM,
                                     bgcolor=ft.Colors.TEAL_700,
                                     color=ft.Colors.WHITE,
@@ -5751,6 +5885,7 @@ def build_shorts_studio_tab(
                             ],
                         ),
                         comment_tab_row,
+                        comment_plat_filter_row,
                         comment_status_text,
                         comment_inbox_col,
                     ],
@@ -5838,6 +5973,7 @@ def build_shorts_studio_tab(
                                 news_yt_status_chip,
                                 ig_status_chip,
                                 fb_status_chip,
+                                comment_alert_chip,
                             ],
                         ),
                         ft.Row(
@@ -5878,6 +6014,15 @@ def build_shorts_studio_tab(
     except Exception:
         state["seen_needs_setup_ids"] = set()
         state["seen_auto_popup_ids"] = set()
+
+    try:
+        state["seen_comment_ids"] = {
+            f"{str(it.get('platform') or '').lower()}:{it.get('comment_id') or ''}"
+            for it in load_comment_inbox()
+            if it.get("comment_id")
+        }
+    except Exception:
+        state["seen_comment_ids"] = set()
 
     # Initial population
     _refresh_sns_status_badges()
@@ -6002,14 +6147,33 @@ def build_shorts_studio_tab(
                         _refresh_sns_status_badges()
                     if cur_sigs["comments"] != prev_sigs["comments"]:
                         prev_sigs["comments"] = cur_sigs["comments"]
+                        live_comments = load_comment_inbox()
+                        new_by_plat: Dict[str, int] = {}
+                        for it in live_comments:
+                            ck = f"{str(it.get('platform') or '').lower()}:{it.get('comment_id') or ''}"
+                            if it.get("comment_id") and ck not in state["seen_comment_ids"]:
+                                state["seen_comment_ids"].add(ck)
+                                pk = {"youtube": "유튜브", "instagram": "인스타", "facebook": "페북"}.get(
+                                    str(it.get("platform") or "").lower(), "SNS"
+                                )
+                                new_by_plat[pk] = new_by_plat.get(pk, 0) + 1
+                        if new_by_plat:
+                            new_sum = " · ".join(f"{k} {v}건" for k, v in new_by_plat.items())
+                            _notify(
+                                f"🔔 새 댓글 도착! ({new_sum}) — 설정·댓글 탭에서 확인하세요",
+                                ft.Colors.DEEP_ORANGE_700,
+                            )
                         if state.get("active_subtab") != 4 or state.get("comment_tab") == "replied" or len(comment_inbox_col.controls) <= 1:
                             _render_comment_inbox()
                         else:
-                            live_comments = load_comment_inbox()
-                            state["must_see_count"] = sum(
-                                1 for it in live_comments if it.get("needs_attention") and not it.get("resolved")
-                            )
+                            sm_c = get_comment_notification_summary()
+                            state["must_see_count"] = int(sm_c.get("total_must_see") or 0)
                             _refresh_subtab_labels()
+                            if isinstance(controller, dict) and callable(controller.get("refresh_global_comment_badge")):
+                                try:
+                                    controller["refresh_global_comment_badge"]()
+                                except Exception:
+                                    pass
                             _safe_update()
                     if cur_sigs["tips"] != prev_sigs["tips"]:
                         prev_sigs["tips"] = cur_sigs["tips"]
@@ -6030,6 +6194,7 @@ def build_shorts_studio_tab(
         controller["refresh_badges"] = _refresh_sns_status_badges
         controller["refresh_upload_history"] = _render_upload_history
         controller["select_subtab"] = _select_subtab
+        controller["open_comments_tab"] = lambda: (_select_subtab(4), _select_comment_tab("must_see"))
 
     return ft.Column(
         expand=True,

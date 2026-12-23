@@ -8363,11 +8363,11 @@ class TestShortsEngine(unittest.TestCase):
             self.assertIn("밴드 자동 숏츠 길이", dd_labels_4)
             self.assertIn("블로그 자동 숏츠 길이", dd_labels_4)
             self.assertTrue(any(t.startswith("🔔 내가 봐야 할 댓글 (1)") for t in btn_map_4))
-            self.assertTrue(any(t.startswith("✅ 답글 완료 (2)") for t in btn_map_4))
+            self.assertTrue(any(t.startswith("✅ 답글·좋아요 완료 (2)") for t in btn_map_4))
             self.assertTrue(any(t.startswith("📋 전체 댓글 (3)") for t in btn_map_4))
 
-            # Switch to '✅ 답글 완료' tab -> 2026 Instagram comment MUST appear before 2024 YouTube comment
-            replied_btn = next(b for t, b in btn_map_4.items() if t.startswith("✅ 답글 완료"))
+            # Switch to '✅ 답글·좋아요 완료' tab -> 2026 Instagram comment MUST appear before 2024 YouTube comment
+            replied_btn = next(b for t, b in btn_map_4.items() if t.startswith("✅ 답글·좋아요 완료"))
             replied_btn.on_click(None)
             ctrls_4_rep: list = []
             _walk_controls(root, ctrls_4_rep)
@@ -9446,7 +9446,8 @@ class TestShortsEngine(unittest.TestCase):
         self.assertEqual(sl.impact_zoom_start, 1.12)
         self.assertGreaterEqual(sl.video_zoom, 1.65)
         self.assertAlmostEqual(sl.impact_zoom_at_sec, sl.score_popup_delay, delta=0.10)
-        self.assertIn("헤드기어", sl.caption)
+        self.assertIn("상단 차기", sl.caption)
+        self.assertNotIn("헤드기어", sl.caption)
 
         # 5) Real FFmpeg render smoke test: verify punch-in zoom actually enlarges center target box
         ffmpeg = find_ffmpeg()
@@ -9492,6 +9493,468 @@ class TestShortsEngine(unittest.TestCase):
             white_counts.append(int(np.count_nonzero(gray_z > 200)))
         cap_z.release()
         self.assertGreater(white_counts[1], white_counts[0] * 1.9)
+
+    def test_comment_privacy_reply_meta_auto_like_platform_split_and_notifications(self) -> None:
+        from datetime import datetime, timezone
+        from unittest.mock import MagicMock, patch
+        import flet as ft
+        import modules.sns.comment_manager as cm
+        import modules.sns.meta_uploader as mu
+        from modules.sns.shorts_studio_ui import build_shorts_studio_tab
+
+        # 1) Identity/opponent privacy guard intercepts BEFORE AI runs
+        with patch("modules.sns.comment_manager._classify_with_openai") as mock_oai:
+            priv = cm.classify_comment(
+                "청은 누구인가요?",
+                author="jiujit_su_",
+                platform="instagram",
+                use_ai=True,
+                video_title="국무총리배 결승 홍(이예린) 하이라이트",
+            )
+            mock_oai.assert_not_called()
+        self.assertEqual(priv["priority"], "green")
+        self.assertTrue(priv["is_privacy_reply"])
+        self.assertTrue(priv["auto_reply_allowed"])
+        self.assertIn("상대 선수", priv["suggested_reply"])
+        self.assertIn("프라이버시", priv["suggested_reply"])
+        self.assertNotIn("이예린", priv["suggested_reply"])
+
+        # Enrollment question must NOT trigger privacy guard
+        enroll = cm.classify_comment("몇 살부터 다니나요? 도장 위치 어디예요?", use_ai=False)
+        self.assertEqual(enroll["priority"], "red")
+        self.assertFalse(enroll.get("is_privacy_reply"))
+
+        # 2) AI prompt forbids athlete real names & hallucinating facts, escalates uncertain comments to yellow
+        prompt_txt = cm._build_comment_ai_prompt("이 동작 멋지네요", "viewer", "youtube", video_title="홍(이예린) 하이라이트")
+        self.assertNotIn("아이 이름", prompt_txt)
+        self.assertIn("지어내지 마세요", prompt_txt)
+        self.assertIn("실명", prompt_txt)
+
+        # 3) delete_instagram_comment, like_instagram_comment, like_facebook_comment HTTP shapes & permission handling
+        cfg_p = os.path.join(self.tmp_dir, "meta_like_creds.json")
+        from modules.sns.token_store import save_meta_config
+        save_meta_config(
+            {
+                "ig_user_id": "17841400000",
+                "ig_username": "liondojo",
+                "page_id": "100200300",
+                "page_name": "라이온도장",
+                "user_access_token": "usr_tok",
+                "page_access_token": "pg_tok",
+            },
+            config_path=cfg_p,
+        )
+        ok_resp = MagicMock(ok=True, status_code=200)
+        ok_resp.json.return_value = {"success": True}
+        with patch("modules.sns.meta_uploader.requests.delete", return_value=ok_resp) as mock_del:
+            d_res = mu.delete_instagram_comment("18080301272758867", config_path=cfg_p)
+        self.assertTrue(d_res["deleted"])
+        self.assertTrue(mock_del.call_args[0][0].endswith("/18080301272758867"))
+
+        with patch("modules.sns.meta_uploader.requests.post", return_value=ok_resp) as mock_post:
+            l_ig = mu.like_instagram_comment("ig_c_1", config_path=cfg_p)
+        self.assertTrue(l_ig["liked"])
+        self.assertTrue(mock_post.call_args[0][0].endswith("/17841400000/likes"))
+        self.assertEqual(mock_post.call_args[1]["data"]["comment_id"], "ig_c_1")
+        self.assertEqual(mock_post.call_args[1]["data"]["access_token"], "usr_tok")
+
+        perm_resp = MagicMock(ok=False, status_code=403)
+        perm_resp.json.return_value = {"error": {"code": 200, "message": "Missing instagram_manage_engagement permission"}}
+        with patch("modules.sns.meta_uploader.requests.post", return_value=perm_resp):
+            l_perm = mu.like_instagram_comment("ig_c_2", config_path=cfg_p)
+        self.assertFalse(l_perm["ok"])
+        self.assertTrue(l_perm["permission_missing"])
+
+        with patch("modules.sns.meta_uploader.requests.post", return_value=ok_resp) as mock_fb_post:
+            l_fb = mu.like_facebook_comment("fb_c_1", config_path=cfg_p)
+        self.assertTrue(l_fb["liked"])
+        self.assertTrue(mock_fb_post.call_args[0][0].endswith("/fb_c_1/likes"))
+        self.assertEqual(mock_fb_post.call_args[1]["data"]["access_token"], "pg_tok")
+
+        # 4) Platform-aware sync: IG general comment gets LIKE ONLY (no reply); IG privacy question gets REPLY; YT general gets REPLY
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        inbox_p = os.path.join(self.tmp_dir, "plat_inbox.json")
+        tip_p = os.path.join(self.tmp_dir, "plat_tips.json")
+        fetched = [
+            {"platform": "instagram", "comment_id": "ig_fire", "author": "fan1", "text": "🔥🔥🔥🔥", "published_at": now_iso, "reply_count": 0, "has_owner_reply": False},
+            {"platform": "instagram", "comment_id": "ig_who", "author": "jiujit_su_", "text": "청은 누구인가요?", "video_title": "국무총리배 홍(이예린) 하이라이트", "published_at": now_iso, "reply_count": 0, "has_owner_reply": False},
+            {"platform": "facebook", "comment_id": "fb_perm", "author": "fb_fan", "text": "멋져요!", "published_at": now_iso, "reply_count": 0, "has_owner_reply": False},
+            {"platform": "youtube", "comment_id": "yt_ok", "author": "yt_fan", "text": "멋진 경기네요!", "published_at": now_iso, "reply_count": 0, "has_owner_reply": False},
+        ]
+        with (
+            patch("modules.sns.comment_manager.get_connection_status", return_value={"youtube": {"connected": True}, "instagram": {"connected": True}, "facebook": {"connected": True}}),
+            patch("modules.sns.comment_manager.fetch_youtube_comments", return_value=[fetched[3]]),
+            patch("modules.sns.comment_manager.fetch_instagram_comments", return_value=[fetched[0], fetched[1]]),
+            patch("modules.sns.comment_manager.fetch_facebook_comments", return_value=[fetched[2]]),
+            patch("modules.sns.comment_manager.like_instagram_comment", return_value={"ok": True, "liked": True}) as m_like_ig,
+            patch("modules.sns.comment_manager.like_facebook_comment", return_value={"ok": False, "permission_missing": True, "error": "perm"}) as m_like_fb,
+            patch("modules.sns.comment_manager.reply_instagram_comment", return_value={"ok": True}) as m_rep_ig,
+            patch("modules.sns.comment_manager.reply_facebook_comment", return_value={"ok": True}) as m_rep_fb,
+            patch("modules.sns.comment_manager.reply_youtube_comment", return_value={"ok": True}) as m_rep_yt,
+        ):
+            res = cm.sync_and_triage_comments(
+                auto_reply_green=True,
+                auto_reply_red=True,
+                auto_like_meta_green=True,
+                auto_reply_meta_green=False,
+                use_ai=False,
+                config_path=cfg_p,
+                inbox_path=inbox_p,
+                tip_queue_path=tip_p,
+            )
+        self.assertEqual(res["auto_liked"], 2)  # ig_fire + ig_who
+        self.assertTrue(res["like_permission_missing"])  # fb_perm handled gracefully
+        self.assertEqual(m_like_ig.call_count, 2)
+        m_like_fb.assert_called_once()
+        # Only ig_who (privacy reply) got IG text reply; ig_fire did NOT!
+        m_rep_ig.assert_called_once()
+        self.assertEqual(m_rep_ig.call_args[0][0], "ig_who")
+        self.assertIn("상대 선수", m_rep_ig.call_args[0][1])
+        m_rep_fb.assert_not_called()
+        m_rep_yt.assert_called_once()
+
+        # 5) get_comment_notification_summary per-platform counts
+        items = cm.load_comment_inbox(inbox_path=inbox_p)
+        items.append({"platform": "instagram", "comment_id": "ig_ms", "needs_attention": True, "resolved": False, "priority": "yellow", "published_at": now_iso})
+        items.append({"platform": "youtube", "comment_id": "yt_ms", "needs_attention": True, "resolved": False, "priority": "yellow", "published_at": now_iso})
+        cm.save_comment_inbox(items, inbox_path=inbox_p)
+        sm = cm.get_comment_notification_summary(inbox_path=inbox_p)
+        self.assertEqual(sm["total_must_see"], 2)
+        self.assertEqual(sm["by_platform"]["instagram"], 1)
+        self.assertEqual(sm["by_platform"]["youtube"], 1)
+        self.assertEqual(sm["by_platform"]["facebook"], 0)
+
+        # 6) Headless UI smoke: per-platform comment alert chip & new toggles present
+        class _StubPage:
+            def __init__(self) -> None:
+                self.overlay: list = []
+            def update(self) -> None:
+                pass
+            def open(self, _ctrl) -> None:
+                pass
+
+        with (
+            patch("modules.sns.shorts_studio_ui.load_comment_inbox", return_value=items),
+            patch("modules.sns.shorts_studio_ui.load_tip_queue", return_value=[]),
+        ):
+            ctrl: dict = {}
+            root = build_shorts_studio_tab(_StubPage(), controller=ctrl, start_background_tasks=False)  # type: ignore[arg-type]
+            self.assertTrue(callable(ctrl.get("open_comments_tab")))
+            ctrl["open_comments_tab"]()
+            texts = []
+            def _walk(c):
+                if c is None:
+                    return
+                if isinstance(c, ft.Text) and c.value:
+                    texts.append(str(c.value))
+                if isinstance(c, ft.Checkbox) and c.label:
+                    texts.append(str(c.label))
+                if hasattr(c, "content") and getattr(c, "content") is not None:
+                    _walk(c.content)
+                if hasattr(c, "controls") and isinstance(getattr(c, "controls"), list):
+                    for ch in c.controls:
+                        _walk(ch)
+            _walk(root)
+            joined = " ".join(texts)
+            self.assertIn("유튜브 1 · 인스타 1 · 페북 0", joined)
+            self.assertIn("자동 좋아요만", joined)
+
+    def test_sparring_all_2pt_replays_wide_framing_and_20_to_30s_pacing(self) -> None:
+        from unittest.mock import patch
+        from modules.sns.reel_editor import build_field_reel_storyboard
+
+        vid_p = os.path.join(self.tmp_dir, "sparring_two_2pt.mp4")
+        with open(vid_p, "wb") as f:
+            f.write(b"\x00")
+
+        cuts = [
+            {
+                "media_path": vid_p, "media_type": "video",
+                "start_sec": 26.5, "end_sec": 29.8, "duration": 3.3,
+                "score": 1.0, "impact_score": 10, "video_duration": 84.0,
+                "points": 2, "sb_confirmed_hero_pts": 2, "max_single_strike_pts": 2,
+                "primary_strike_type": "throw_score", "action_tag": "throw_score",
+                "impact_sec": 27.9, "needs_replay": True, "is_climax": False, "is_ceremony": False,
+                "caption_hint_ko": "홍 이서율 넘기기 +2점", "caption_verified": True, "scorer": "red",
+            },
+            {
+                "media_path": vid_p, "media_type": "video",
+                "start_sec": 43.0, "end_sec": 46.2, "duration": 3.2,
+                "score": 0.95, "impact_score": 9, "video_duration": 84.0,
+                "points": 2, "sb_confirmed_hero_pts": 2, "max_single_strike_pts": 1,
+                "primary_strike_type": "body_kick", "action_tag": "body_kick",
+                "verified_strikes": [
+                    {"impact_sec": 43.8, "strike_type": "body_kick", "points": 1, "hit_zone": "body"},
+                    {"impact_sec": 45.4, "strike_type": "body_kick", "points": 1, "hit_zone": "body"},
+                ],
+                "impact_sec": 43.8, "needs_replay": False, "is_climax": False, "is_ceremony": False,
+                "caption_hint_ko": "연속 몸통 발차기", "caption_verified": True, "scorer": "red",
+            },
+            {
+                "media_path": vid_p, "media_type": "video",
+                "start_sec": 64.8, "end_sec": 68.0, "duration": 3.2,
+                "score": 1.0, "impact_score": 10, "video_duration": 84.0,
+                "points": 2, "sb_confirmed_hero_pts": 2, "max_single_strike_pts": 2,
+                "primary_strike_type": "head_kick", "action_tag": "head_kick",
+                "impact_sec": 66.1, "needs_replay": True, "is_climax": True, "is_ceremony": False,
+                "caption_hint_ko": "앉아 뒤돌아 차기 +2점", "caption_verified": True, "scorer": "red",
+            },
+            {
+                "media_path": vid_p, "media_type": "video",
+                "start_sec": 73.8, "end_sec": 77.2, "duration": 3.4,
+                "score": 0.85, "impact_score": 8, "video_duration": 84.0,
+                "points": 0, "is_climax": False, "is_ceremony": True, "hero_won": True,
+                "caption_hint_ko": "예의로 마무리! 홍 이서율 완승", "caption_verified": True, "scorer": "red",
+            },
+        ]
+        with (
+            patch("modules.sns.reel_editor.direct_reel_video_with_gemini", return_value={"event_category": "sparring_competition", "preset": "action_match", "highlights": [{"start_sec": 26.5, "end_sec": 29.8, "impact_score": 10}], "scene_summary": "홍 이서율", "finish_time": None}),
+            patch("modules.sns.reel_editor._refine_and_verify_match_highlights", return_value=cuts),
+            patch("modules.sns.reel_editor.probe_media", return_value={"duration": 84.0, "is_portrait": False, "width": 1920, "height": 1080, "has_audio": False}),
+            patch("modules.sns.reel_editor._analyze_reel_copy_with_vision", return_value={"preset": "action_match", "hook_text": "홍 이서율", "scene_captions": ["", "", "", ""], "ending_text": "완승", "title": "홍 이서율", "caption": "본문", "hashtags": ["합기도", "대련", "라이온합기도", "무도"]}),
+            patch("modules.sns.reel_editor.compute_dynamic_athlete_track", return_value={"track_points": [[0.0, 0.50, 0.54], [2.0, 0.52, 0.54]], "focus_x": 0.51, "focus_y": 0.54}),
+        ):
+            sb = build_field_reel_storyboard(
+                [vid_p], memo="홍(이서율) 하이라이트", preset="action_match",
+                target_duration_sec=28.0, use_ai=True, use_vision=True,
+                include_finish_snapshot=False, focus_athlete="red",
+                show_score_popups=False, enable_impact_zoom=False,
+            )
+        # BOTH +2pt cuts (throw at 26.5s AND spinning kick at 64.8s) get Rewind + Slow-Mo Replay!
+        rev_scenes = [s for s in sb.scenes if s.reverse]
+        self.assertEqual(len(rev_scenes), 2)
+        # Live wide-framing mode disables punch-in zoom on slow-mo scenes
+        for s in sb.scenes:
+            self.assertEqual(float(s.impact_zoom_start or 0.0), 0.0)
+            self.assertLessEqual(float(s.video_zoom or 1.0), 1.15)
+        # Comfortable duration strictly between 20s and 30s
+        eff_dur = sum(float(s.duration or 0.0) for s in sb.scenes) - float(sb.render.transition_sec) * max(0, len(sb.scenes) - 1)
+        self.assertGreaterEqual(eff_dur, 20.0)
+        self.assertLess(eff_dur, 30.0)
+
+    def test_split_click_2pt_merge_head_kick_deep_slowmo_and_natural_replay_captions(self) -> None:
+        import json as _json
+        from unittest.mock import patch
+        from modules.sns.reel_editor import _refine_and_verify_match_highlights, build_field_reel_storyboard
+
+        vid_p = os.path.join(self.tmp_dir, "split_head_kick.mp4")
+        with open(vid_p, "wb") as f:
+            f.write(b"\x00")
+
+        # 1) Two consecutive +1 scoreboard clicks (2:0->3:0 at 46s, 3:0->4:0 at 48s) snapping to < 1.2s of the same clash
+        fake_sb = {
+            "hero_score_jumps": [
+                {"prev_t": 44.0, "jump_t": 46.0, "points": 1, "score_before": "2:0", "score_after": "3:0"},
+                {"prev_t": 46.0, "jump_t": 48.0, "points": 1, "score_before": "3:0", "score_after": "4:0"},
+            ],
+            "opponent_score_windows": [],
+            "final_score": (6, 0),
+            "hero_won": True,
+            "final_scoreboard_clip": None,
+        }
+        sheet_revs = _json.dumps({
+            "reviews": [
+                {"row": 1, "keep": True, "attacker": "red", "hero_scored_points": 1, "refined_start_sec": 43.2, "refined_end_sec": 46.2, "impact_sec": 44.2, "impact_score": 9, "caption_ko": "홍 이서율 발차기"},
+                {"row": 2, "keep": True, "attacker": "red", "hero_scored_points": 1, "refined_start_sec": 43.5, "refined_end_sec": 46.5, "impact_sec": 44.9, "impact_score": 9, "caption_ko": "홍 이서율 낮은 자세"},
+            ]
+        }, ensure_ascii=False)
+        micro_revs = _json.dumps({
+            "cuts": [
+                {
+                    "cut": 1, "is_valid_hero_action": True, "is_warning_foul": False, "foul_reason": "",
+                    "strikes": [{"impact_sec": 44.90, "strike_type": "head_kick", "points": 2, "hit_zone": "head"}],
+                    "clip_start_sec": 43.5, "clip_end_sec": 46.3, "caption_ko": "홍 이서율 낮은 자세",
+                }
+            ]
+        }, ensure_ascii=False)
+        with (
+            patch("modules.sns.reel_editor._scan_match_activity_timeline", return_value={"timeline": [{"t": 44.5, "score": 1.0}], "clash_peaks": [], "ceremony_peak": None}),
+            patch("modules.sns.reel_editor._scan_scoreboard_timeline_with_vision", return_value=fake_sb),
+            patch("modules.sns.reel_editor._build_candidate_verification_sheets", return_value=[b"fakejpg"]),
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("", "oai_test")),
+            patch("modules.sns.reel_editor._locate_strike_impact_point", return_value={"impact_x": 0.5, "impact_y": 0.4, "zoom_x": 0.5, "zoom_y": 0.4, "pair_dx": 0.14}),
+            patch("cv2.VideoCapture") as mock_cap,
+            patch("cv2.imencode", return_value=(True, type("B", (), {"tobytes": lambda self: b"jpg"})())),
+            patch("config.config.Config.call_openai_chat_rest", side_effect=[sheet_revs, micro_revs]),
+        ):
+            import numpy as _np
+            inst = mock_cap.return_value
+            inst.isOpened.return_value = True
+            inst.get.side_effect = lambda prop: 30.0 if prop == 5 else (1920.0 if prop == 3 else 1080.0)
+            inst.read.return_value = (True, _np.zeros((1080, 1920, 3), dtype=_np.uint8))
+            ver = _refine_and_verify_match_highlights(
+                vid_p, raw_highlights=[], total_dur=84.0, focus_athlete="red",
+                use_ai=True, use_vision=True, athlete_name="이서율",
+            )
+        action_ver = [v for v in ver if not v.get("is_ceremony")]
+        self.assertEqual(len(action_ver), 1)
+        self.assertEqual(action_ver[0]["sb_confirmed_hero_pts"], 2)
+        self.assertEqual(action_ver[0]["sb_first_jump_t"], 46.0)
+        self.assertEqual(action_ver[0]["primary_strike_type"], "head_kick")
+        self.assertEqual(action_ver[0]["points"], 2)
+        self.assertTrue(action_ver[0]["needs_replay"])
+        self.assertNotIn("낮은 자세", action_ver[0]["caption_hint_ko"])
+        self.assertIn("상단", action_ver[0]["caption_hint_ko"])
+
+        # 1b) Athlete name extraction handles "홍선수 이서율" and rejects generic "홍선수 하이라이트"
+        from modules.sns.storage_cleanup import extract_athlete_name_for_archive
+        self.assertEqual(extract_athlete_name_for_archive(title="홍선수 이서율 하이라이트"), "이서율")
+        self.assertEqual(extract_athlete_name_for_archive(title="홍선수 하이라이트"), "")
+
+        # 1c) Empty strikes[] on scoreboard-confirmed +2pt MUST fall back to neutral 'score_2pt' (NEVER invent 'head_kick'!)
+        empty_micro = _json.dumps({
+            "cuts": [
+                {
+                    "cut": 1, "is_valid_hero_action": False, "is_warning_foul": False, "foul_reason": "",
+                    "strikes": [], "clip_start_sec": 27.5, "clip_end_sec": 30.5, "caption_ko": "홍 이서율 득점 확인 불가",
+                }
+            ]
+        }, ensure_ascii=False)
+        sb_single_2pt = {
+            "hero_score_jumps": [{"prev_t": 28.0, "jump_t": 32.0, "points": 2, "score_before": "0:0", "score_after": "2:0"}],
+            "opponent_score_windows": [], "final_score": (2, 0), "hero_won": True, "final_scoreboard_clip": None,
+        }
+        sheet_single = _json.dumps({
+            "reviews": [{"row": 1, "keep": True, "attacker": "red", "hero_scored_points": 2, "refined_start_sec": 27.5, "refined_end_sec": 30.5, "impact_sec": 28.5, "impact_score": 10, "caption_ko": "홍 이서율 +2점 득점"}]
+        }, ensure_ascii=False)
+        with (
+            patch("modules.sns.reel_editor._scan_match_activity_timeline", return_value={"timeline": [{"t": 28.5, "score": 1.0}], "clash_peaks": [], "ceremony_peak": None}),
+            patch("modules.sns.reel_editor._scan_scoreboard_timeline_with_vision", return_value=sb_single_2pt),
+            patch("modules.sns.reel_editor._build_candidate_verification_sheets", return_value=[b"fakejpg"]),
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("", "oai_test")),
+            patch("modules.sns.reel_editor._locate_strike_impact_point", return_value={"impact_x": 0.5, "impact_y": 0.4, "zoom_x": 0.5, "zoom_y": 0.4, "pair_dx": 0.14}),
+            patch("cv2.VideoCapture") as mock_cap2,
+            patch("cv2.imencode", return_value=(True, type("B", (), {"tobytes": lambda self: b"jpg"})())),
+            patch("config.config.Config.call_openai_chat_rest", side_effect=[sheet_single, empty_micro]),
+        ):
+            import numpy as _np2
+            inst2 = mock_cap2.return_value
+            inst2.isOpened.return_value = True
+            inst2.get.side_effect = lambda prop: 30.0 if prop == 5 else (1920.0 if prop == 3 else 1080.0)
+            inst2.read.return_value = (True, _np2.zeros((1080, 1920, 3), dtype=_np2.uint8))
+            ver_fb = _refine_and_verify_match_highlights(
+                vid_p, raw_highlights=[], total_dur=84.0, focus_athlete="red",
+                use_ai=True, use_vision=True, athlete_name="이서율",
+            )
+        act_fb = [v for v in ver_fb if not v.get("is_ceremony")]
+        self.assertEqual(len(act_fb), 1)
+        self.assertEqual(act_fb[0]["primary_strike_type"], "score_2pt")
+        self.assertNotIn("상단", act_fb[0]["caption_hint_ko"])
+        self.assertNotIn("헤드기어", act_fb[0]["caption_hint_ko"])
+        self.assertNotIn("확인 불가", act_fb[0]["caption_hint_ko"])
+
+        # 2) Storyboard with 3 +2pt replays (throw + head_kick + head_kick) uses deeper slow-mo for head_kick and natural captions
+        cuts_3 = [
+            {
+                "media_path": vid_p, "media_type": "video",
+                "start_sec": 26.8, "end_sec": 29.8, "duration": 3.0,
+                "score": 1.0, "impact_score": 10, "video_duration": 84.0,
+                "points": 2, "sb_confirmed_hero_pts": 2, "max_single_strike_pts": 2,
+                "primary_strike_type": "throw_score", "action_tag": "throw_score",
+                "impact_sec": 27.9, "needs_replay": True, "is_climax": False, "is_ceremony": False,
+                "caption_hint_ko": "홍 이서율 완벽한 넘기기!", "caption_verified": True, "scorer": "red",
+            },
+            {
+                "media_path": vid_p, "media_type": "video",
+                "start_sec": 43.2, "end_sec": 46.2, "duration": 3.0,
+                "score": 1.0, "impact_score": 10, "video_duration": 84.0,
+                "points": 2, "sb_confirmed_hero_pts": 2, "max_single_strike_pts": 2,
+                "primary_strike_type": "head_kick", "action_tag": "head_kick",
+                "impact_sec": 44.9, "needs_replay": True, "is_climax": True, "is_ceremony": False,
+                "caption_hint_ko": "홍 이서율 상단 차기 적중!", "caption_verified": True, "scorer": "red",
+            },
+            {
+                "media_path": vid_p, "media_type": "video",
+                "start_sec": 64.6, "end_sec": 67.6, "duration": 3.0,
+                "score": 1.0, "impact_score": 10, "video_duration": 84.0,
+                "points": 2, "sb_confirmed_hero_pts": 2, "max_single_strike_pts": 2,
+                "primary_strike_type": "head_kick", "action_tag": "head_kick",
+                "impact_sec": 66.1, "needs_replay": True, "is_climax": False, "is_ceremony": False,
+                "caption_hint_ko": "앉아 뒤돌아 차기 +2점", "caption_verified": True, "scorer": "red",
+            },
+            {
+                "media_path": vid_p, "media_type": "video",
+                "start_sec": 73.8, "end_sec": 76.8, "duration": 3.0,
+                "score": 0.85, "impact_score": 8, "video_duration": 84.0,
+                "points": 0, "is_climax": False, "is_ceremony": True, "hero_won": True,
+                "caption_hint_ko": "예의로 마무리! 홍 이서율 완승", "caption_verified": True, "scorer": "red",
+            },
+        ]
+        with (
+            patch("modules.sns.reel_editor.direct_reel_video_with_gemini", return_value={"event_category": "sparring_competition", "preset": "action_match", "highlights": [{"start_sec": 26.8, "end_sec": 29.8, "impact_score": 10}], "scene_summary": "홍 이서율", "finish_time": None}),
+            patch("modules.sns.reel_editor._refine_and_verify_match_highlights", return_value=cuts_3),
+            patch("modules.sns.reel_editor.probe_media", return_value={"duration": 84.0, "is_portrait": False, "width": 1920, "height": 1080, "has_audio": False}),
+            patch("modules.sns.reel_editor._analyze_reel_copy_with_vision", return_value={"preset": "action_match", "hook_text": "홍 이서율", "scene_captions": ["", "", "", ""], "ending_text": "완승", "title": "홍 이서율", "caption": "본문", "hashtags": ["합기도", "대련", "라이온합기도", "무도"]}),
+            patch("modules.sns.reel_editor.compute_dynamic_athlete_track", return_value={"track_points": [[0.0, 0.50, 0.54], [2.0, 0.52, 0.54]], "focus_x": 0.51, "focus_y": 0.54}),
+        ):
+            sb = build_field_reel_storyboard(
+                [vid_p], memo="홍(이서율) 하이라이트", preset="action_match",
+                target_duration_sec=28.0, use_ai=True, use_vision=True,
+                include_finish_snapshot=False, focus_athlete="red",
+                show_score_popups=False, enable_impact_zoom=False,
+            )
+        rev_scenes = [s for s in sb.scenes if s.reverse]
+        slow_scenes = [s for s in sb.scenes if (not s.reverse) and float(s.speed_factor or 1.0) < 0.85]
+        self.assertEqual(len(rev_scenes), 3)
+        self.assertEqual(len(slow_scenes), 3)
+        # First slow-mo is throw_score (0.48..0.65); 2nd & 3rd are head_kick (0.36..0.46)
+        self.assertGreaterEqual(slow_scenes[0].speed_factor, 0.48)
+        self.assertLessEqual(slow_scenes[0].speed_factor, 0.65)
+        for hk_sl in slow_scenes[1:]:
+            self.assertGreaterEqual(hk_sl.speed_factor, 0.36)
+            self.assertLessEqual(hk_sl.speed_factor, 0.46)
+        # All replay captions use natural '다시보기' and ZERO mechanical editing jargon
+        for rep_sc in rev_scenes + slow_scenes:
+            self.assertIn("다시보기", rep_sc.caption)
+            for banned in ("되돌리기", "되감기", "슬로우"):
+                self.assertNotIn(banned, rep_sc.caption)
+        eff_dur = sum(float(s.duration or 0.0) for s in sb.scenes) - float(sb.render.transition_sec) * max(0, len(sb.scenes) - 1)
+        self.assertGreaterEqual(eff_dur, 20.0)
+        self.assertLess(eff_dur, 30.0)
+
+        # 3) crouch_spin_kick replay caption + pink-mat exclusion & crimson red protector lock
+        from modules.sns.reel_editor import _detect_athletes_in_frame_detailed
+        import cv2 as _cv2
+        import numpy as _np3
+        cuts_csk = [
+            {
+                "media_path": vid_p, "media_type": "video",
+                "start_sec": 64.4, "end_sec": 67.8, "duration": 3.4,
+                "score": 1.0, "impact_score": 10, "video_duration": 84.0,
+                "points": 2, "sb_confirmed_hero_pts": 2, "max_single_strike_pts": 2,
+                "primary_strike_type": "crouch_spin_kick", "action_tag": "crouch_spin_kick",
+                "impact_sec": 66.2, "needs_replay": True, "is_climax": True, "is_ceremony": False,
+                "caption_hint_ko": "홍 이서율 앉아 뒤돌려차기!", "caption_verified": True, "scorer": "red",
+            }
+        ]
+        with (
+            patch("modules.sns.reel_editor.direct_reel_video_with_gemini", return_value={"event_category": "sparring_competition", "preset": "action_match", "highlights": [{"start_sec": 64.4, "end_sec": 67.8, "impact_score": 10}], "scene_summary": "홍 이서율", "finish_time": None}),
+            patch("modules.sns.reel_editor._refine_and_verify_match_highlights", return_value=cuts_csk),
+            patch("modules.sns.reel_editor.probe_media", return_value={"duration": 84.0, "is_portrait": False, "width": 1920, "height": 1080, "has_audio": False}),
+            patch("modules.sns.reel_editor._analyze_reel_copy_with_vision", return_value={"preset": "action_match", "hook_text": "홍 이서율", "scene_captions": [""], "ending_text": "완승", "title": "홍 이서율", "caption": "본문", "hashtags": ["합기도", "대련", "라이온합기도", "무도"]}),
+            patch("modules.sns.reel_editor.compute_dynamic_athlete_track", return_value={"track_points": [[0.0, 0.50, 0.54], [2.0, 0.52, 0.54]], "focus_x": 0.51, "focus_y": 0.54}),
+        ):
+            sb_csk = build_field_reel_storyboard(
+                [vid_p], memo="홍(이서율) 하이라이트", preset="action_match",
+                target_duration_sec=28.0, use_ai=True, use_vision=True,
+                include_finish_snapshot=False, focus_athlete="red",
+                show_score_popups=False, enable_impact_zoom=False,
+            )
+        csk_slows = [s for s in sb_csk.scenes if (not s.reverse) and float(s.speed_factor or 1.0) < 0.85]
+        self.assertEqual(len(csk_slows), 1)
+        self.assertEqual(csk_slows[0].caption, "*앉아 뒤돌려차기 +2점* 다시보기")
+
+        # Synthetic 1920x1080 frame: bright salmon-pink mat block at x=0.58 vs crimson red fighter at x=0.43
+        fr = _np3.full((1080, 1920, 3), (200, 140, 40), dtype=_np3.uint8)
+        pink_bgr = tuple(int(c) for c in _cv2.cvtColor(_np3.uint8([[[170, 145, 235]]]), _cv2.COLOR_HSV2BGR)[0, 0])
+        red_bgr = tuple(int(c) for c in _cv2.cvtColor(_np3.uint8([[[175, 210, 180]]]), _cv2.COLOR_HSV2BGR)[0, 0])
+        _cv2.rectangle(fr, (int(1920 * 0.48), int(1080 * 0.52)), (int(1920 * 0.72), int(1080 * 0.68)), pink_bgr, -1)
+        # White dobok + crimson protector at x=0.43
+        _cv2.rectangle(fr, (int(1920 * 0.41), int(1080 * 0.38)), (int(1920 * 0.45), int(1080 * 0.60)), (240, 240, 240), -1)
+        _cv2.rectangle(fr, (int(1920 * 0.412), int(1080 * 0.39)), (int(1920 * 0.448), int(1080 * 0.48)), red_bgr, -1)
+        det = _detect_athletes_in_frame_detailed(fr)
+        self.assertIsNotNone(det.get("red"))
+        self.assertAlmostEqual(float(det["red"]["cx"]), 0.43, delta=0.04)
 
 
 if __name__ == "__main__":
