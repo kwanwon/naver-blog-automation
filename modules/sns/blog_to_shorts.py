@@ -735,6 +735,7 @@ def plan_blog_to_shorts(
     include_motion_clips: Optional[bool] = None,
     include_reaction_stickers: Optional[bool] = None,
     include_stock_videos: Optional[bool] = None,
+    speech_rate: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Convert an informative blog post + matching dojo photos into 1..max_parts ~40s Shorts storyboards."""
     eff_target = (
@@ -742,6 +743,23 @@ def plan_blog_to_shorts(
         if (target_duration_sec is not None and float(target_duration_sec) > 0.0)
         else 40.0
     )
+    from modules.sns.models import (
+        DEFAULT_SPEECH_RATE,
+        MAX_SPEECH_RATE,
+        MIN_SPEECH_RATE,
+        speech_rate_to_speed_preset,
+    )
+
+    if speech_rate is not None and float(speech_rate) > 0.0:
+        eff_speech_rate = round(max(MIN_SPEECH_RATE, min(MAX_SPEECH_RATE, float(speech_rate))), 2)
+    else:
+        try:
+            from modules.sns.two_track_automator import get_shorts_speech_rate
+
+            eff_speech_rate = float(get_shorts_speech_rate())
+        except Exception:
+            eff_speech_rate = DEFAULT_SPEECH_RATE
+    eff_speed_preset = speech_rate_to_speed_preset(eff_speech_rate)
     rec_parts, reason = estimate_blog_parts(title, body, target_duration_sec=eff_target)
     n_parts = max(1, min(int(max_parts or 2), rec_parts))
     scenes_per_part = 6
@@ -1069,6 +1087,8 @@ def plan_blog_to_shorts(
                 show_progress_bar=False,
                 sync_narration_subtitles=True,
                 target_duration_sec=round(eff_target, 1),
+                speech_speed=eff_speed_preset,
+                speech_rate=eff_speech_rate,
             ),
         )
         if "#shorts" not in sb.title.lower():
@@ -1079,8 +1099,9 @@ def plan_blog_to_shorts(
                 compress_storyboard_to_target_duration(
                     sb,
                     target_sec=eff_target,
-                    speech_speed="normal",
+                    speech_speed=sb.render.speech_speed,
                     use_ai=True,
+                    speech_rate=eff_speech_rate,
                 )
         if sb.scenes and n_parts > 1 and part_num < n_parts:
             sb.scenes[-1].narration = ensure_ending_continuity(

@@ -35,7 +35,14 @@ from modules.sns.media_utils import (
     detect_media_type,
     pick_files_cross_platform,
 )
-from modules.sns.models import SceneItem, ShortsStoryboard
+from modules.sns.models import (
+    DEFAULT_SPEECH_RATE,
+    SPEECH_RATE_OPTIONS,
+    SceneItem,
+    ShortsStoryboard,
+    format_speech_rate_key,
+    speech_rate_to_speed_preset,
+)
 from modules.sns.privacy_blur import (
     get_original_photo_path,
     is_visual_card_path,
@@ -62,7 +69,8 @@ from modules.sns.storage_cleanup import (
     remove_managed_output_artifacts,
 )
 from modules.sns.token_store import get_connection_status
-from modules.sns.tts_narrator import VOICE_PROFILES
+from modules.sns.tts_narrator import VOICE_PROFILES, resolve_effective_speech_rate
+from modules.sns.two_track_automator import get_shorts_speech_rate
 from modules.sns.youtube_uploader import upload_youtube_short
 from utils.path_utils import get_app_data_dir
 
@@ -1049,17 +1057,27 @@ def build_shorts_editor_view(
             ft.dropdown.Option("55", "📺 55초 (설명형)"),
         ],
     )
+    def _parse_speed_dd_rate(raw_val: Any) -> float:
+        text = str(raw_val or "").strip().lower()
+        if text == "fast":
+            return 1.3
+        if text == "slow":
+            return 1.05
+        if text == "normal" or not text:
+            return float(get_shorts_speech_rate() or DEFAULT_SPEECH_RATE)
+        try:
+            parsed = float(text)
+            return parsed if parsed > 0.0 else DEFAULT_SPEECH_RATE
+        except (TypeError, ValueError):
+            return DEFAULT_SPEECH_RATE
+
     speed_dd = ft.Dropdown(
         label="말속도",
-        value="normal",
-        width=170,
+        value=format_speech_rate_key(get_shorts_speech_rate()),
+        width=190,
         dense=True,
         text_size=12,
-        options=[
-            ft.dropdown.Option("normal", "🗣️ 보통 속도"),
-            ft.dropdown.Option("fast", "⚡ 빠르게 (+10%)"),
-            ft.dropdown.Option("slow", "🐢 차분하게 (-8%)"),
-        ],
+        options=[ft.dropdown.Option(k, lbl) for k, lbl in SPEECH_RATE_OPTIONS],
     )
     btn_compress = ft.ElevatedButton(
         text="✨ 목표 길이에 맞춰 AI 대본 다시 쓰기",
@@ -1193,7 +1211,9 @@ def build_shorts_editor_view(
                 sb.render.target_duration_sec = float(target_dur_dd.value or 0.0)
             except Exception:
                 sb.render.target_duration_sec = 0.0
-            sb.render.speech_speed = str(speed_dd.value or "normal")
+            sr_val = _parse_speed_dd_rate(speed_dd.value)
+            sb.render.speech_rate = sr_val
+            sb.render.speech_speed = speech_rate_to_speed_preset(sr_val)
             sb.render.dynamic_cut_split = bool(dynamic_cut_sw.value)
         else:
             sb.ending_cta = (cta_field.value or "").strip()
@@ -1208,7 +1228,9 @@ def build_shorts_editor_view(
                 sb.render.target_duration_sec = float(target_dur_dd.value or 0.0)
             except Exception:
                 sb.render.target_duration_sec = 0.0
-            sb.render.speech_speed = str(speed_dd.value or "normal")
+            sr_val = _parse_speed_dd_rate(speed_dd.value)
+            sb.render.speech_rate = sr_val
+            sb.render.speech_speed = speech_rate_to_speed_preset(sr_val)
             sb.render.dynamic_cut_split = bool(dynamic_cut_sw.value)
         return sb
 
@@ -1246,8 +1268,12 @@ def build_shorts_editor_view(
             script_preview_text.value = "\n".join(lines)
             return
         est_chars, est_sec = estimate_storyboard_duration(sb)
+        eff_rate_prev = resolve_effective_speech_rate(
+            getattr(sb.render, "speech_speed", "normal"),
+            getattr(sb.render, "speech_rate", 0.0),
+        )
         target_part = f" (목표 {int(sb.render.target_duration_sec)}초)" if sb.render.target_duration_sec > 0 else ""
-        lines = [f"[총 {len(ordered)}컷 · {est_chars}자 · 예상 약 {est_sec:.1f}초{target_part}]"]
+        lines = [f"[총 {len(ordered)}컷 · {est_chars}자 · {format_speech_rate_key(eff_rate_prev)}배속 · 예상 약 {est_sec:.1f}초{target_part}]"]
         for i, sc in enumerate(ordered, start=1):
             narr = str(sc.narration or "").strip() or "(대본 없음)"
             cap = str(sc.caption or "").strip()
@@ -1984,8 +2010,14 @@ def build_shorts_editor_view(
             if t_key not in {str(o.key) for o in (target_dur_dd.options or [])}:
                 target_dur_dd.options.append(ft.dropdown.Option(t_key, f"🎯 {t_key}초 (사용자 지정)"))
             target_dur_dd.value = t_key
-            sp_val = str(getattr(sb.render, "speech_speed", "normal") or "normal")
-            speed_dd.value = sp_val if sp_val in ("slow", "normal", "fast") else "normal"
+            eff_rate_ui = resolve_effective_speech_rate(
+                str(getattr(sb.render, "speech_speed", "normal") or "normal"),
+                float(getattr(sb.render, "speech_rate", 0.0) or 0.0),
+            )
+            sr_key_ui = format_speech_rate_key(eff_rate_ui)
+            if sr_key_ui not in {str(o.key) for o in (speed_dd.options or [])}:
+                speed_dd.options.append(ft.dropdown.Option(sr_key_ui, f"🗣️ {sr_key_ui}배"))
+            speed_dd.value = sr_key_ui
             dynamic_cut_sw.value = bool(getattr(sb.render, "dynamic_cut_split", True))
 
             if mode == "reel":
@@ -2230,7 +2262,8 @@ def build_shorts_editor_view(
             raw_t = 40.0
             target_dur_dd.value = "40"
             sb.render.target_duration_sec = 40.0
-        sp_val = str(speed_dd.value or "normal")
+        sr_val = _parse_speed_dd_rate(speed_dd.value)
+        sp_val = speech_rate_to_speed_preset(sr_val)
 
         target_item = _current_item()
         target_idx = state["active_idx"]
@@ -2250,6 +2283,7 @@ def build_shorts_editor_view(
                     target_sec=raw_t,
                     speech_speed=sp_val,
                     use_ai=True,
+                    speech_rate=sr_val,
                 )
                 if save_as_new_if_missing and not target_item.get("draft_id") and not is_news_editor_item(target_item, sb):
                     saved_entry = enqueue_shorts_draft(
@@ -2731,9 +2765,14 @@ def build_shorts_editor_view(
     def _on_pacing_option_change(_e=None) -> None:
         if state.get("loading_ui"):
             return
-        _sync_fields_to_sb()
+        sb = _sync_fields_to_sb()
         _current_item()["dirty_since_render"] = True
         _refresh_script_preview()
+        if _e is not None and getattr(_e, "control", None) is speed_dd and sb.scenes:
+            _, est_sec = estimate_storyboard_duration(sb)
+            sr_key = format_speech_rate_key(float(sb.render.speech_rate or DEFAULT_SPEECH_RATE))
+            status_text.value = f"🗣️ 말속도 {sr_key}배 적용 (예상 약 {est_sec:.1f}초 · 다시 렌더링 시 반영)"
+            status_text.color = ft.Colors.TEAL_800
         _safe_page_update(page)
 
     def _on_target_dur_change(_e=None) -> None:

@@ -56,7 +56,14 @@ from modules.sns.media_utils import (
     pick_folder_cross_platform,
 )
 from modules.sns.meta_uploader import connect_meta_account
-from modules.sns.models import SceneItem, ShortsStoryboard
+from modules.sns.models import (
+    DEFAULT_SPEECH_RATE,
+    SPEECH_RATE_OPTIONS,
+    SceneItem,
+    ShortsStoryboard,
+    format_speech_rate_key,
+    speech_rate_to_speed_preset,
+)
 from modules.sns.news_researcher import (
     PRESET_NEWS_QUERIES,
     anonymize_storyboard,
@@ -128,12 +135,14 @@ from modules.sns.two_track_automator import (
     get_auto_shorts_target_duration,
     get_band_digest_settings,
     get_band_shorts_target_duration,
+    get_shorts_speech_rate,
     get_stock_media_settings,
     get_studio_ui_defaults,
     load_sns_automation_settings,
     save_auto_shorts_target_duration,
     save_band_digest_settings,
     save_band_shorts_target_duration,
+    save_shorts_speech_rate,
     save_stock_media_settings,
     save_studio_ui_defaults,
     update_sns_automation_settings,
@@ -661,6 +670,38 @@ def build_shorts_studio_tab(
         text_size=13,
         on_change=_on_studio_default_change,
     )
+    _speech_rate_sync_targets: List[ft.Dropdown] = []
+
+    def _on_speech_rate_change(e=None) -> None:
+        raw_val = getattr(getattr(e, "control", None), "value", None)
+        try:
+            chosen_rate = float(raw_val or get_shorts_speech_rate() or DEFAULT_SPEECH_RATE)
+        except (TypeError, ValueError):
+            chosen_rate = DEFAULT_SPEECH_RATE
+        saved_rate = save_shorts_speech_rate(chosen_rate)
+        saved_key = format_speech_rate_key(saved_rate)
+        for dd in _speech_rate_sync_targets:
+            dd.value = saved_key
+        cur_sb: Optional[ShortsStoryboard] = state.get("storyboard")
+        if cur_sb is not None:
+            cur_sb.render.speech_rate = saved_rate
+            cur_sb.render.speech_speed = speech_rate_to_speed_preset(saved_rate)
+        _safe_update()
+        _notify(
+            f"🗣️ AI 성우 말속도: {saved_rate:g}배로 저장 완료 (앞으로 자동·수동 숏츠 기본 적용)",
+            ft.Colors.TEAL_700,
+        )
+
+    _init_speech_rate_key = format_speech_rate_key(get_shorts_speech_rate())
+    speech_rate_dd = ft.Dropdown(
+        label="성우 말속도",
+        value=_init_speech_rate_key,
+        width=190,
+        options=[ft.dropdown.Option(k, lbl) for k, lbl in SPEECH_RATE_OPTIONS],
+        text_size=13,
+        on_change=_on_speech_rate_change,
+    )
+    _speech_rate_sync_targets.append(speech_rate_dd)
     anonymize_checkbox = ft.Checkbox(
         label="🛡️ 실명 익명화 보호 모드 (뉴스·제보 영상 시 학생·제보자·실명 자동 비공개 · 법적 안전)",
         value=True,
@@ -890,6 +931,14 @@ def build_shorts_studio_tab(
         options=[ft.dropdown.Option(k, lbl) for k, lbl in _VOICE_OPTIONS],
         text_size=12,
     )
+    news_speech_rate_dd = ft.Dropdown(
+        label="뉴스 말속도",
+        value=_init_speech_rate_key,
+        width=185,
+        dense=True,
+        options=[ft.dropdown.Option(k, lbl) for k, lbl in SPEECH_RATE_OPTIONS],
+        text_size=12,
+    )
     news_media_summary_txt = ft.Text(
         "선택된 뉴스 자료가 없습니다. [🔍 합기도 뉴스 자동 검색] 또는 [📂 사건·자료 폴더 분석]을 눌러주세요.",
         size=12,
@@ -1039,6 +1088,12 @@ def build_shorts_studio_tab(
             return None
         nsb.theme = "news"
         nsb.voice_style = str(news_voice_dd.value or news_default_voice)
+        try:
+            n_sr = float(news_speech_rate_dd.value or DEFAULT_SPEECH_RATE)
+        except (TypeError, ValueError):
+            n_sr = DEFAULT_SPEECH_RATE
+        nsb.render.speech_rate = n_sr
+        nsb.render.speech_speed = speech_rate_to_speed_preset(n_sr)
         nsb.series_name = (news_series_field.value or "").strip()
         if (news_hook_field.value or "").strip():
             nsb.hook_text = (news_hook_field.value or "").strip()
@@ -1105,6 +1160,11 @@ def build_shorts_studio_tab(
             state["news_active_series_idx"] = idx
             state["news_storyboard"] = sbs[idx]
             news_series_field.value = sbs[idx].series_name
+            cur_n_sr = float(getattr(sbs[idx].render, "speech_rate", 0.0) or 0.0)
+            if cur_n_sr > 0.0:
+                sr_k = format_speech_rate_key(cur_n_sr)
+                if sr_k in {str(o.key) for o in (news_speech_rate_dd.options or [])}:
+                    news_speech_rate_dd.value = sr_k
             _sync_news_episode_output_state(idx)
             _refresh_news_preview()
 
@@ -1696,6 +1756,7 @@ def build_shorts_studio_tab(
                         use_ai=True,
                         allow_ai_illustration=bool(cb_ai_illust.value),
                         target_duration_sec=float(get_auto_shorts_target_duration() or 40),
+                        speech_rate=float(speech_rate_dd.value or DEFAULT_SPEECH_RATE),
                     )
                     sbs = list(res.get("storyboards") or [])
                     if not sbs:
@@ -1925,6 +1986,12 @@ def build_shorts_studio_tab(
             return None
         sb.theme = str(theme_dropdown.value or sb.theme)
         sb.voice_style = str(voice_dropdown.value or sb.voice_style)
+        try:
+            sr_val = float(speech_rate_dd.value or DEFAULT_SPEECH_RATE)
+        except (TypeError, ValueError):
+            sr_val = DEFAULT_SPEECH_RATE
+        sb.render.speech_rate = sr_val
+        sb.render.speech_speed = speech_rate_to_speed_preset(sr_val)
         sb.series_name = (series_field.value or "").strip()
         sb.hook_text = (hook_field.value or "").strip()
         sb.title = (title_field.value or "").strip()
@@ -2237,6 +2304,7 @@ def build_shorts_studio_tab(
                     theme=str(theme_dropdown.value or "action"),
                     voice_style=str(voice_dropdown.value or default_voice),
                     series_name=(series_field.value or "").strip(),
+                    speech_rate=float(speech_rate_dd.value or DEFAULT_SPEECH_RATE),
                 )
                 state["storyboard"] = sb
                 if not paths and sb.scenes:
@@ -2372,6 +2440,7 @@ def build_shorts_studio_tab(
                     anonymize=bool(anonymize_checkbox.value),
                     voice_style=str(news_voice_dd.value or news_default_voice),
                     run_fact_check=True,
+                    speech_rate=float(news_speech_rate_dd.value or DEFAULT_SPEECH_RATE),
                 )
                 sbs: List[ShortsStoryboard] = list(plan.get("storyboards") or [])
                 if not sbs:
@@ -2465,6 +2534,7 @@ def build_shorts_studio_tab(
                     theme="news",
                     voice_style=str(news_voice_dd.value or news_default_voice),
                     series_name=(news_series_field.value or "").strip() or "합기도 뉴스",
+                    speech_rate=float(news_speech_rate_dd.value or DEFAULT_SPEECH_RATE),
                 )
                 if anonymize_checkbox.value:
                     anonymize_storyboard(sb)
@@ -3314,6 +3384,17 @@ def build_shorts_studio_tab(
         on_change=_on_blog_auto_dur_change,
     )
     _blog_auto_dur_sync_targets.append(auto_dur_dd)
+
+    auto_speech_rate_dd = ft.Dropdown(
+        label="성우 말속도 (기본 1.2배)",
+        width=195,
+        dense=True,
+        text_size=12,
+        value=_init_speech_rate_key,
+        options=[ft.dropdown.Option(k, lbl) for k, lbl in SPEECH_RATE_OPTIONS],
+        on_change=_on_speech_rate_change,
+    )
+    _speech_rate_sync_targets.append(auto_speech_rate_dd)
 
     pub_sched_cfg = get_auto_publish_settings()
     queue_pacing_summary_txt = ft.Text("", size=12, color=ft.Colors.BLUE_GREY_700)
@@ -5402,7 +5483,7 @@ def build_shorts_studio_tab(
                         ft.Row(
                             spacing=10,
                             wrap=True,
-                            controls=[theme_dropdown, pace_dropdown, blog_auto_dur_dd, voice_dropdown, series_field, ep_badge_text],
+                            controls=[theme_dropdown, pace_dropdown, blog_auto_dur_dd, voice_dropdown, speech_rate_dd, series_field, ep_badge_text],
                         ),
                         ft.Row(
                             spacing=8,
@@ -5597,7 +5678,7 @@ def build_shorts_studio_tab(
                         ft.Row(
                             spacing=8,
                             wrap=True,
-                            controls=[news_series_field, news_voice_dd, news_bgm_dd],
+                            controls=[news_series_field, news_voice_dd, news_speech_rate_dd, news_bgm_dd],
                         ),
                         news_memo_field,
                         anonymize_checkbox,
@@ -5795,6 +5876,7 @@ def build_shorts_studio_tab(
                             controls=[
                                 ft.Text("📝 블로그 자동 숏츠", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.INDIGO_900),
                                 auto_dur_dd,
+                                auto_speech_rate_dd,
                                 ft.Text("(도장 AI 숏츠 탭과 연동 · 30초 설정 시 AI가 핵심만 함축)", size=11, color=ft.Colors.BLUE_GREY_600),
                             ],
                         ),

@@ -9956,6 +9956,193 @@ class TestShortsEngine(unittest.TestCase):
         self.assertIsNotNone(det.get("red"))
         self.assertAlmostEqual(float(det["red"]["cx"]), 0.43, delta=0.04)
 
+    def test_shorts_speech_rate_default_1_2x_persistence_and_ui(self) -> None:
+        import math
+        import struct
+        import wave
+        from unittest.mock import MagicMock, patch
+
+        from modules.sns.blog_to_shorts import enqueue_shorts_draft, load_draft_queue, plan_blog_to_shorts
+        from modules.sns.models import (
+            DEFAULT_SPEECH_RATE,
+            RenderConfig,
+            SceneItem,
+            ShortsStoryboard,
+            VALID_SPEECH_SPEEDS,
+            format_speech_rate_key,
+            speech_rate_to_speed_preset,
+        )
+        from modules.sns.news_researcher import plan_case_storyline
+        from modules.sns.shorts_editor_window import build_shorts_editor_view
+        from modules.sns.shorts_pipeline import (
+            build_storyboard,
+            compress_storyboard_to_target_duration,
+            estimate_storyboard_duration,
+        )
+        from modules.sns.tts_narrator import (
+            VOICE_PROFILES,
+            _adjust_edge_rate_by_multiplier,
+            _synthesize_with_profile,
+            _trim_and_normalize_voice,
+            probe_audio_duration,
+            resolve_effective_speech_rate,
+        )
+        from modules.sns.two_track_automator import (
+            build_daily_band_digest_draft,
+            get_auto_shorts_target_duration,
+            get_shorts_speech_rate,
+            on_informative_blog_published,
+            record_band_field_media,
+            save_auto_shorts_target_duration,
+            save_shorts_speech_rate,
+        )
+
+        # 1) RenderConfig speech_rate bounds & legacy VALID_SPEECH_SPEEDS intact
+        self.assertEqual(VALID_SPEECH_SPEEDS, ("slow", "normal", "fast"))
+        self.assertEqual(DEFAULT_SPEECH_RATE, 1.2)
+        self.assertEqual(RenderConfig().speech_rate, 0.0)
+        self.assertEqual(RenderConfig.from_dict({"speech_rate": 1.35}).speech_rate, 1.35)
+        self.assertEqual(RenderConfig.from_dict({"speech_rate": 2.9}).speech_rate, 1.5)
+        self.assertEqual(RenderConfig.from_dict({"speech_rate": 0.4}).speech_rate, 0.85)
+        self.assertEqual(format_speech_rate_key(1.0), "1.0")
+        self.assertEqual(format_speech_rate_key(1.2), "1.2")
+        self.assertEqual(format_speech_rate_key(0.95), "0.95")
+        self.assertEqual(speech_rate_to_speed_preset(1.0), "slow")
+        self.assertEqual(speech_rate_to_speed_preset(1.2), "normal")
+        self.assertEqual(speech_rate_to_speed_preset(1.3), "fast")
+
+        # 2) Settings persistence (default 1.2x, non-clobbering)
+        s_path = os.path.join(self.tmp_dir, "sr_settings.json")
+        save_auto_shorts_target_duration(30, settings_path=s_path)
+        self.assertEqual(get_shorts_speech_rate(settings_path=s_path), 1.2)
+        self.assertEqual(save_shorts_speech_rate(1.3, settings_path=s_path), 1.3)
+        self.assertEqual(get_shorts_speech_rate(settings_path=s_path), 1.3)
+        self.assertEqual(get_auto_shorts_target_duration(settings_path=s_path), 30)
+
+        # 3) VOICE_PROFILES Gemini defaults at 1.20x & effective rate resolution
+        for gk in ("gemini_bright_f", "gemini_news", "gemini_story"):
+            self.assertEqual(VOICE_PROFILES[gk]["tempo"], 1.20)
+        self.assertEqual(resolve_effective_speech_rate("normal", 0.0, default_rate=1.2), 1.2)
+        self.assertEqual(resolve_effective_speech_rate("fast", 0.0, default_rate=1.2), 1.3)
+        self.assertEqual(resolve_effective_speech_rate("slow", 0.0, default_rate=1.2), 1.05)
+        self.assertEqual(resolve_effective_speech_rate("normal", 1.4, default_rate=1.2), 1.4)
+        self.assertEqual(_adjust_edge_rate_by_multiplier("+26%", 1.2), "+26%")
+        self.assertEqual(_adjust_edge_rate_by_multiplier("+26%", 1.3), "+36%")
+        self.assertEqual(_adjust_edge_rate_by_multiplier("+26%", 1.0), "+6%")
+
+        raw_dummy = os.path.join(self.tmp_dir, "gem_raw.mp3")
+        with (
+            patch("modules.sns.tts_narrator._gemini_tts_save"),
+            patch("modules.sns.two_track_automator.get_shorts_speech_rate", return_value=1.2),
+        ):
+            self.assertEqual(_synthesize_with_profile("테스트", raw_dummy, VOICE_PROFILES["gemini_bright_f"], 10.0), 1.2)
+            self.assertEqual(_synthesize_with_profile("테스트", raw_dummy, VOICE_PROFILES["gemini_bright_f"], 10.0, speech_rate=1.4), 1.4)
+            self.assertEqual(_synthesize_with_profile("테스트", raw_dummy, VOICE_PROFILES["gemini_bright_f"], 10.0, speech_rate=1.0), 1.0)
+
+        # 4) Real FFmpeg tempo shortening check (1.0x > 1.2x > 1.4x)
+        sr = 16000
+        src_wav = os.path.join(self.tmp_dir, "tempo_cmp.wav")
+        n_samp = int(sr * 2.4)
+        with wave.open(src_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(struct.pack(f"<{n_samp}h", *[int(8000 * math.sin(2 * math.pi * 300 * k / sr)) for k in range(n_samp)]))
+        durs: dict[float, float] = {}
+        for t_val in (1.0, 1.2, 1.4):
+            out_m = os.path.join(self.tmp_dir, f"tempo_{t_val}.mp3")
+            _trim_and_normalize_voice(src_wav, out_m, tempo=t_val)
+            durs[t_val] = probe_audio_duration(out_m)
+        self.assertGreater(durs[1.0], durs[1.2] + 0.25)
+        self.assertGreater(durs[1.2], durs[1.4] + 0.15)
+
+        # 5) Duration estimate & compression reflect speech_rate
+        img = _create_synthetic_image(os.path.join(self.tmp_dir, "sr_img.jpg"), (720, 960), (40, 80, 120))
+        nar_sample = "오늘 도장에서 배운 바른 자세와 안전 낙법 핵심을 빠르게 정리해 드립니다."
+        sb_10 = ShortsStoryboard(
+            scenes=[SceneItem(media_path=img, caption="테스트", narration=nar_sample, order=0)],
+            render=RenderConfig(speech_rate=1.0, speech_speed="slow"),
+        )
+        sb_14 = ShortsStoryboard(
+            scenes=[SceneItem(media_path=img, caption="테스트", narration=nar_sample, order=0)],
+            render=RenderConfig(speech_rate=1.4, speech_speed="fast"),
+        )
+        _, est_10 = estimate_storyboard_duration(sb_10)
+        _, est_14 = estimate_storyboard_duration(sb_14)
+        self.assertGreater(est_10, est_14)
+        compress_storyboard_to_target_duration(sb_10, target_sec=30.0, speech_rate=1.3, use_ai=False)
+        self.assertEqual(sb_10.render.speech_rate, 1.3)
+        self.assertEqual(sb_10.render.speech_speed, "fast")
+
+        # 6) Pipelines propagate configured/explicit speech_rate
+        with patch("modules.sns.two_track_automator.get_shorts_speech_rate", return_value=1.2):
+            sb_auto = build_storyboard(media_paths=[img], use_ai=False, use_vision=False, bgm_path="none")
+            self.assertEqual(sb_auto.render.speech_rate, 1.2)
+            blog_res = plan_blog_to_shorts("자세 교정", "매일 5분 스트레칭을 꾸준히 하면 좋습니다.", media_paths=[img], use_ai=False)
+            self.assertEqual(blog_res["storyboards"][0].render.speech_rate, 1.2)
+            news_res = plan_case_storyline(
+                {"folder": "", "documents": [], "audio_files": [], "transcripts": [], "summary_text": "1. 규정 확인\n2. 절차 점검", "media_paths": [img]},
+                series_name="테스트뉴스",
+                target_episodes=1,
+                speech_rate=1.3,
+            )
+            self.assertEqual(news_res["storyboards"][0].render.speech_rate, 1.3)
+
+        # Blog & Band two-track automators respect persisted settings_path
+        q_path = os.path.join(self.tmp_dir, "sr_queue.json")
+        pool_path = os.path.join(self.tmp_dir, "sr_pool.json")
+        stage_dir = os.path.join(self.tmp_dir, "sr_stage")
+        blog_drafts = on_informative_blog_published(
+            title="키 성장 습관",
+            content="규칙적인 수면과 스트레칭이 중요합니다.",
+            image_paths=[img],
+            use_ai=False,
+            queue_path=q_path,
+            stage_root=stage_dir,
+            settings_path=s_path,
+        )
+        self.assertTrue(blog_drafts)
+        self.assertEqual(blog_drafts[0]["storyboard"]["render"]["speech_rate"], 1.3)
+        record_band_field_media([img], memo="밴드 수련", date_str="2026-12-24", pool_path=pool_path, stage_root=stage_dir)
+        band_draft = build_daily_band_digest_draft(
+            date_str="2026-12-24",
+            force=True,
+            use_ai=False,
+            pool_path=pool_path,
+            queue_path=q_path,
+            settings_path=s_path,
+        )
+        self.assertIsNotNone(band_draft)
+        self.assertEqual(band_draft["storyboard"]["render"]["speech_rate"], 1.3)
+
+        # 7) Editor UI speed_dd saves numeric speech_rate to draft queue
+        entry = enqueue_shorts_draft(sb_auto, source_type="studio", queue_path=q_path)
+        mock_page = MagicMock()
+        mock_page.overlay = []
+        mock_page.window = MagicMock()
+        ed_view = build_shorts_editor_view(mock_page, draft_id=entry["draft_id"], queue_path=q_path)
+        found: dict[str, object] = {}
+
+        def _walk(ctrl):
+            if getattr(ctrl, "label", None) == "말속도":
+                found["speed_dd"] = ctrl
+            if getattr(ctrl, "text", None) == "💾 초안 저장":
+                found["btn_save"] = ctrl
+            if getattr(ctrl, "content", None) is not None:
+                _walk(ctrl.content)
+            for ch in (getattr(ctrl, "controls", None) or []):
+                _walk(ch)
+
+        _walk(ed_view)
+        self.assertIn("speed_dd", found)
+        self.assertIn("btn_save", found)
+        found["speed_dd"].value = "1.3"
+        found["speed_dd"].on_change(None)
+        found["btn_save"].on_click(None)
+        saved_entry = next(d for d in load_draft_queue(queue_path=q_path) if d["draft_id"] == entry["draft_id"])
+        self.assertEqual(saved_entry["storyboard"]["render"]["speech_rate"], 1.3)
+        self.assertEqual(saved_entry["storyboard"]["render"]["speech_speed"], "fast")
+
 
 if __name__ == "__main__":
     unittest.main()

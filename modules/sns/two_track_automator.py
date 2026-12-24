@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from modules.sns.blog_to_shorts import enqueue_shorts_draft, load_draft_queue, plan_blog_to_shorts
 from modules.sns.media_utils import IMAGE_EXTS, MOTION_EXTS, VIDEO_EXTS
+from modules.sns.models import DEFAULT_SPEECH_RATE, MAX_SPEECH_RATE, MIN_SPEECH_RATE
 from modules.sns.privacy_blur import protect_media_paths_privacy
 from modules.sns.shorts_pipeline import build_storyboard
 from utils.path_utils import get_app_data_dir, get_config_dir
@@ -138,6 +139,33 @@ def save_auto_shorts_target_duration(
         settings_path=settings_path,
     )
     return clean_sec
+
+
+def get_shorts_speech_rate(settings_path: Optional[str] = None) -> float:
+    """Return configured default AI narration speech rate multiplier (default 1.2x)."""
+    data = load_sns_automation_settings(settings_path=settings_path)
+    if not data or "shorts_speech_rate" not in data:
+        return DEFAULT_SPEECH_RATE
+    try:
+        raw = float(data.get("shorts_speech_rate"))
+        if raw <= 0.0:
+            return DEFAULT_SPEECH_RATE
+        return round(max(MIN_SPEECH_RATE, min(MAX_SPEECH_RATE, raw)), 2)
+    except Exception:
+        return DEFAULT_SPEECH_RATE
+
+
+def save_shorts_speech_rate(
+    rate: float,
+    settings_path: Optional[str] = None,
+) -> float:
+    """Persist default AI narration speech rate multiplier safely without clobbering other settings."""
+    clean_rate = round(max(MIN_SPEECH_RATE, min(MAX_SPEECH_RATE, float(rate))), 2)
+    update_sns_automation_settings(
+        {"shorts_speech_rate": clean_rate},
+        settings_path=settings_path,
+    )
+    return clean_rate
 
 
 def get_band_shorts_target_duration(settings_path: Optional[str] = None) -> int:
@@ -420,6 +448,7 @@ def build_daily_band_digest_draft(
     queue_path: Optional[str] = None,
     target_duration_sec: Optional[float] = None,
     settings_path: Optional[str] = None,
+    speech_rate: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build one daily Band highlight Shorts draft from today's staged afternoon media."""
     day_key = (date_str or _today_str()).strip()
@@ -474,6 +503,11 @@ def build_daily_band_digest_draft(
             else float(get_band_shorts_target_duration(settings_path=settings_path))
         )
         eff_target_dur = raw_target_dur if raw_target_dur > 0.0 else 40.0
+        eff_speech_rate = (
+            float(speech_rate)
+            if (speech_rate is not None and float(speech_rate) > 0.0)
+            else get_shorts_speech_rate(settings_path=settings_path)
+        )
         sb = build_storyboard(
             media_paths=selected,
             memo=combined_memo,
@@ -488,6 +522,7 @@ def build_daily_band_digest_draft(
             voice_style=voice_style,
             protect_privacy=False,
             target_duration_sec=eff_target_dur,
+            speech_rate=eff_speech_rate,
         )
         sb.title = f"{day_key[5:].replace('-', '/')} 오늘의 도장 하이라이트 #Shorts"
         sb.hook_text = sb.hook_text or "오늘 도장에서 무슨 일이?"
@@ -635,6 +670,7 @@ def on_informative_blog_published(
     stage_root: Optional[str] = None,
     target_duration_sec: Optional[float] = None,
     settings_path: Optional[str] = None,
+    speech_rate: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Auto-generate 1..2 ~40s Shorts approval drafts right after an informative Naver blog post succeeds."""
     if is_field_post or is_detection_mode:
@@ -654,6 +690,11 @@ def on_informative_blog_published(
                 if target_duration_sec is not None
                 else float(get_auto_shorts_target_duration(settings_path=settings_path))
             )
+            eff_speech_rate = (
+                float(speech_rate)
+                if (speech_rate is not None and float(speech_rate) > 0.0)
+                else get_shorts_speech_rate(settings_path=settings_path)
+            )
             plan = plan_blog_to_shorts(
                 title=clean_title or "우리 아이 바른 성장 정보",
                 body=clean_body or clean_title,
@@ -663,6 +704,7 @@ def on_informative_blog_published(
                 use_ai=use_ai,
                 shared_illustration_path=shared_illustration_path,
                 target_duration_sec=eff_target_dur,
+                speech_rate=eff_speech_rate,
             )
             sbs_list = list(plan.get("storyboards") or [])
             created_rev: List[Dict[str, Any]] = []

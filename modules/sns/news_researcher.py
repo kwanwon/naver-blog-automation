@@ -696,6 +696,26 @@ def _resolve_asset_from_spec(
     return None
 
 
+def _resolve_news_speech_rate(speech_rate: Optional[float] = None) -> Tuple[float, str]:
+    from modules.sns.models import (
+        DEFAULT_SPEECH_RATE,
+        MAX_SPEECH_RATE,
+        MIN_SPEECH_RATE,
+        speech_rate_to_speed_preset,
+    )
+
+    if speech_rate is not None and float(speech_rate) > 0.0:
+        eff_rate = round(max(MIN_SPEECH_RATE, min(MAX_SPEECH_RATE, float(speech_rate))), 2)
+    else:
+        try:
+            from modules.sns.two_track_automator import get_shorts_speech_rate
+
+            eff_rate = float(get_shorts_speech_rate())
+        except Exception:
+            eff_rate = DEFAULT_SPEECH_RATE
+    return eff_rate, speech_rate_to_speed_preset(eff_rate)
+
+
 def _build_offline_storyline(
     case_info: Dict[str, Any],
     series_name: str,
@@ -704,8 +724,10 @@ def _build_offline_storyline(
     voice_style: str,
     source_note: str,
     extra_names: Optional[Sequence[str]],
+    speech_rate: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Deterministic multi-episode offline builder (used when no API key is configured or in tests)."""
+    eff_rate, eff_preset = _resolve_news_speech_rate(speech_rate)
     raw_source = str(case_info.get("summary_text") or "")
     safe_source = anonymize_text(raw_source, extra_names=extra_names) if anonymize else raw_source
     points = _split_source_points(safe_source)
@@ -842,7 +864,12 @@ def _build_offline_storyline(
             bgm_volume=0.22,
             scenes=scenes,
             outro=OutroConfig(enabled=False),
-            render=RenderConfig(transition_sec=0.16, max_total_duration=88.0),
+            render=RenderConfig(
+                transition_sec=0.16,
+                max_total_duration=88.0,
+                speech_speed=eff_preset,
+                speech_rate=eff_rate,
+            ),
         )
         if anonymize:
             anonymize_storyboard(sb, extra_names=extra_names)
@@ -1106,8 +1133,10 @@ def plan_case_storyline(
     run_fact_check: bool = True,
     max_render_cards: int = 4,
     extra_context: str = "",
+    speech_rate: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Plan an entire legal-safe investigative storyline (auto episode count + non-repeating media + Pass-2 fact audit)."""
+    eff_rate, eff_preset = _resolve_news_speech_rate(speech_rate)
     gemini_key, openai_key = _resolve_api_keys()
     if not gemini_key and not openai_key:
         return _build_offline_storyline(
@@ -1118,6 +1147,7 @@ def plan_case_storyline(
             voice_style=voice_style,
             source_note=source_note,
             extra_names=extra_names,
+            speech_rate=eff_rate,
         )
 
     raw_source = str(case_info.get("summary_text") or "")
@@ -1268,6 +1298,7 @@ def plan_case_storyline(
             voice_style=voice_style,
             source_note=source_note,
             extra_names=extra_names,
+            speech_rate=eff_rate,
         )
 
     official_event = str(parsed.get("official_event_name") or resolved_series).strip()
@@ -1439,7 +1470,12 @@ def plan_case_storyline(
             bgm_volume=0.22,
             scenes=scenes,
             outro=OutroConfig(enabled=False),
-            render=RenderConfig(transition_sec=0.16, max_total_duration=88.0),
+            render=RenderConfig(
+                transition_sec=0.16,
+                max_total_duration=88.0,
+                speech_speed=eff_preset,
+                speech_rate=eff_rate,
+            ),
         )
         if anonymize:
             anonymize_storyboard(sb, extra_names=extra_names)
@@ -1478,6 +1514,7 @@ def generate_news_series_plan(
     voice_style: str = "gemini_news",
     source_note: str = "출처: 공개 규정·제출 자료 요약",
     extra_names: Optional[Sequence[str]] = None,
+    speech_rate: Optional[float] = None,
 ) -> List[ShortsStoryboard]:
     """Generate 1~7 legal-safe investigative news Semi-Auto storyboards from source text & assets."""
     assets = list(media_assets or [])
@@ -1510,5 +1547,6 @@ def generate_news_series_plan(
         source_note=source_note,
         extra_names=extra_names,
         run_fact_check=False,
+        speech_rate=speech_rate,
     )
     return list(result.get("storyboards") or [])

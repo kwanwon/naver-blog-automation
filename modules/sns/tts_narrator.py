@@ -12,10 +12,10 @@ import shutil
 import tempfile
 import threading
 import time
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from modules.sns.media_utils import find_ffmpeg, find_ffprobe, run_subprocess_safe
-from modules.sns.models import ShortsStoryboard
+from modules.sns.models import DEFAULT_SPEECH_RATE, MAX_SPEECH_RATE, MIN_SPEECH_RATE, ShortsStoryboard
 
 VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
     "gemini_bright_f": {
@@ -23,7 +23,7 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
         "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
         "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
         "voice": "Kore",
-        "tempo": 1.08,
+        "tempo": 1.20,
         "speech_style": "bright, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, crisp conversational rhythm, never flat or robotic",
         "fallback": "female_bright",
         "label": "✨ 밝고 통통 튀는 여성 초실사 성우 (Gemini 3.8 Lite · 기본 추천 · 1분 12~24원)",
@@ -33,7 +33,7 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
         "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
         "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
         "voice": "Charon",
-        "tempo": 1.10,
+        "tempo": 1.20,
         "speech_style": "sharp, urgent, fast-paced investigative news YouTuber voice with crisp punchy emphasis",
         "fallback": "hyunsu_news",
         "label": "🔥 뉴스·탐사 남성 초실사 성우 (Gemini 3.8 Lite · 뉴스 기본 · 1분 12~24원)",
@@ -43,7 +43,7 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
         "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
         "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
         "voice": "Puck",
-        "tempo": 1.08,
+        "tempo": 1.20,
         "speech_style": "energetic, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, lively pitch variation, never flat or robotic",
         "fallback": "hyunsu_bright",
         "label": "⚡ 활기찬 남성 쇼츠 크리에이터 (Gemini 3.8 Lite · 1분 12~24원)",
@@ -218,6 +218,45 @@ def _speed_multiplier(speech_speed: str) -> float:
     if sp == "slow":
         return 0.93
     return 1.0
+
+
+def resolve_effective_speech_rate(
+    speech_speed: str = "normal",
+    speech_rate: float = 0.0,
+    default_rate: Optional[float] = None,
+) -> float:
+    """Resolve effective numeric speech rate multiplier (defaults to persisted setting or 1.2x)."""
+    try:
+        explicit = float(speech_rate or 0.0)
+    except (TypeError, ValueError):
+        explicit = 0.0
+    if explicit > 0.0:
+        return round(max(MIN_SPEECH_RATE, min(MAX_SPEECH_RATE, explicit)), 2)
+
+    if default_rate is not None:
+        base = float(default_rate)
+    else:
+        try:
+            from modules.sns.two_track_automator import get_shorts_speech_rate
+
+            base = float(get_shorts_speech_rate())
+        except Exception:
+            base = DEFAULT_SPEECH_RATE
+    sp = str(speech_speed or "normal").strip().lower()
+    if sp == "fast":
+        return round(min(MAX_SPEECH_RATE, base + 0.10), 2)
+    if sp == "slow":
+        return round(max(MIN_SPEECH_RATE, base - 0.15), 2)
+    return round(max(MIN_SPEECH_RATE, min(MAX_SPEECH_RATE, base)), 2)
+
+
+def _adjust_edge_rate_by_multiplier(base_rate: str, eff_rate: float) -> str:
+    """Shift edge-tts percentage rate relative to DEFAULT_SPEECH_RATE (1.2x keeps +26%/+28%)."""
+    m = re.search(r"([+-]?\d+)", str(base_rate or "0"))
+    base_pct = int(m.group(1)) if m else 0
+    delta = int(round((float(eff_rate) - DEFAULT_SPEECH_RATE) * 100.0))
+    clamped = max(-15, min(45, base_pct + delta))
+    return f"{clamped:+d}%" if clamped != 0 else "+0%"
 
 
 def compute_scene_voice_padding(
@@ -633,21 +672,28 @@ def _synthesize_with_profile(
     profile: Dict[str, Any],
     timeout_sec: float,
     speech_speed: str = "normal",
+    speech_rate: float = 0.0,
 ) -> float:
     """Synthesize to raw_mp3 and return post-process tempo factor."""
     engine = str(profile.get("engine") or "edge")
-    mult = _speed_multiplier(speech_speed)
+    eff_rate = resolve_effective_speech_rate(speech_speed=speech_speed, speech_rate=speech_rate)
     if engine == "gemini":
         _gemini_tts_save(clean, raw_mp3, profile)
-        base_tempo = float(profile.get("tempo") or 1.0)
-        return round(min(1.38, max(0.85, base_tempo * mult)), 3)
+        return round(min(1.50, max(0.80, eff_rate)), 3)
     if engine == "openai":
         eff_profile = dict(profile)
-        eff_profile["speed"] = round(min(1.45, max(0.80, float(profile.get("speed") or 1.15) * mult)), 3)
+        eff_profile["speed"] = round(min(1.50, max(0.80, eff_rate)), 2)
         _openai_tts_save(clean, raw_mp3, eff_profile)
         return 1.0
     if engine == "edge":
-        rate_str = _adjust_edge_rate(str(profile["rate"]), speech_speed)
+        explicit_rate = float(speech_rate or 0.0)
+        if explicit_rate > 0.0 or (
+            str(speech_speed or "normal").strip().lower() == "normal"
+            and abs(eff_rate - DEFAULT_SPEECH_RATE) > 0.01
+        ):
+            rate_str = _adjust_edge_rate_by_multiplier(str(profile["rate"]), eff_rate)
+        else:
+            rate_str = _adjust_edge_rate(str(profile["rate"]), speech_speed)
         _run_coro_safely(
             _edge_tts_save_async(
                 text=clean,
@@ -668,6 +714,7 @@ def synthesize_text(
     voice_style: str = "gemini_bright_f",
     timeout_sec: float = 65.0,
     speech_speed: str = "normal",
+    speech_rate: float = 0.0,
     allow_fallback: bool = True,
 ) -> Tuple[str, float]:
     """Synthesize spoken Korean MP3 and return (file_path, exact_duration_sec)."""
@@ -694,7 +741,16 @@ def synthesize_text(
             tried_keys.add(active_key)
             active_profile = VOICE_PROFILES[active_key]
             try:
-                if str(speech_speed or "normal").strip().lower() != "normal":
+                if float(speech_rate or 0.0) > 0.0:
+                    tempo = _synthesize_with_profile(
+                        clean,
+                        raw_tmp,
+                        active_profile,
+                        timeout_sec=timeout_sec,
+                        speech_speed=speech_speed,
+                        speech_rate=float(speech_rate),
+                    )
+                elif str(speech_speed or "normal").strip().lower() != "normal":
                     tempo = _synthesize_with_profile(
                         clean, raw_tmp, active_profile, timeout_sec=timeout_sec, speech_speed=speech_speed
                     )
@@ -742,8 +798,10 @@ def synthesize_storyboard_voices(
     total_scenes = len(ordered)
     t_sec = float(getattr(storyboard.render, "transition_sec", 0.22) or 0.0)
     speech_speed = str(getattr(storyboard.render, "speech_speed", "normal") or "normal").strip().lower()
+    explicit_rate = float(getattr(storyboard.render, "speech_rate", 0.0) or 0.0)
+    eff_rate = resolve_effective_speech_rate(speech_speed=speech_speed, speech_rate=explicit_rate)
     target_dur = float(getattr(storyboard.render, "target_duration_sec", 0.0) or 0.0)
-    tight_pad = (speech_speed == "fast") or (0.0 < target_dur <= 45.0)
+    tight_pad = (speech_speed == "fast") or (eff_rate >= 1.25) or (0.0 < target_dur <= 45.0)
 
     # Build whole-storyboard single-voice fallback chain so a video NEVER mixes two different narrators
     start_key = storyboard.voice_style if storyboard.voice_style in VOICE_PROFILES else "gemini_bright_f"
@@ -784,7 +842,15 @@ def synthesize_storyboard_voices(
                             time.sleep(0.6)
                         elif engine == "edge":
                             time.sleep(0.4)
-                    if speech_speed != "normal":
+                    if explicit_rate > 0.0:
+                        path, voice_dur = synthesize_text(
+                            spoken,
+                            out_mp3,
+                            voice_style=candidate_voice,
+                            speech_speed=speech_speed,
+                            speech_rate=explicit_rate,
+                        )
+                    elif speech_speed != "normal":
                         path, voice_dur = synthesize_text(
                             spoken,
                             out_mp3,
@@ -826,7 +892,15 @@ def synthesize_storyboard_voices(
                 time.sleep(2.0)
                 for idx, scene, spoken, out_mp3 in failed_scenes:
                     try:
-                        if speech_speed != "normal":
+                        if explicit_rate > 0.0:
+                            path, voice_dur = synthesize_text(
+                                spoken,
+                                out_mp3,
+                                voice_style=candidate_voice,
+                                speech_speed=speech_speed,
+                                speech_rate=explicit_rate,
+                            )
+                        elif speech_speed != "normal":
                             path, voice_dur = synthesize_text(
                                 spoken,
                                 out_mp3,

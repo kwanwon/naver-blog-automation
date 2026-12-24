@@ -212,6 +212,7 @@ class ShortsMaker:
         ratio = available_for_scenes / raw_scene_sum
         tight_pad = (
             str(getattr(cfg, "speech_speed", "normal") or "normal").strip().lower() == "fast"
+            or float(getattr(cfg, "speech_rate", 0.0) or 0.0) >= 1.25
             or (0.0 < t_cap <= 45.0)
         )
         adjusted: List[SceneItem] = []
@@ -839,6 +840,7 @@ class ShortsMaker:
         has_voice = bool(scene.voice_path and os.path.isfile(scene.voice_path))
         tight_pad = (
             str(getattr(cfg, "speech_speed", "normal") or "normal") == "fast"
+            or float(getattr(cfg, "speech_rate", 0.0) or 0.0) >= 1.25
             or (0.0 < float(getattr(cfg, "target_duration_sec", 0.0) or 0.0) <= 45.0)
         )
         if has_voice:
@@ -1051,6 +1053,7 @@ class ShortsMaker:
 
         tight_pad_v = (
             str(getattr(cfg, "speech_speed", "normal") or "normal") == "fast"
+            or float(getattr(cfg, "speech_rate", 0.0) or 0.0) >= 1.25
             or (0.0 < float(getattr(cfg, "target_duration_sec", 0.0) or 0.0) <= 45.0)
         )
         if has_voice:

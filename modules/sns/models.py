@@ -20,6 +20,45 @@ VALID_MOTIONS = (
     "none",
 )
 VALID_SPEECH_SPEEDS = ("slow", "normal", "fast")
+DEFAULT_SPEECH_RATE = 1.2
+MIN_SPEECH_RATE = 0.85
+MAX_SPEECH_RATE = 1.50
+SPEECH_RATE_OPTIONS: Tuple[Tuple[str, str], ...] = (
+    ("0.95", "🐢 0.95배 (차분하게)"),
+    ("1.0", "🗣️ 1.0배 (원속도)"),
+    ("1.1", "🙂 1.1배 (약간 빠르게)"),
+    ("1.2", "⚡ 1.2배 (기본 추천)"),
+    ("1.3", "🚀 1.3배 (빠르게)"),
+    ("1.4", "🔥 1.4배 (초고속)"),
+)
+
+
+def format_speech_rate_key(rate: float) -> str:
+    """Format speech rate float to dropdown key ('1.0', '1.2', '0.95', etc.)."""
+    try:
+        val = float(rate)
+    except (TypeError, ValueError):
+        val = DEFAULT_SPEECH_RATE
+    if not math.isfinite(val) or val <= 0.0:
+        val = DEFAULT_SPEECH_RATE
+    val = round(max(MIN_SPEECH_RATE, min(MAX_SPEECH_RATE, val)), 2)
+    text = f"{val:.2f}".rstrip("0").rstrip(".")
+    if "." not in text:
+        return f"{text}.0"
+    return text
+
+
+def speech_rate_to_speed_preset(rate: float) -> str:
+    """Map numeric speech rate multiplier to legacy 'slow'|'normal'|'fast' preset."""
+    try:
+        val = float(rate)
+    except (TypeError, ValueError):
+        val = DEFAULT_SPEECH_RATE
+    if val <= 1.05:
+        return "slow"
+    if val >= 1.28:
+        return "fast"
+    return "normal"
 VALID_MEDIA_TYPES = ("image", "video")
 VALID_MOODS = ("energetic", "warm", "epic", "news", "jump", "fun")
 VALID_MODES = ("auto", "semi")
@@ -293,6 +332,7 @@ class RenderConfig:
     top_ticker_text: str = ""
     target_duration_sec: float = 0.0
     speech_speed: str = "normal"
+    speech_rate: float = 0.0
     dynamic_cut_split: bool = True
     subtitle_max_chars: int = 16
     reel_preset: str = ""
@@ -321,6 +361,8 @@ class RenderConfig:
         self.target_duration_sec = 0.0 if t_dur <= 0.0 else max(15.0, min(90.0, t_dur))
         sp = _safe_str(self.speech_speed, "normal").strip().lower()
         self.speech_speed = sp if sp in VALID_SPEECH_SPEEDS else "normal"
+        sr = _safe_float(self.speech_rate, 0.0)
+        self.speech_rate = 0.0 if sr <= 0.0 else round(max(MIN_SPEECH_RATE, min(MAX_SPEECH_RATE, sr)), 2)
         self.dynamic_cut_split = bool(self.dynamic_cut_split)
         self.subtitle_max_chars = max(10, min(32, _safe_int(self.subtitle_max_chars, 16)))
         rp = _safe_str(self.reel_preset, "").strip().lower()
@@ -350,6 +392,7 @@ class RenderConfig:
             top_ticker_text=_safe_str(data.get("top_ticker_text"), ""),
             target_duration_sec=_safe_float(data.get("target_duration_sec"), 0.0),
             speech_speed=_safe_str(data.get("speech_speed"), "normal"),
+            speech_rate=_safe_float(data.get("speech_rate"), 0.0),
             dynamic_cut_split=bool(True if data.get("dynamic_cut_split") is None else data.get("dynamic_cut_split")),
             subtitle_max_chars=_safe_int(data.get("subtitle_max_chars"), 16),
             reel_preset=_safe_str(data.get("reel_preset"), ""),

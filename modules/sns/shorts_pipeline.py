@@ -19,7 +19,16 @@ from modules.sns.media_utils import (
     load_default_outro_config,
     probe_media,
 )
-from modules.sns.models import OutroConfig, RenderConfig, SceneItem, ShortsStoryboard
+from modules.sns.models import (
+    DEFAULT_SPEECH_RATE,
+    MAX_SPEECH_RATE,
+    MIN_SPEECH_RATE,
+    OutroConfig,
+    RenderConfig,
+    SceneItem,
+    ShortsStoryboard,
+    speech_rate_to_speed_preset,
+)
 from modules.sns.privacy_blur import is_visual_card_path
 from modules.sns.shorts_maker import ProgressCallback, ShortsMaker
 from modules.sns.sns_copywriter import ShortsCopywriter, _build_fallback_copy, _resolve_api_keys, _strip_json_fences, get_gemini_model
@@ -93,6 +102,7 @@ def build_storyboard(
     source_note: str = "",
     protect_privacy: bool = True,
     target_duration_sec: float = 0.0,
+    speech_rate: Optional[float] = None,
 ) -> ShortsStoryboard:
     """Create a complete editable ShortsStoryboard from media files or a matched topic."""
     raw_inputs = list(media_paths or [])
@@ -226,6 +236,17 @@ def build_storyboard(
     mood = str(copy.get("mood") or ("news" if theme == "news" else "energetic"))
     chosen_bgm = resolve_bgm_selection(bgm_path, mood=mood)
 
+    if speech_rate is not None and float(speech_rate) > 0.0:
+        eff_speech_rate = round(max(MIN_SPEECH_RATE, min(MAX_SPEECH_RATE, float(speech_rate))), 2)
+    else:
+        try:
+            from modules.sns.two_track_automator import get_shorts_speech_rate
+
+            eff_speech_rate = float(get_shorts_speech_rate())
+        except Exception:
+            eff_speech_rate = DEFAULT_SPEECH_RATE
+    eff_speed_preset = speech_rate_to_speed_preset(eff_speech_rate)
+
     return ShortsStoryboard(
         mode=mode,
         theme=theme,
@@ -246,7 +267,11 @@ def build_storyboard(
         bgm_volume=0.26,
         scenes=scenes,
         outro=outro_cfg,
-        render=RenderConfig(target_duration_sec=round(eff_target_dur, 1)) if eff_target_dur > 0.0 else RenderConfig(),
+        render=RenderConfig(
+            target_duration_sec=round(eff_target_dur, 1) if eff_target_dur > 0.0 else 0.0,
+            speech_speed=eff_speed_preset,
+            speech_rate=eff_speech_rate,
+        ),
     )
 
 
@@ -283,6 +308,7 @@ def create_shorts_auto(
     episode_number: int = 0,
     on_progress: ProgressCallback = None,
     protect_privacy: bool = True,
+    speech_rate: Optional[float] = None,
 ) -> Tuple[str, ShortsStoryboard]:
     """One-shot Full-Auto pipeline: analyze inputs, generate storyboard, and render MP4."""
     storyboard = build_storyboard(
@@ -301,6 +327,7 @@ def create_shorts_auto(
         series_name=series_name,
         episode_number=episode_number,
         protect_privacy=protect_privacy,
+        speech_rate=speech_rate,
     )
 
     if not output_path:
@@ -317,6 +344,17 @@ _CHARS_PER_SEC = {
     "normal": 7.1,
     "fast": 7.9,
 }
+
+
+def _effective_chars_per_sec(speech_speed: str, speech_rate: float = 0.0) -> float:
+    """Compute Korean narration chars/sec for duration estimation (1.2x == 7.1 chars/sec)."""
+    try:
+        sr = float(speech_rate or 0.0)
+    except (TypeError, ValueError):
+        sr = 0.0
+    if sr > 0.0:
+        return round(max(4.5, min(10.0, (7.1 / DEFAULT_SPEECH_RATE) * sr)), 2)
+    return _CHARS_PER_SEC.get(str(speech_speed or "normal").strip().lower(), 7.1)
 
 _MISMATCHED_1MIN_META_RE = re.compile(
     r"(?:딱\s*)?1분\s*(?:만에|안에|동안)\s*(?:핵심만\s*)?(?=(?:알려|정리|확인|살펴|보여|짚어|설명))"
@@ -412,10 +450,11 @@ def estimate_storyboard_duration(storyboard: ShortsStoryboard) -> Tuple[int, flo
         return 0, 0.0
     cfg = storyboard.render
     speed = str(getattr(cfg, "speech_speed", "normal") or "normal").strip().lower()
-    cps = _CHARS_PER_SEC.get(speed, 7.1)
+    sr = float(getattr(cfg, "speech_rate", 0.0) or 0.0)
+    cps = _effective_chars_per_sec(speed, sr)
     t_sec = float(getattr(cfg, "transition_sec", 0.22) or 0.0)
     target_dur = float(getattr(cfg, "target_duration_sec", 0.0) or 0.0)
-    tight = (speed == "fast") or (0.0 < target_dur <= 45.0)
+    tight = (speed == "fast") or (sr >= 1.25) or (0.0 < target_dur <= 45.0)
     use_tts = str(getattr(storyboard, "voice_style", "gemini_bright_f") or "gemini_bright_f") != "none"
 
     total_chars = 0
@@ -706,6 +745,7 @@ def compress_storyboard_to_target_duration(
     target_sec: float = 40.0,
     speech_speed: str = "normal",
     use_ai: bool = True,
+    speech_rate: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Compress storyboard narrations, captions, motions, and cut durations to fit target_sec (e.g. 30/40/55s)."""
     ordered = storyboard.ordered_scenes()
@@ -714,11 +754,22 @@ def compress_storyboard_to_target_duration(
     if sp not in ("slow", "normal", "fast"):
         sp = "normal"
 
+    eff_sr = 0.0
+    if speech_rate is not None and float(speech_rate) > 0.0:
+        eff_sr = round(max(MIN_SPEECH_RATE, min(MAX_SPEECH_RATE, float(speech_rate))), 2)
+        sp = speech_rate_to_speed_preset(eff_sr)
+    elif sp == "normal":
+        existing_sr = float(getattr(storyboard.render, "speech_rate", 0.0) or 0.0)
+        if existing_sr > 0.0:
+            eff_sr = existing_sr
+
     before_chars, before_est = estimate_storyboard_duration(storyboard)
 
     if not ordered:
         storyboard.render.target_duration_sec = round(t_sec, 1)
         storyboard.render.speech_speed = sp
+        if eff_sr > 0.0:
+            storyboard.render.speech_rate = eff_sr
         return {
             "ok": True,
             "used_ai": False,
@@ -735,7 +786,7 @@ def compress_storyboard_to_target_duration(
     outro_dur = float(storyboard.outro.duration or 0.0) if storyboard.outro.enabled else 0.0
     n_clips = n_scenes + (1 if storyboard.outro.enabled else 0)
     overlap = max(0, n_clips - 1) * trans
-    tight = (sp == "fast") or (t_sec <= 45.0)
+    tight = (sp == "fast") or (eff_sr >= 1.25) or (t_sec <= 45.0)
     total_pad_overhead = (
         sum(sum(compute_scene_voice_padding(i, n_scenes, trans, tight=tight)) for i in range(n_scenes))
         - overlap
@@ -745,7 +796,7 @@ def compress_storyboard_to_target_duration(
         n_scenes * 1.4,
         t_sec - outro_dur - total_pad_overhead,
     )
-    cps = _CHARS_PER_SEC.get(sp, 7.1)
+    cps = _effective_chars_per_sec(sp, eff_sr)
     non_space_total = max(n_scenes * 16, int(round(available_speech_sec * cps)))
     non_space_per_scene = max(16, int(round(non_space_total / float(n_scenes))))
     with_space_total = int(round(non_space_total * 1.28))
@@ -760,6 +811,8 @@ def compress_storyboard_to_target_duration(
 
     storyboard.render.target_duration_sec = round(t_sec, 1)
     storyboard.render.speech_speed = sp
+    if eff_sr > 0.0:
+        storyboard.render.speech_rate = eff_sr
 
     img_cycle = 0
     prev_img_motion = ""
