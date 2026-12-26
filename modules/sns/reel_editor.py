@@ -469,9 +469,28 @@ def _sample_visual_motion_per_sec(video_path: str, total_dur: float, max_scan_se
         return []
 
 
-def _detect_athletes_in_frame_detailed(frame: Any) -> Dict[str, Any]:
-    """Detect RED/BLUE athletes with head/body/bottom protector coords, rejecting mats and black-pants officials."""
-    empty: Dict[str, Any] = {"red": None, "blue": None}
+def _detect_athlete_candidates_in_frame(
+    frame: Any,
+    sb_box_cached: Optional[Tuple[int, int, int, int]] = None,
+) -> Dict[str, Any]:
+    """Detect RED/BLUE athlete candidates at 640px with connected-component adaptive floor-mat & off-mat rejection."""
+    empty: Dict[str, Any] = {
+        "red_cands": [],
+        "blue_cands": [],
+        "sb_box": sb_box_cached,
+        "sb_y_bot_n": None,
+        "blue_mat_bg": None,
+        "red_mat_bg": None,
+        "dobok_mask": None,
+        "w_raw": None,
+        "dark_mask": None,
+        "roi_box": None,
+        "mat_union": None,
+        "has_floor_mat": False,
+        "sw": 0,
+        "sh": 0,
+        "s_scale": 1.0,
+    }
     if frame is None:
         return empty
     try:
@@ -482,81 +501,118 @@ def _detect_athletes_in_frame_detailed(frame: Any) -> Dict[str, Any]:
         if w < 120 or h < 120:
             return empty
 
-        y0, y1 = int(h * 0.26), int(h * 0.90)
-        x0, x1 = int(w * 0.08), int(w * 0.92)
+        y0, y1 = int(h * 0.24), int(h * 0.88)
+        x0, x1 = int(w * 0.06), int(w * 0.94)
         roi = frame[y0:y1, x0:x1]
         rh, rw = roi.shape[:2]
-        sw, sh = 320, max(60, int(round(320 * rh / max(1, rw))))
+        sw = min(640, max(320, rw))
+        sh = max(80, int(round(sw * rh / float(max(1, rw)))))
         small = cv2.resize(roi, (sw, sh))
+        s_scale = sw / 320.0
+        s_area = s_scale * s_scale
 
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
         # Shaded-dobok-friendly white mask (includes both sunlit and shaded white doboks)
         w_raw = cv2.inRange(hsv, (0, 0, 122), (180, 52, 255))
         # Dark trousers mask (referees & corner judges wear dark/navy dress trousers)
-        dark_mask = hsv[:, :, 2] < 85
-        # Secondary banner-stripped white dobok mask for fallback classification
+        dark_mask = V < 85
+        # Secondary banner-stripped white dobok mask
         num_w, lbl_w, stats_w, _ = cv2.connectedComponentsWithStats(w_raw, connectivity=8)
         dobok_mask = np.zeros_like(w_raw)
         for wi in range(1, num_w):
             wbw = int(stats_w[wi, cv2.CC_STAT_WIDTH])
             wbh = int(stats_w[wi, cv2.CC_STAT_HEIGHT])
             warea = int(stats_w[wi, cv2.CC_STAT_AREA])
-            if wbw > int(sw * 0.28) or warea < 30 or wbh < 8 or wbh > int(sh * 0.65):
+            if (
+                wbw > int(sw * 0.26)
+                or warea < int(24 * s_area)
+                or wbh < int(7 * s_scale)
+                or wbh > int(sh * 0.62)
+            ):
                 continue
             dobok_mask[lbl_w == wi] = 255
 
-        # Explicitly exclude large bright cyan-blue & pastel-red competition mat regions
-        min_b_mat_area = max(320, int(sw * sh * 0.035))
-        raw_blue_mat = cv2.inRange(hsv, (100, 140, 175), (111, 255, 255))
-        nbm, lbm, sbm, _ = cv2.connectedComponentsWithStats(raw_blue_mat, connectivity=8)
-        blue_mat_bg = np.zeros_like(raw_blue_mat)
+        # Connected-component-only adaptive blue floor-mat mask (never globally erase darker protectors or wall banners)
+        b_seed = ((H >= 95) & (H <= 114) & (S >= 52) & (V >= 168)).astype(np.uint8) * 255
+        b_seed_c = cv2.morphologyEx(b_seed, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        nbm, lbm, sbm, _ = cv2.connectedComponentsWithStats(b_seed_c, connectivity=8)
+        min_b_mat = max(int(200 * s_area), int(sw * sh * 0.014))
+        blue_mat_bg = np.zeros_like(b_seed)
         for mi in range(1, nbm):
-            if int(sbm[mi, cv2.CC_STAT_AREA]) >= min_b_mat_area:
+            area_m = int(sbm[mi, cv2.CC_STAT_AREA])
+            bw_m = int(sbm[mi, cv2.CC_STAT_WIDTH])
+            bh_m = int(sbm[mi, cv2.CC_STAT_HEIGHT])
+            comp_bot_y_n = (y0 + (int(sbm[mi, cv2.CC_STAT_TOP]) + bh_m) * (rh / float(sh))) / float(h)
+            if comp_bot_y_n < 0.48:
+                continue
+            if area_m >= min_b_mat or (area_m >= int(75 * s_area) and bw_m >= int(sw * 0.10) and bw_m > bh_m * 1.4):
                 blue_mat_bg[lbm == mi] = 255
-        if np.any(blue_mat_bg):
+        b_mat_stats: Optional[Tuple[float, float, float]] = None
+        if np.count_nonzero(blue_mat_bg) > int(300 * s_area):
+            bp = hsv[blue_mat_bg > 0]
+            b_mat_stats = (
+                float(np.median(bp[:, 0])),
+                float(np.percentile(bp[:, 1], 92)),
+                float(np.percentile(bp[:, 2], 12)),
+            )
             blue_mat_bg = cv2.dilate(blue_mat_bg, np.ones((3, 3), np.uint8))
 
-        min_r_mat_area = max(100, int(sw * sh * 0.008))
-        raw_red_mat = cv2.bitwise_or(
-            cv2.inRange(hsv, (0, 75, 195), (12, 162, 255)),
-            cv2.inRange(hsv, (162, 75, 195), (180, 162, 255)),
-        )
-        nrm, lrm, srm, _ = cv2.connectedComponentsWithStats(raw_red_mat, connectivity=8)
-        red_mat_bg = np.zeros_like(raw_red_mat)
+        # Connected-component-only adaptive red/pink floor-mat mask
+        r_seed = (((H <= 14) | (H >= 158)) & (S >= 52) & (V >= 145)).astype(np.uint8) * 255
+        r_seed_c = cv2.morphologyEx(r_seed, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        nrm, lrm, srm, _ = cv2.connectedComponentsWithStats(r_seed_c, connectivity=8)
+        min_r_mat = max(int(100 * s_area), int(sw * sh * 0.007))
+        red_mat_bg = np.zeros_like(r_seed)
         for mi in range(1, nrm):
-            if int(srm[mi, cv2.CC_STAT_AREA]) >= min_r_mat_area:
+            area_m = int(srm[mi, cv2.CC_STAT_AREA])
+            bw_m = int(srm[mi, cv2.CC_STAT_WIDTH])
+            bh_m = int(srm[mi, cv2.CC_STAT_HEIGHT])
+            comp_bot_y_n = (y0 + (int(srm[mi, cv2.CC_STAT_TOP]) + bh_m) * (rh / float(sh))) / float(h)
+            if comp_bot_y_n < 0.48:
+                continue
+            if area_m >= min_r_mat or (area_m >= int(45 * s_area) and bw_m >= int(sw * 0.09) and bw_m > bh_m * 1.4):
                 red_mat_bg[lrm == mi] = 255
-        if np.any(red_mat_bg):
+        r_mat_stats: Optional[Tuple[float, float, float]] = None
+        if np.count_nonzero(red_mat_bg) > int(150 * s_area):
+            rp = hsv[red_mat_bg > 0]
+            rh_s = np.where(rp[:, 0] < 90, rp[:, 0].astype(np.int32) + 180, rp[:, 0].astype(np.int32))
+            r_mat_stats = (
+                float(np.median(rh_s)),
+                float(np.percentile(rp[:, 1], 92)),
+                float(np.percentile(rp[:, 2], 12)),
+            )
             red_mat_bg = cv2.dilate(red_mat_bg, np.ones((3, 3), np.uint8))
 
+        mat_union = cv2.bitwise_or(blue_mat_bg, red_mat_bg)
+        has_floor_mat = float(np.mean(mat_union > 0)) >= 0.16
+
+        # Protector masks (deep royal blue & rich crimson red, strictly minus connected floor-mat sheets)
         b_mask = cv2.bitwise_and(
-            cv2.inRange(hsv, (105, 110, 75), (136, 255, 225)),
+            cv2.inRange(hsv, (104, 95, 45), (138, 255, 225)),
             cv2.bitwise_not(blue_mat_bg),
         )
         r_raw = cv2.bitwise_or(
-            cv2.inRange(hsv, (0, 108, 70), (10, 255, 255)),
-            cv2.inRange(hsv, (165, 108, 70), (180, 255, 255)),
+            cv2.inRange(hsv, (0, 108, 55), (10, 255, 255)),
+            cv2.inRange(hsv, (165, 108, 55), (180, 255, 255)),
         )
-        r_rich = cv2.bitwise_and(
-            r_raw,
-            cv2.bitwise_or(
-                cv2.inRange(hsv, (0, 162, 70), (180, 255, 255)),
-                cv2.inRange(hsv, (0, 108, 70), (180, 255, 212)),
-            ),
-        )
-        r_mask = cv2.bitwise_and(r_rich, cv2.bitwise_not(red_mat_bg))
+        r_mask = cv2.bitwise_and(r_raw, cv2.bitwise_not(red_mat_bg))
 
-        # Explicitly mask out the digital scoreboard monitor so its LED red+blue panels never hijack athlete tracking
-        sb_box = _detect_scoreboard_bbox_in_frame(frame)
+        # Explicitly mask out the digital scoreboard monitor so LED red+blue panels never hijack tracking
+        sb_box = sb_box_cached if sb_box_cached is not None else _detect_scoreboard_bbox_in_frame(frame)
+        sb_y_top_n: Optional[float] = None
+        sb_y_bot_n: Optional[float] = None
         if sb_box is not None:
             sx0, sy0, sx1, sy1 = sb_box
-            pad_px = max(12, int(round(w * 0.01)))
-            mx0 = int(round((max(0, sx0 - pad_px) - x0) * (sw / float(max(1, rw)))))
-            my0 = int(round((max(0, sy0 - pad_px) - y0) * (sh / float(max(1, rh)))))
-            mx1 = int(round((min(w, sx1 + pad_px) - x0) * (sw / float(max(1, rw)))))
-            my1 = int(round((min(h, sy1 + pad_px) - y0) * (sh / float(max(1, rh)))))
-            mx0, my0 = max(0, mx0), max(0, my0)
-            mx1, my1 = min(sw, mx1), min(sh, my1)
+            if (sx1 - sx0) < w * 0.30:
+                sb_y_top_n = float(sy0) / float(h)
+                sb_y_bot_n = float(sy1) / float(h)
+            pad_px = max(12, int(round(w * 0.012)))
+            mx0 = max(0, int(round((max(0, sx0 - pad_px) - x0) * (sw / float(max(1, rw))))))
+            my0 = max(0, int(round((max(0, sy0 - pad_px) - y0) * (sh / float(max(1, rh))))))
+            mx1 = min(sw, int(round((min(w, sx1 + pad_px) - x0) * (sw / float(max(1, rw))))))
+            my1 = min(sh, int(round((min(h, sy1 + pad_px) - y0) * (sh / float(max(1, rh))))))
             if mx1 > mx0 and my1 > my0:
                 r_mask[my0:my1, mx0:mx1] = 0
                 b_mask[my0:my1, mx0:mx1] = 0
@@ -573,81 +629,182 @@ def _detect_athletes_in_frame_detailed(frame: Any) -> Dict[str, Any]:
             wr = float(np.mean(w_raw[ly0:ly1, lx0:lx1] > 0))
             return dr >= 0.24 and wr < 0.22
 
-        def _detect_protectors(pmask: Any) -> List[Tuple[float, Dict[str, float]]]:
+        def _extract_cands(
+            pmask: Any,
+            mat_stats: Optional[Tuple[float, float, float]],
+            is_red: bool = False,
+        ) -> List[Dict[str, Any]]:
+            kx = max(3, int(round(4 * s_scale)))
+            ky = max(7, int(round(10 * s_scale)))
             m = cv2.morphologyEx(pmask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-            m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 11)))
+            m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_RECT, (kx, ky)))
             nl, _, st_l, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
-            cands: List[Tuple[float, Dict[str, float]]] = []
+            cands: List[Dict[str, Any]] = []
+            min_pix = max(12, int(round(11 * s_area)))
+            min_wpix = max(18, int(round(20 * s_area)))
             for li in range(1, nl):
                 lx = int(st_l[li, cv2.CC_STAT_LEFT])
                 ty = int(st_l[li, cv2.CC_STAT_TOP])
                 bw = int(st_l[li, cv2.CC_STAT_WIDTH])
                 bh = int(st_l[li, cv2.CC_STAT_HEIGHT])
-                if bw > int(sw * 0.18) or bh > int(sh * 0.50) or bh < 6:
+                if bw > int(sw * 0.16) or bh > int(sh * 0.50) or bh < int(6 * s_scale):
                     continue
                 sub_m = pmask[ty : ty + bh, lx : lx + bw]
                 pix = int(np.count_nonzero(sub_m))
-                if pix < 14:
+                if pix < min_pix:
                     continue
                 ys_p, xs_p = np.nonzero(sub_m)
                 real_w = int(xs_p.max() - xs_p.min() + 1) if xs_p.size else 0
                 real_h = int(ys_p.max() - ys_p.min() + 1) if ys_p.size else 0
                 # Reject ultra-thin red neckties & flat horizontal mat slivers
-                if real_w < 5 or (real_w > real_h * 1.85 and real_h < 14):
+                if real_w < int(4 * s_scale) or (real_w > real_h * 1.85 and real_h < int(14 * s_scale)):
                     continue
+                # Reject mat-border slivers whose color matches this arena's bright/low-sat floor mat envelope
+                if mat_stats is not None:
+                    sub_hsv = hsv[ty : ty + bh, lx : lx + bw][sub_m > 0]
+                    med_s = float(np.median(sub_hsv[:, 1]))
+                    med_v = float(np.median(sub_hsv[:, 2]))
+                    if is_red:
+                        hs = np.where(
+                            sub_hsv[:, 0] < 90,
+                            sub_hsv[:, 0].astype(np.int32) + 180,
+                            sub_hsv[:, 0].astype(np.int32),
+                        )
+                        med_h = float(np.median(hs))
+                    else:
+                        med_h = float(np.median(sub_hsv[:, 0]))
+                    mat_h, mat_s92, mat_v12 = mat_stats
+                    if abs(med_h - mat_h) <= 4.0 and med_s <= mat_s92 + 6.0 and med_v >= mat_v12 - 12.0:
+                        continue
                 if _is_black_pants_official(lx, ty, bw, bh):
                     continue
                 wy0 = max(0, ty)
                 wy1 = min(sh, ty + int(bh * 2.2))
-                wx0 = max(0, lx - int(bw * 0.6))
-                wx1 = min(sw, lx + int(bw * 1.6))
-                wpix = int(np.count_nonzero(w_raw[wy0:wy1, wx0:wx1]))
-                if wpix < 25:
-                    continue
+                wx0 = max(0, lx - int(bw * 0.55))
+                wx1 = min(sw, lx + int(bw * 1.55))
+                wpix = int(np.count_nonzero(dobok_mask[wy0:wy1, wx0:wx1]))
+                if wpix < min_wpix:
+                    wpix_raw = int(np.count_nonzero(w_raw[wy0:wy1, wx0:wx1]))
+                    if wpix_raw < int(min_wpix * 1.6):
+                        continue
+                    wpix = wpix_raw // 2
+                # On-mat grounding check: reject off-mat bleacher/bench waiting athletes
+                mat_mult = 1.0
+                if has_floor_mat:
+                    my_ft0 = min(sh - 1, ty + int(bh * 0.75))
+                    my_ft1 = min(sh, ty + int(bh * 1.85))
+                    mx_ft0 = max(0, lx - int(bw * 0.85))
+                    mx_ft1 = min(sw, lx + int(bw * 1.85))
+                    if my_ft1 > my_ft0 + 2 and mx_ft1 > mx_ft0 + 2:
+                        on_mat_r = float(np.mean(mat_union[my_ft0:my_ft1, mx_ft0:mx_ft1] > 0))
+                        if on_mat_r < 0.04:
+                            continue
+                        if on_mat_r < 0.14:
+                            mat_mult = 0.45
                 cx_n = (x0 + (lx + bw * 0.5) * (rw / float(sw))) / float(w)
                 cy_n = (y0 + (ty + bh * 0.65) * (rh / float(sh))) / float(h)
-                if cy_n < 0.31 or cy_n > 0.84 or cx_n < 0.14 or cx_n > 0.84:
+                if cy_n < 0.30 or cy_n > 0.80 or cx_n < 0.12 or cx_n > 0.88:
+                    continue
+                if sb_y_top_n is not None and cy_n < sb_y_top_n + 0.02:
+                    continue
+                if sb_y_bot_n is not None and sb_y_bot_n >= 0.34 and cy_n < sb_y_bot_n - 0.015:
                     continue
                 head_y_n = (y0 + (ty + int(ys_p.min())) * (rh / float(sh))) / float(h) if ys_p.size else cy_n - 0.08
                 bot_y_n = (y0 + (ty + int(ys_p.max())) * (rh / float(sh))) / float(h) if ys_p.size else cy_n + 0.06
                 body_y_n = head_y_n * 0.35 + bot_y_n * 0.65
-                cbias = max(0.35, 1.0 - abs(cx_n - 0.50) * 0.85)
-                sc = (pix + 0.15 * min(wpix, 260)) * cbias
-                cands.append((
-                    sc,
-                    {
-                        "cx": float(cx_n),
-                        "cy": float(cy_n),
-                        "head_y": float(max(0.18, min(0.82, head_y_n))),
-                        "body_y": float(max(0.22, min(0.86, body_y_n))),
-                        "bot_y": float(max(0.26, min(0.90, bot_y_n))),
-                    },
-                ))
-            cands.sort(key=lambda item: item[0], reverse=True)
-            return cands
+                prot_h_n = max(0.02, (real_h * (rh / float(sh))) / float(h))
+                cbias = max(0.30, 1.0 - abs(cx_n - 0.50) * 0.90)
+                sc = (pix / s_area + 0.18 * min(wpix / s_area, 260.0)) * cbias * mat_mult
+                cands.append({
+                    "sc": float(sc),
+                    "cx": float(cx_n),
+                    "cy": float(cy_n),
+                    "head_y": float(max(0.18, min(0.82, head_y_n))),
+                    "body_y": float(max(0.22, min(0.86, body_y_n))),
+                    "bot_y": float(max(0.26, min(0.90, bot_y_n))),
+                    "prot_h": float(prot_h_n),
+                })
+            cands.sort(key=lambda item: item["sc"], reverse=True)
+            return cands[:6]
 
-        r_cands = _detect_protectors(r_mask)
-        b_cands = _detect_protectors(b_mask)
-        r_info: Optional[Dict[str, float]] = r_cands[0][1] if r_cands else None
-        b_info: Optional[Dict[str, float]] = b_cands[0][1] if b_cands else None
+        return {
+            "red_cands": _extract_cands(r_mask, r_mat_stats, is_red=True),
+            "blue_cands": _extract_cands(b_mask, b_mat_stats, is_red=False),
+            "sb_box": sb_box,
+            "sb_y_bot_n": sb_y_bot_n,
+            "b_mask": b_mask,
+            "r_mask": r_mask,
+            "dobok_mask": dobok_mask,
+            "w_raw": w_raw,
+            "dark_mask": dark_mask,
+            "roi_box": (x0, y0, rw, rh, w, h),
+            "mat_union": mat_union,
+            "has_floor_mat": has_floor_mat,
+            "sw": sw,
+            "sh": sh,
+            "s_scale": s_scale,
+        }
+    except Exception:
+        return empty
+
+
+def _detect_athletes_in_frame_detailed(frame: Any) -> Dict[str, Any]:
+    """Detect RED/BLUE athletes with head/body/bottom protector coords, rejecting mats and black-pants officials."""
+    empty: Dict[str, Any] = {"red": None, "blue": None}
+    if frame is None:
+        return empty
+    try:
+        import cv2
+        import numpy as np
+
+        res = _detect_athlete_candidates_in_frame(frame)
+        r_cands = res.get("red_cands") or []
+        b_cands = res.get("blue_cands") or []
+
+        def _strip_meta(d: Dict[str, Any]) -> Dict[str, float]:
+            return {
+                "cx": float(d["cx"]),
+                "cy": float(d["cy"]),
+                "head_y": float(d["head_y"]),
+                "body_y": float(d["body_y"]),
+                "bot_y": float(d["bot_y"]),
+            }
+
+        r_info: Optional[Dict[str, float]] = _strip_meta(r_cands[0]) if r_cands else None
+        b_info: Optional[Dict[str, float]] = _strip_meta(b_cands[0]) if b_cands else None
         if r_cands and b_cands:
             best_pair_sc = -1.0
-            for rsc, rd in r_cands[:3]:
-                for bsc, bd in b_cands[:3]:
+            for rd in r_cands[:3]:
+                for bd in b_cands[:3]:
                     dx = abs(rd["cx"] - bd["cx"])
                     dy = abs(rd["cy"] - bd["cy"])
                     if dx <= 0.38 and dy <= 0.18:
-                        psc = (rsc + bsc) * (1.25 - dx)
+                        psc = (rd["sc"] + bd["sc"]) * (1.25 - dx)
                         if psc > best_pair_sc:
                             best_pair_sc = psc
-                            r_info = rd
-                            b_info = bd
+                            r_info = _strip_meta(rd)
+                            b_info = _strip_meta(bd)
 
-        # Secondary dobok-first fallback only when either fighter was missed above
-        if b_info is None or r_info is None:
+        # Secondary dobok-first fallback only when either fighter was missed above (using adaptive mat masks)
+        if (b_info is None or r_info is None) and res.get("dobok_mask") is not None and res.get("roi_box") is not None:
+            dobok_mask = res["dobok_mask"]
+            b_mask = res["b_mask"]
+            r_mask = res["r_mask"]
+            w_raw = res["w_raw"]
+            dark_mask = res["dark_mask"]
+            mat_union = res["mat_union"]
+            has_floor_mat = bool(res.get("has_floor_mat"))
+            x0, y0, rw, rh, w, h = res["roi_box"]
+            sw, sh = int(res["sw"]), int(res["sh"])
+            s_scale = float(res["s_scale"])
+            s_area = s_scale * s_scale
+
             best_b_sc = 0.0
             best_r_sc = 0.0
-            d_merged = cv2.dilate(dobok_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 9)))
+            d_merged = cv2.dilate(
+                dobok_mask,
+                cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, int(round(3 * s_scale))), max(7, int(round(9 * s_scale))))),
+            )
             nd, _, st_d, _ = cv2.connectedComponentsWithStats(d_merged, connectivity=8)
             for di in range(1, nd):
                 lx = int(st_d[di, cv2.CC_STAT_LEFT])
@@ -655,12 +812,25 @@ def _detect_athletes_in_frame_detailed(frame: Any) -> Dict[str, Any]:
                 bw = int(st_d[di, cv2.CC_STAT_WIDTH])
                 bh = int(st_d[di, cv2.CC_STAT_HEIGHT])
                 d_area = int(st_d[di, cv2.CC_STAT_AREA])
-                if bw > int(sw * 0.26) or bh < 10 or bh > int(sh * 0.65) or d_area < 35:
+                if bw > int(sw * 0.26) or bh < int(10 * s_scale) or bh > int(sh * 0.65) or d_area < int(35 * s_area):
                     continue
-                if _is_black_pants_official(lx, ty, bw, bh):
-                    continue
+                ly0 = min(sh - 1, ty + int(bh * 0.88))
+                ly1 = min(sh, ty + int(bh * 2.30))
+                lx0 = max(0, lx - int(bw * 0.25))
+                lx1 = min(sw, lx + int(bw * 1.25))
+                if ly1 > ly0 + 2 and lx1 > lx0 + 2:
+                    if float(np.mean(dark_mask[ly0:ly1, lx0:lx1])) >= 0.24 and float(np.mean(w_raw[ly0:ly1, lx0:lx1] > 0)) < 0.22:
+                        continue
+                if has_floor_mat:
+                    my_ft0 = min(sh - 1, ty + int(bh * 0.75))
+                    my_ft1 = min(sh, ty + int(bh * 1.85))
+                    mx_ft0 = max(0, lx - int(bw * 0.85))
+                    mx_ft1 = min(sw, lx + int(bw * 1.85))
+                    if my_ft1 > my_ft0 + 2 and mx_ft1 > mx_ft0 + 2:
+                        if float(np.mean(mat_union[my_ft0:my_ft1, mx_ft0:mx_ft1] > 0)) < 0.04:
+                            continue
                 w_area = int(np.count_nonzero(dobok_mask[ty : ty + bh, lx : lx + bw]))
-                if w_area < 28:
+                if w_area < int(28 * s_area):
                     continue
                 uy0 = max(0, ty - int(bh * 0.22))
                 uy1 = min(sh, ty + int(bh * 0.72))
@@ -670,7 +840,7 @@ def _detect_athletes_in_frame_detailed(frame: Any) -> Dict[str, Any]:
                 r_pix = int(np.count_nonzero(r_mask[uy0:uy1, ux0:ux1]))
                 cx_n = (x0 + (lx + bw * 0.5) * (rw / float(sw))) / float(w)
                 cy_n = (y0 + (ty + bh * 0.42) * (rh / float(sh))) / float(h)
-                if cy_n < 0.31 or cy_n > 0.84 or cx_n < 0.14 or cx_n > 0.84:
+                if cy_n < 0.30 or cy_n > 0.80 or cx_n < 0.12 or cx_n > 0.88:
                     continue
                 head_y_n = (y0 + uy0 * (rh / float(sh))) / float(h)
                 bot_y_n = (y0 + uy1 * (rh / float(sh))) / float(h)
@@ -683,13 +853,14 @@ def _detect_athletes_in_frame_detailed(frame: Any) -> Dict[str, Any]:
                     "bot_y": float(max(0.26, min(0.90, bot_y_n))),
                 }
                 cbias = max(0.40, 1.0 - abs(cx_n - 0.50) * 0.7)
-                if b_info is None and b_pix >= 8 and b_pix > r_pix * 1.15:
-                    sc_b = (b_pix + 0.30 * w_area) * cbias
+                min_fb_pix = max(8, int(round(8 * s_area)))
+                if b_info is None and b_pix >= min_fb_pix and b_pix > r_pix * 1.15:
+                    sc_b = (b_pix / s_area + 0.30 * (w_area / s_area)) * cbias
                     if sc_b > best_b_sc:
                         best_b_sc = sc_b
                         b_info = d_obj
-                elif r_info is None and r_pix >= 8 and r_pix > b_pix * 1.15:
-                    sc_r = (r_pix + 0.30 * w_area) * cbias
+                elif r_info is None and r_pix >= min_fb_pix and r_pix > b_pix * 1.15:
+                    sc_r = (r_pix / s_area + 0.30 * (w_area / s_area)) * cbias
                     if sc_r > best_r_sc:
                         best_r_sc = sc_r
                         r_info = d_obj
@@ -884,19 +1055,39 @@ def _project_point_to_fullscreen_canvas(
     return pop_x, pop_y
 
 
+def _compute_wide_angle_framing_zoom(
+    src_w: int,
+    src_h: int,
+    med_prot_h: float,
+    p90_pair_dx: float,
+    is_ceremony: bool = False,
+) -> float:
+    """Compute steady, distance-adaptive framing zoom for wide-angle 1080p sparring footage without clipping either fighter."""
+    if is_ceremony:
+        return 1.00
+    if int(src_h or 0) >= 1000 and 0.02 < float(med_prot_h or 0.0) < 0.135:
+        raw_z = min(1.34, max(1.14, 0.142 / max(0.06, float(med_prot_h))))
+        max_safe_z = (float(src_h) * (9.0 / 16.0) / float(max(1, src_w))) / max(0.22, float(p90_pair_dx or 0.14) + 0.08)
+        return round(max(1.02, min(raw_z, max_safe_z)), 2)
+    return 1.02
+
+
 def compute_dynamic_athlete_track(
     video_path: str,
     start_sec: float,
     duration: float,
     focus_athlete: str = "",
+    anchor_hint: Optional[Tuple[float, float]] = None,
 ) -> Dict[str, Any]:
-    """Track competing Blue/Red athletes sequentially at ~4fps across a cut for smooth 9:16 fullscreen framing."""
+    """Track competing Blue/Red athletes via court-anchored bidirectional gated tracking with gimbal smoothing."""
     default_out: Dict[str, Any] = {
         "track_points": [],
         "focus_x": 0.50,
         "focus_y": 0.54,
         "active_motion": 0.0,
         "min_pair_dist": 0.50,
+        "median_prot_h": 0.15,
+        "p90_pair_dx": 0.14,
     }
     if not video_path or not os.path.isfile(video_path) or duration <= 0.1:
         return default_out
@@ -920,16 +1111,13 @@ def compute_dynamic_athlete_track(
             cap.set(cv2.CAP_PROP_POS_FRAMES, st_frame)
             step_frames = max(1, int(round(fps * 0.25)))  # ~4 fps
             end_offset = max(step_frames, int(round(float(duration) * fps)))
-
-            y0, y1 = int(h * 0.26), int(h * 0.92)
-            x0, x1 = int(w * 0.08), int(w * 0.92)
             norm_focus = str(focus_athlete or "").strip().lower()
 
-            raw_samples: List[Tuple[float, Optional[float], Optional[float], float]] = []
-            opp_fallback_samples: List[Tuple[float, Optional[float], Optional[float], float]] = []
+            frames_data: List[Tuple[float, Dict[str, Any]]] = []
             prev_gray = None
             motion_vals: List[float] = []
-            pair_dists: List[float] = []
+            sb_cached: Optional[Tuple[int, int, int, int]] = None
+            sample_idx = 0
 
             f_idx = 0
             while f_idx <= end_offset:
@@ -938,131 +1126,335 @@ def compute_dynamic_athlete_track(
                     break
                 if f_idx % step_frames == 0:
                     t_rel = round(f_idx / fps, 3)
-                    roi = frame[y0:y1, x0:x1]
-                    rh, rw = roi.shape[:2]
-                    sw, sh = 320, max(60, int(round(320 * rh / max(1, rw))))
-                    small = cv2.resize(roi, (sw, sh))
-                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-                    if prev_gray is not None:
-                        diff = cv2.absdiff(gray, prev_gray)
-                        motion_vals.append(float(np.mean(diff > 20) * 100.0))
-                    prev_gray = gray
+                    g_small = cv2.cvtColor(cv2.resize(frame, (320, 180)), cv2.COLOR_BGR2GRAY)
+                    diff_map = cv2.absdiff(g_small, prev_gray) if prev_gray is not None else None
+                    if diff_map is not None:
+                        motion_vals.append(float(np.mean(diff_map > 20) * 100.0))
+                    prev_gray = g_small
 
-                    det = _detect_athletes_in_frame_detailed(frame)
-                    r_d = det.get("red")
-                    b_d = det.get("blue")
-                    r_pt: Optional[Tuple[float, float]] = (r_d["cx"], r_d["cy"]) if r_d else None
-                    b_pt: Optional[Tuple[float, float]] = (b_d["cx"], b_d["cy"]) if b_d else None
+                    use_sb_cache = sb_cached if (sample_idx % 8 != 0) else None
+                    det = _detect_athlete_candidates_in_frame(frame, sb_box_cached=use_sb_cache)
+                    if det.get("sb_box") is not None:
+                        sb_cached = det["sb_box"]
+                    sb_y_bot_n = det.get("sb_y_bot_n")
 
-                    cx_pick: Optional[float] = None
-                    cy_pick: Optional[float] = None
-                    opp_cx: Optional[float] = None
-                    opp_cy: Optional[float] = None
-                    dist_x = 0.50
-                    if b_pt and r_pt:
-                        dist_x = abs(b_pt[0] - r_pt[0])
-                        pair_dists.append(dist_x)
-                        if dist_x <= 0.30:
-                            if dist_x <= 0.12 or norm_focus not in ("blue", "red"):
-                                cx_pick = (b_pt[0] + r_pt[0]) * 0.5
-                                cy_pick = (b_pt[1] + r_pt[1]) * 0.5
-                            elif norm_focus == "blue":
-                                cx_pick = b_pt[0] * 0.58 + r_pt[0] * 0.42
-                                cy_pick = b_pt[1] * 0.55 + r_pt[1] * 0.45
-                            else:  # norm_focus == "red"
-                                cx_pick = r_pt[0] * 0.58 + b_pt[0] * 0.42
-                                cy_pick = r_pt[1] * 0.55 + b_pt[1] * 0.45
-                        elif norm_focus == "blue":
-                            cx_pick = max(b_pt[0] - 0.12, min(b_pt[0] + 0.12, b_pt[0] * 0.62 + r_pt[0] * 0.38))
-                            cy_pick = b_pt[1] * 0.62 + r_pt[1] * 0.38
-                        elif norm_focus == "red":
-                            cx_pick = max(r_pt[0] - 0.12, min(r_pt[0] + 0.12, r_pt[0] * 0.62 + b_pt[0] * 0.38))
-                            cy_pick = r_pt[1] * 0.62 + b_pt[1] * 0.38
-                        else:
-                            cx_pick = (b_pt[0] + r_pt[0]) * 0.5
-                            cy_pick = (b_pt[1] + r_pt[1]) * 0.5
-                    elif norm_focus == "blue":
-                        if b_pt:
-                            cx_pick, cy_pick = b_pt
-                        elif r_pt:
-                            opp_cx, opp_cy = r_pt
-                    elif norm_focus == "red":
-                        if r_pt:
-                            cx_pick, cy_pick = r_pt
-                        elif b_pt:
-                            opp_cx, opp_cy = b_pt
-                    elif b_pt:
-                        cx_pick, cy_pick = b_pt
-                    elif r_pt:
-                        cx_pick, cy_pick = r_pt
-                    raw_samples.append((t_rel, cx_pick, cy_pick, dist_x))
-                    opp_fallback_samples.append((t_rel, opp_cx, opp_cy, dist_x))
+                    for key in ("red_cands", "blue_cands"):
+                        for c in det.get(key) or []:
+                            mot = 0.0
+                            if diff_map is not None:
+                                gx = int(c["cx"] * 320)
+                                gy = int(c["cy"] * 180)
+                                patch = diff_map[max(0, gy - 12) : min(180, gy + 12), max(0, gx - 12) : min(320, gx + 12)]
+                                if patch.size:
+                                    mot = float(np.mean(patch > 18))
+                            c["mot"] = mot
+                            # Suppress stationary waiting athletes sitting behind the scorer's table
+                            if sb_y_bot_n is not None and c["cy"] < sb_y_bot_n - 0.01 and mot < 0.025:
+                                c["sc"] *= 0.35
+                    frames_data.append((t_rel, det))
+                    sample_idx += 1
                 f_idx += 1
 
-            if not raw_samples:
+            if not frames_data:
                 return default_out
 
-            valid_indices = [i for i, s in enumerate(raw_samples) if s[1] is not None and s[2] is not None]
+            # Step 1: Collect best valid (red, blue) active pair per frame to find dominant main-court anchor
+            all_pairs: List[Tuple[int, float, float, float, Dict[str, Any], Dict[str, Any]]] = []
+            for fi, (_t_rel, det) in enumerate(frames_data):
+                rc = det.get("red_cands") or []
+                bc = det.get("blue_cands") or []
+                best_p = None
+                best_psc = -1.0
+                for rd in rc[:4]:
+                    for bd in bc[:4]:
+                        dx = abs(rd["cx"] - bd["cx"])
+                        dy = abs(rd["cy"] - bd["cy"])
+                        if dx > 0.34 or dy > 0.14:
+                            continue
+                        ph_r = max(0.02, float(rd.get("prot_h") or 0.10))
+                        ph_b = max(0.02, float(bd.get("prot_h") or 0.10))
+                        if max(ph_r, ph_b) > min(ph_r, ph_b) * 2.6:
+                            continue
+                        mx = (rd["cx"] + bd["cx"]) * 0.5
+                        my = (rd["cy"] + bd["cy"]) * 0.5
+                        mot_b = 1.0 + 8.0 * min(0.35, float(rd.get("mot") or 0.0) + float(bd.get("mot") or 0.0))
+                        cbias = max(0.35, 1.0 - abs(mx - 0.50) * 0.85)
+                        psc = (rd["sc"] + bd["sc"]) * (1.25 - dx) * mot_b * cbias
+                        if psc > best_psc:
+                            best_psc = psc
+                            best_p = (fi, mx, my, psc, rd, bd)
+                if best_p is not None:
+                    all_pairs.append(best_p)
+
+            hint_xy: Optional[Tuple[float, float]] = (
+                (float(anchor_hint[0]), float(anchor_hint[1]))
+                if (
+                    anchor_hint is not None
+                    and len(anchor_hint) >= 2
+                    and 0.10 <= float(anchor_hint[0]) <= 0.90
+                    and 0.25 <= float(anchor_hint[1]) <= 0.80
+                )
+                else None
+            )
+            anchor_x, anchor_y = hint_xy if hint_xy is not None else (0.50, 0.52)
+            seed_fi = 0
+            if all_pairs:
+                pool_pairs = all_pairs
+                if hint_xy is not None:
+                    near_hint = [p for p in all_pairs if abs(p[1] - hint_xy[0]) <= 0.26 and abs(p[2] - hint_xy[1]) <= 0.16]
+                    if near_hint:
+                        pool_pairs = [
+                            (p[0], p[1], p[2], p[3] / (0.25 + abs(p[1] - hint_xy[0]) + abs(p[2] - hint_xy[1])), p[4], p[5])
+                            for p in near_hint
+                        ]
+                best_w = -1.0
+                best_cluster: List[Tuple[int, float, float, float, Dict[str, Any], Dict[str, Any]]] = []
+                for p in pool_pairs:
+                    cx0, cy0 = p[1], p[2]
+                    near = [q for q in pool_pairs if abs(q[1] - cx0) <= 0.18 and abs(q[2] - cy0) <= 0.10]
+                    cw = sum(q[3] for q in near)
+                    if cw > best_w:
+                        best_w = cw
+                        best_cluster = near
+                        anchor_x = sum(q[1] * q[3] for q in near) / cw
+                        anchor_y = sum(q[2] * q[3] for q in near) / cw
+                if best_cluster:
+                    best_seed = max(
+                        best_cluster,
+                        key=lambda q: q[3] / (0.08 + abs(q[1] - anchor_x) + abs(q[2] - anchor_y)),
+                    )
+                    seed_fi = best_seed[0]
+            else:
+                # Single-athlete fallback cluster (e.g. wide separation or solo athlete visible)
+                single_pts: List[Tuple[int, float, float, float]] = []
+                for fi, (_t_rel, det) in enumerate(frames_data):
+                    if norm_focus == "blue":
+                        c_list = det.get("blue_cands") or []
+                    elif norm_focus == "red":
+                        c_list = det.get("red_cands") or []
+                    else:
+                        c_list = (det.get("blue_cands") or []) + (det.get("red_cands") or [])
+                    if c_list:
+                        top_c = c_list[0]
+                        sc_s = top_c["sc"] * (1.0 + 4.0 * min(0.35, float(top_c.get("mot") or 0.0)))
+                        single_pts.append((fi, top_c["cx"], top_c["cy"], sc_s))
+                if not single_pts and norm_focus in ("blue", "red"):
+                    opp_key = "red_cands" if norm_focus == "blue" else "blue_cands"
+                    for fi, (_t_rel, det) in enumerate(frames_data):
+                        c_list = det.get(opp_key) or []
+                        if c_list:
+                            top_c = c_list[0]
+                            single_pts.append((fi, top_c["cx"], top_c["cy"], top_c["sc"]))
+                if single_pts:
+                    pool_s = single_pts
+                    if hint_xy is not None:
+                        near_s_hint = [p for p in single_pts if abs(p[1] - hint_xy[0]) <= 0.26 and abs(p[2] - hint_xy[1]) <= 0.16]
+                        if near_s_hint:
+                            pool_s = [
+                                (p[0], p[1], p[2], p[3] / (0.25 + abs(p[1] - hint_xy[0]) + abs(p[2] - hint_xy[1])))
+                                for p in near_s_hint
+                            ]
+                    best_w = -1.0
+                    best_s_cluster: List[Tuple[int, float, float, float]] = []
+                    for sp in pool_s:
+                        near_s = [q for q in pool_s if abs(q[1] - sp[1]) <= 0.18 and abs(q[2] - sp[2]) <= 0.10]
+                        cw = sum(q[3] for q in near_s)
+                        if cw > best_w:
+                            best_w = cw
+                            best_s_cluster = near_s
+                            anchor_x = sum(q[1] * q[3] for q in near_s) / cw
+                            anchor_y = sum(q[2] * q[3] for q in near_s) / cw
+                    if best_s_cluster:
+                        best_seed_s = max(
+                            best_s_cluster,
+                            key=lambda q: q[3] / (0.08 + abs(q[1] - anchor_x) + abs(q[2] - anchor_y)),
+                        )
+                        seed_fi = best_seed_s[0]
+
+            # Step 2: Bidirectional gated tracking from seed_fi
+            n_f = len(frames_data)
+            picked: List[Optional[Tuple[float, float]]] = [None] * n_f
+            pair_dists: List[float] = []
+            prot_hs: List[float] = []
+
+            def _pick_at(fi: int, ref_x: float, ref_y: float, miss_streak: int, strict_init: bool = False) -> Optional[Tuple[float, float]]:
+                det = frames_data[fi][1]
+                gate_x = 0.14 if strict_init else (0.15 + min(0.10, miss_streak * 0.025))
+                gate_y = 0.11 if strict_init else (0.13 + min(0.06, miss_streak * 0.015))
+                best_pair = None
+                best_sc = -1.0
+                for rd in (det.get("red_cands") or [])[:4]:
+                    for bd in (det.get("blue_cands") or [])[:4]:
+                        dx = abs(rd["cx"] - bd["cx"])
+                        dy = abs(rd["cy"] - bd["cy"])
+                        if dx > 0.32 or dy > 0.14:
+                            continue
+                        mx = (rd["cx"] + bd["cx"]) * 0.5
+                        my = (rd["cy"] + bd["cy"]) * 0.5
+                        if abs(mx - ref_x) > gate_x or abs(my - ref_y) > gate_y:
+                            continue
+                        dist_ref = abs(mx - ref_x) + abs(my - ref_y)
+                        mot_b = 1.0 + 3.5 * min(0.35, float(rd.get("mot") or 0.0) + float(bd.get("mot") or 0.0))
+                        sc = (rd["sc"] + bd["sc"]) * mot_b / (0.10 + dist_ref)
+                        if sc > best_sc:
+                            best_sc = sc
+                            best_pair = (rd, bd)
+                if best_pair is not None:
+                    rd, bd = best_pair
+                    dx = abs(rd["cx"] - bd["cx"])
+                    pair_dists.append(dx)
+                    prot_hs.append((float(rd.get("prot_h") or 0.12) + float(bd.get("prot_h") or 0.12)) * 0.5)
+                    if norm_focus == "blue":
+                        if dx <= 0.14:
+                            return (bd["cx"] * 0.68 + rd["cx"] * 0.32, bd["cy"] * 0.60 + rd["cy"] * 0.40)
+                        return (bd["cx"] * 0.60 + rd["cx"] * 0.40, bd["cy"] * 0.56 + rd["cy"] * 0.44)
+                    if norm_focus == "red":
+                        if dx <= 0.14:
+                            return (rd["cx"] * 0.68 + bd["cx"] * 0.32, rd["cy"] * 0.60 + bd["cy"] * 0.40)
+                        return (rd["cx"] * 0.60 + bd["cx"] * 0.40, rd["cy"] * 0.56 + bd["cy"] * 0.44)
+                    return ((bd["cx"] + rd["cx"]) * 0.5, (bd["cy"] + rd["cy"]) * 0.5)
+                if norm_focus == "blue":
+                    hero_list = det.get("blue_cands") or []
+                elif norm_focus == "red":
+                    hero_list = det.get("red_cands") or []
+                else:
+                    hero_list = (det.get("blue_cands") or []) + (det.get("red_cands") or [])
+                best_h = None
+                best_hsc = -1.0
+                for hc in hero_list:
+                    if abs(hc["cx"] - ref_x) <= gate_x * 0.85 and abs(hc["cy"] - ref_y) <= gate_y * 0.85:
+                        sc = hc["sc"] * (1.0 + 3.0 * min(0.35, float(hc.get("mot") or 0.0))) / (0.10 + abs(hc["cx"] - ref_x))
+                        if sc > best_hsc:
+                            best_hsc = sc
+                            best_h = hc
+                if best_h is not None:
+                    prot_hs.append(float(best_h.get("prot_h") or 0.12))
+                    return (float(best_h["cx"]), float(best_h["cy"]))
+                return None
+
+            p0 = _pick_at(seed_fi, anchor_x, anchor_y, 0, strict_init=True)
+            if p0 is None:
+                p0 = _pick_at(seed_fi, anchor_x, anchor_y, 4, strict_init=False)
+            if p0 is not None:
+                picked[seed_fi] = p0
+
+            lx, ly = picked[seed_fi] if picked[seed_fi] is not None else (anchor_x, anchor_y)
+            ms = 0
+            for fi in range(seed_fi + 1, n_f):
+                p = _pick_at(fi, lx, ly, ms)
+                if p is not None:
+                    picked[fi] = p
+                    lx, ly = p
+                    ms = 0
+                else:
+                    ms += 1
+
+            lx, ly = picked[seed_fi] if picked[seed_fi] is not None else (anchor_x, anchor_y)
+            ms = 0
+            for fi in range(seed_fi - 1, -1, -1):
+                p = _pick_at(fi, lx, ly, ms)
+                if p is not None:
+                    picked[fi] = p
+                    lx, ly = p
+                    ms = 0
+                else:
+                    ms += 1
+
+            valid_indices = [i for i, p in enumerate(picked) if p is not None]
             if not valid_indices:
+                if hint_xy is not None:
+                    hx_r, hy_r = round(hint_xy[0], 3), round(hint_xy[1], 3)
+                    return {
+                        "track_points": [[0.0, hx_r, hy_r], [round(max(0.2, float(duration)), 2), hx_r, hy_r]],
+                        "focus_x": hx_r,
+                        "focus_y": hy_r,
+                        "active_motion": round(sum(motion_vals) / float(max(1, len(motion_vals))), 2) if motion_vals else 0.0,
+                        "min_pair_dist": 0.50,
+                        "median_prot_h": 0.15,
+                        "p90_pair_dx": 0.14,
+                    }
                 # Only fall back to opponent-only detections if hero was NEVER seen across the whole cut
-                raw_samples = opp_fallback_samples
-                valid_indices = [i for i, s in enumerate(raw_samples) if s[1] is not None and s[2] is not None]
+                if norm_focus in ("blue", "red"):
+                    opp_key = "red_cands" if norm_focus == "blue" else "blue_cands"
+                    for fi, (_t_rel, det) in enumerate(frames_data):
+                        opp_list = det.get(opp_key) or []
+                        if opp_list:
+                            picked[fi] = (float(opp_list[0]["cx"]), float(opp_list[0]["cy"]))
+                    valid_indices = [i for i, p in enumerate(picked) if p is not None]
                 if not valid_indices:
                     return default_out
 
+            # Step 3: Linear interpolation + 5-sample median + Gaussian smooth + deadzone gimbal clamp
+            ts = [frames_data[i][0] for i in range(n_f)]
             xs: List[float] = []
             ys: List[float] = []
-            ts: List[float] = [s[0] for s in raw_samples]
-            for i in range(len(raw_samples)):
-                if raw_samples[i][1] is not None:
-                    xs.append(float(raw_samples[i][1]))  # type: ignore[arg-type]
-                    ys.append(float(raw_samples[i][2]))  # type: ignore[arg-type]
+            for i in range(n_f):
+                if picked[i] is not None:
+                    xs.append(float(picked[i][0]))  # type: ignore[index]
+                    ys.append(float(picked[i][1]))  # type: ignore[index]
                 else:
                     left_i = max((vi for vi in valid_indices if vi < i), default=None)
                     right_i = min((vi for vi in valid_indices if vi > i), default=None)
                     if left_i is not None and right_i is not None:
                         frac = (i - left_i) / float(right_i - left_i)
-                        xs.append(float(raw_samples[left_i][1]) * (1.0 - frac) + float(raw_samples[right_i][1]) * frac)  # type: ignore[arg-type]
-                        ys.append(float(raw_samples[left_i][2]) * (1.0 - frac) + float(raw_samples[right_i][2]) * frac)  # type: ignore[arg-type]
+                        xs.append(float(picked[left_i][0]) * (1.0 - frac) + float(picked[right_i][0]) * frac)  # type: ignore[index]
+                        ys.append(float(picked[left_i][1]) * (1.0 - frac) + float(picked[right_i][1]) * frac)  # type: ignore[index]
                     elif left_i is not None:
-                        xs.append(float(raw_samples[left_i][1]))  # type: ignore[arg-type]
-                        ys.append(float(raw_samples[left_i][2]))  # type: ignore[arg-type]
+                        xs.append(float(picked[left_i][0]))  # type: ignore[index]
+                        ys.append(float(picked[left_i][1]))  # type: ignore[index]
                     else:
-                        xs.append(float(raw_samples[right_i][1]))  # type: ignore[arg-type,index]
-                        ys.append(float(raw_samples[right_i][2]))  # type: ignore[arg-type,index]
+                        xs.append(float(picked[right_i][0]))  # type: ignore[index]
+                        ys.append(float(picked[right_i][1]))  # type: ignore[index]
 
             n_s = len(xs)
-            # 3-sample median outlier rejection so a misdetected referee frame never yanks camera off-center
             if n_s >= 3:
-                med_x = [sorted(xs[max(0, i - 1) : min(n_s, i + 2)])[len(xs[max(0, i - 1) : min(n_s, i + 2)]) // 2] for i in range(n_s)]
-                med_y = [sorted(ys[max(0, i - 1) : min(n_s, i + 2)])[len(ys[max(0, i - 1) : min(n_s, i + 2)]) // 2] for i in range(n_s)]
+                med_x = [sorted(xs[max(0, i - 2) : min(n_s, i + 3)])[len(xs[max(0, i - 2) : min(n_s, i + 3)]) // 2] for i in range(n_s)]
+                med_y = [sorted(ys[max(0, i - 2) : min(n_s, i + 3)])[len(ys[max(0, i - 2) : min(n_s, i + 3)]) // 2] for i in range(n_s)]
             else:
                 med_x, med_y = xs, ys
-            sm_x = [sum(med_x[max(0, i - 1) : min(n_s, i + 2)]) / float(min(n_s, i + 2) - max(0, i - 1)) for i in range(n_s)]
-            sm_y = [sum(med_y[max(0, i - 1) : min(n_s, i + 2)]) / float(min(n_s, i + 2) - max(0, i - 1)) for i in range(n_s)]
 
-            clamped_x = [max(0.16, min(0.84, sm_x[0]))]
-            clamped_y = [max(0.32, min(0.72, sm_y[0]))]
-            max_dx_per_s = 0.34
-            max_dy_per_s = 0.14
+            sm_x: List[float] = []
+            sm_y: List[float] = []
+            for i in range(n_s):
+                wsum = xsum = ysum = 0.0
+                for j in range(max(0, i - 3), min(n_s, i + 4)):
+                    gw = float(np.exp(-0.5 * ((j - i) / 1.6) ** 2))
+                    wsum += gw
+                    xsum += med_x[j] * gw
+                    ysum += med_y[j] * gw
+                sm_x.append(xsum / wsum)
+                sm_y.append(ysum / wsum)
+
+            clamped_x = [max(0.14, min(0.86, sm_x[0]))]
+            clamped_y = [max(0.32, min(0.70, sm_y[0]))]
+            dead_x, dead_y = 0.028, 0.024
+            max_dx_per_s, max_dy_per_s = 0.18, 0.08
             for i in range(1, n_s):
                 dt = max(0.05, ts[i] - ts[i - 1])
-                dx = max(-max_dx_per_s * dt, min(max_dx_per_s * dt, sm_x[i] - clamped_x[-1]))
-                dy = max(-max_dy_per_s * dt, min(max_dy_per_s * dt, sm_y[i] - clamped_y[-1]))
-                clamped_x.append(max(0.16, min(0.84, clamped_x[-1] + dx)))
-                clamped_y.append(max(0.32, min(0.72, clamped_y[-1] + dy)))
+                err_x = sm_x[i] - clamped_x[-1]
+                err_y = sm_y[i] - clamped_y[-1]
+                err_x = 0.0 if abs(err_x) <= dead_x else float(np.sign(err_x) * (abs(err_x) - dead_x))
+                err_y = 0.0 if abs(err_y) <= dead_y else float(np.sign(err_y) * (abs(err_y) - dead_y))
+                dx = max(-max_dx_per_s * dt, min(max_dx_per_s * dt, err_x))
+                dy = max(-max_dy_per_s * dt, min(max_dy_per_s * dt, err_y))
+                clamped_x.append(max(0.14, min(0.86, clamped_x[-1] + dx)))
+                clamped_y.append(max(0.32, min(0.70, clamped_y[-1] + dy)))
 
             pts = [[round(ts[i], 2), round(clamped_x[i], 3), round(clamped_y[i], 3)] for i in range(n_s)]
             avg_x = round(sum(clamped_x) / float(len(clamped_x)), 3)
             avg_y = round(sum(clamped_y) / float(len(clamped_y)), 3)
             mot_avg = round(sum(motion_vals) / float(max(1, len(motion_vals))), 2) if motion_vals else 0.0
             min_dist = round(min(pair_dists), 3) if pair_dists else 0.50
+            med_prot_h = round(float(np.median(prot_hs)), 3) if prot_hs else 0.15
+            p90_pair_dx = round(float(np.percentile(pair_dists, 90)), 3) if pair_dists else 0.14
             return {
                 "track_points": pts,
                 "focus_x": avg_x,
                 "focus_y": avg_y,
                 "active_motion": mot_avg,
                 "min_pair_dist": min_dist,
+                "median_prot_h": med_prot_h,
+                "p90_pair_dx": p90_pair_dx,
             }
         finally:
             cap.release()
@@ -1510,32 +1902,39 @@ def _scan_scoreboard_timeline_with_vision(
         samples: List[Tuple[float, Tuple[int, int, int, int], Any, float]] = []
         final_sb_zoom_start: Optional[float] = None
         try:
-            step = max(2.0, (w_en - w_st) / 46.0)
+            step = max(2.0, (w_en - w_st) / 76.0)
             t_cur = w_st
             while t_cur <= w_en - 0.3:
                 cap.set(cv2.CAP_PROP_POS_MSEC, t_cur * 1000.0)
                 ok, fr = cap.read()
-                if ok and fr is not None:
+                eff_t = t_cur
+                bb = _detect_scoreboard_bbox_in_frame(fr) if (ok and fr is not None) else None
+                if bb is None and t_cur + 0.65 <= w_en - 0.3:
+                    cap.set(cv2.CAP_PROP_POS_MSEC, (t_cur + 0.65) * 1000.0)
+                    ok2, fr2 = cap.read()
+                    if ok2 and fr2 is not None:
+                        bb2 = _detect_scoreboard_bbox_in_frame(fr2)
+                        if bb2 is not None:
+                            ok, fr, bb, eff_t = True, fr2, bb2, t_cur + 0.65
+                if ok and fr is not None and bb is not None:
                     fw = max(1, int(fr.shape[1]))
-                    bb = _detect_scoreboard_bbox_in_frame(fr)
-                    if bb is not None:
-                        w_ratio = (bb[2] - bb[0]) / float(fw)
-                        crop = fr[bb[1] : bb[3], bb[0] : bb[2]].copy()
-                        samples.append((t_cur, bb, crop, w_ratio))
-                        if t_cur >= w_en - 5.5 and w_ratio >= 0.35 and final_sb_zoom_start is None:
-                            # Fine-scan around zoom-in transition so camera pan settles cleanly
-                            probe_t = max(w_st, t_cur - 1.5)
-                            found_z: Optional[float] = None
-                            while probe_t <= w_en - 0.2:
-                                cap.set(cv2.CAP_PROP_POS_MSEC, probe_t * 1000.0)
-                                ok_p, fr_p = cap.read()
-                                if ok_p and fr_p is not None:
-                                    bb_p = _detect_scoreboard_bbox_in_frame(fr_p)
-                                    if bb_p is not None and ((bb_p[2] - bb_p[0]) / float(max(1, int(fr_p.shape[1])))) >= 0.40:
-                                        found_z = probe_t
-                                        break
-                                probe_t += 0.25
-                            final_sb_zoom_start = round(min(w_en - 0.8, (found_z if found_z is not None else t_cur) + 0.35), 2)
+                    w_ratio = (bb[2] - bb[0]) / float(fw)
+                    crop = fr[bb[1] : bb[3], bb[0] : bb[2]].copy()
+                    samples.append((eff_t, bb, crop, w_ratio))
+                    if eff_t >= w_en - 5.5 and w_ratio >= 0.35 and final_sb_zoom_start is None:
+                        # Fine-scan around zoom-in transition so camera pan settles cleanly
+                        probe_t = max(w_st, eff_t - 1.5)
+                        found_z: Optional[float] = None
+                        while probe_t <= w_en - 0.2:
+                            cap.set(cv2.CAP_PROP_POS_MSEC, probe_t * 1000.0)
+                            ok_p, fr_p = cap.read()
+                            if ok_p and fr_p is not None:
+                                bb_p = _detect_scoreboard_bbox_in_frame(fr_p)
+                                if bb_p is not None and ((bb_p[2] - bb_p[0]) / float(max(1, int(fr_p.shape[1])))) >= 0.40:
+                                    found_z = probe_t
+                                    break
+                            probe_t += 0.25
+                        final_sb_zoom_start = round(min(w_en - 0.8, (found_z if found_z is not None else eff_t) + 0.35), 2)
                 t_cur += step
         finally:
             cap.release()
@@ -1543,108 +1942,133 @@ def _scan_scoreboard_timeline_with_vision(
         if len(samples) < 6:
             return empty_res
 
-        cols = 8
-        rows = (len(samples) + cols - 1) // cols
-        tw_s, th_s = 160, 90
-        canvas = np.zeros((rows * th_s, cols * tw_s, 3), dtype=np.uint8)
-        for idx, (t_s, _bb, crop, _wr) in enumerate(samples):
-            tile = cv2.resize(crop, (tw_s, th_s), interpolation=cv2.INTER_CUBIC)
-            cv2.rectangle(tile, (0, 0), (50, 22), (0, 0, 0), -1)
-            cv2.putText(tile, f"{int(round(t_s)):02d}s", (4, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
-            r_i, c_i = divmod(idx, cols)
-            canvas[r_i * th_s : (r_i + 1) * th_s, c_i * tw_s : (c_i + 1) * tw_s] = tile
-
-        ok_enc, jpg_buf = cv2.imencode(".jpg", canvas, [cv2.IMWRITE_JPEG_QUALITY, 90])
-        if not ok_enc:
-            return empty_res
-        b64_img = base64.b64encode(jpg_buf.tobytes()).decode("ascii")
+        from concurrent.futures import ThreadPoolExecutor
+        from config.config import Config
+        from modules.sns.sns_copywriter import get_ai_model
 
         sb_prompt = (
             "This grid shows cropped Korean Hapkido digital scoreboards. Each tile has a yellow timestamp (seconds) at top-left, "
             "LEFT red number = red score (r), RIGHT blue number = blue score (b). "
             "Read EVERY tile left-to-right, top-to-bottom (do NOT skip tiles). "
+            "If a digit is partially blocked by an athlete's head/body, omit that tile rather than guessing. "
             "If the winner's number blinks as '승', use the integer score shown on adjacent tiles. "
             "Return ONLY JSON: {\"tiles\": [[t, r, b], ...], \"final_r\": int, \"final_b\": int}"
         )
 
-        from config.config import Config
-        from modules.sns.sns_copywriter import get_ai_model
-
-        raw_json = ""
-        if openai_key:
-            try:
-                raw_json = Config.call_openai_chat_rest(
-                    api_key=openai_key,
-                    model=get_ai_model("main"),
-                    messages=[
-                        {"role": "system", "content": "Return ONLY valid JSON."},
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}", "detail": "high"}},
-                                {"type": "text", "text": sb_prompt},
-                            ],
-                        },
-                    ],
-                    max_tokens=1500,
-                    temperature=0.0,
-                    reasoning_effort="low",
-                    response_format={"type": "json_object"},
-                    prompt_cache_key="lion_reel_sb_timeline",
-                    timeout=60,
-                )
-            except Exception as oai_err:
-                print(f"[Step 2] [ReelEditor] 전광판 타임라인 OpenAI 실패(Gemini 폴백): {oai_err}")
-
-        if not raw_json and api_key:
-            raw_json = Config.call_gemini_rest(
-                api_key=api_key,
-                model=get_gemini_model(),
-                user_parts=[
-                    {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
-                    {"text": sb_prompt},
-                ],
-                temperature=0.0,
-                max_output_tokens=1500,
-                thinking_level="low",
-                response_mime_type="application/json",
-                timeout=60,
-            )
-        if not raw_json:
+        # Split into crisp <=24-tile sheets (6x4, 200x112 tiles) to eliminate row-alignment drift on long matches
+        sheet_chunks = [samples[i : i + 24] for i in range(0, len(samples), 24)]
+        sheet_b64s: List[str] = []
+        for ch_s in sheet_chunks:
+            cols_s = 6
+            rows_s = (len(ch_s) + cols_s - 1) // cols_s
+            tw_s, th_s = 200, 112
+            canvas_s = np.zeros((rows_s * th_s, cols_s * tw_s, 3), dtype=np.uint8)
+            for idx_s, (t_s, _bb, crop, _wr) in enumerate(ch_s):
+                tile = cv2.resize(crop, (tw_s, th_s), interpolation=cv2.INTER_CUBIC)
+                cv2.rectangle(tile, (0, 0), (62, 26), (0, 0, 0), -1)
+                cv2.putText(tile, f"{int(round(t_s)):02d}s", (4, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 255, 255), 2)
+                r_i, c_i = divmod(idx_s, cols_s)
+                canvas_s[r_i * th_s : (r_i + 1) * th_s, c_i * tw_s : (c_i + 1) * tw_s] = tile
+            ok_enc, jpg_buf = cv2.imencode(".jpg", canvas_s, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            if ok_enc:
+                sheet_b64s.append(base64.b64encode(jpg_buf.tobytes()).decode("ascii"))
+        if not sheet_b64s:
             return empty_res
 
-        parsed = json.loads(_strip_json_fences(raw_json))
-        raw_tiles = parsed.get("tiles") if isinstance(parsed, dict) else None
-        raw_events = parsed.get("events") if isinstance(parsed, dict) else None
+        def _read_sb_sheet(b64_sh: str) -> Optional[Dict[str, Any]]:
+            raw_j = ""
+            if openai_key:
+                try:
+                    raw_j = Config.call_openai_chat_rest(
+                        api_key=openai_key,
+                        model=get_ai_model("main"),
+                        messages=[
+                            {"role": "system", "content": "Return ONLY valid JSON."},
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_sh}", "detail": "high"}},
+                                    {"type": "text", "text": sb_prompt},
+                                ],
+                            },
+                        ],
+                        max_tokens=1500,
+                        temperature=0.0,
+                        reasoning_effort="low",
+                        response_format={"type": "json_object"},
+                        prompt_cache_key="lion_reel_sb_timeline",
+                        timeout=60,
+                    )
+                except Exception as oai_err:
+                    print(f"[Step 2] [ReelEditor] 전광판 타임라인 OpenAI 실패(Gemini 폴백): {oai_err}")
+
+            if not raw_j and api_key:
+                try:
+                    raw_j = Config.call_gemini_rest(
+                        api_key=api_key,
+                        model=get_gemini_model(),
+                        user_parts=[
+                            {"inline_data": {"mime_type": "image/jpeg", "data": b64_sh}},
+                            {"text": sb_prompt},
+                        ],
+                        temperature=0.0,
+                        max_output_tokens=1500,
+                        thinking_level="low",
+                        response_mime_type="application/json",
+                        timeout=60,
+                    )
+                except Exception as gem_err:
+                    print(f"[Step 2] [ReelEditor] 전광판 타임라인 Gemini 실패: {gem_err}")
+            if not raw_j:
+                return None
+            try:
+                p_sh = json.loads(_strip_json_fences(raw_j))
+                return p_sh if isinstance(p_sh, dict) else None
+            except Exception:
+                return None
+
+        if len(sheet_b64s) == 1:
+            parsed_sheets = [_read_sb_sheet(sheet_b64s[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(3, len(sheet_b64s))) as pool:
+                parsed_sheets = list(pool.map(_read_sb_sheet, sheet_b64s))
+
         cleaned_ev: List[Tuple[float, int, int]] = []
-        if isinstance(raw_tiles, list) and raw_tiles:
-            for item_t in raw_tiles:
-                if isinstance(item_t, (list, tuple)) and len(item_t) >= 3:
-                    try:
-                        ev_t, ev_r, ev_b = float(item_t[0]), int(item_t[1]), int(item_t[2])
-                    except (TypeError, ValueError):
+        parsed: Dict[str, Any] = {}
+        for p_sh in parsed_sheets:
+            if not isinstance(p_sh, dict):
+                continue
+            parsed = p_sh  # last sheet carries final_r / final_b
+            raw_tiles = p_sh.get("tiles")
+            raw_events = p_sh.get("events")
+            if isinstance(raw_tiles, list) and raw_tiles:
+                for item_t in raw_tiles:
+                    if isinstance(item_t, (list, tuple)) and len(item_t) >= 3:
+                        try:
+                            ev_t, ev_r, ev_b = float(item_t[0]), int(item_t[1]), int(item_t[2])
+                        except (TypeError, ValueError):
+                            continue
+                    elif isinstance(item_t, dict):
+                        try:
+                            ev_t, ev_r, ev_b = float(item_t["t"]), int(item_t["r"]), int(item_t["b"])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                    else:
                         continue
-                elif isinstance(item_t, dict):
+                    if ev_r < 0 or ev_b < 0 or ev_r > 40 or ev_b > 40:
+                        continue
+                    cleaned_ev.append((ev_t, ev_r, ev_b))
+            elif isinstance(raw_events, list) and raw_events:
+                for ev in raw_events:
+                    if not isinstance(ev, dict):
+                        continue
                     try:
-                        ev_t, ev_r, ev_b = float(item_t["t"]), int(item_t["r"]), int(item_t["b"])
+                        ev_t, ev_r, ev_b = float(ev["t"]), int(ev["r"]), int(ev["b"])
                     except (KeyError, TypeError, ValueError):
                         continue
-                else:
-                    continue
-                if ev_r < 0 or ev_b < 0 or ev_r > 40 or ev_b > 40:
-                    continue
-                cleaned_ev.append((ev_t, ev_r, ev_b))
-        elif isinstance(raw_events, list) and raw_events:
-            for ev in raw_events:
-                if not isinstance(ev, dict):
-                    continue
-                try:
-                    ev_t, ev_r, ev_b = float(ev["t"]), int(ev["r"]), int(ev["b"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if ev_r < 0 or ev_b < 0 or ev_r > 40 or ev_b > 40:
-                    continue
-                cleaned_ev.append((ev_t, ev_r, ev_b))
+                    if ev_r < 0 or ev_b < 0 or ev_r > 40 or ev_b > 40:
+                        continue
+                    cleaned_ev.append((ev_t, ev_r, ev_b))
         if not cleaned_ev:
             return empty_res
         cleaned_ev.sort(key=lambda x: x[0])
@@ -1668,7 +2092,7 @@ def _scan_scoreboard_timeline_with_vision(
             db = ev_b - last_b
             dh = dr if norm_focus == "red" else db
             do = db if norm_focus == "red" else dr
-            if 0 < dh <= 4 and dh >= do:
+            if 0 < dh <= 4:
                 hero_score_jumps.append({
                     "prev_t": float(prev_same_t),
                     "jump_t": float(ev_t),
@@ -1687,8 +2111,9 @@ def _scan_scoreboard_timeline_with_vision(
             final_b = int(parsed.get("final_b")) if parsed.get("final_b") is not None else None
         except (TypeError, ValueError):
             final_r = final_b = None
-        if (final_r is None or final_b is None) and last_r is not None and last_b is not None:
-            final_r, final_b = last_r, last_b
+        if last_r is not None and last_b is not None:
+            if final_r is None or final_b is None or final_r < last_r or final_b < last_b:
+                final_r, final_b = last_r, last_b
 
         final_score: Optional[Tuple[int, int]] = (final_r, final_b) if (final_r is not None and final_b is not None) else None
         hero_won: Optional[bool] = None
@@ -1769,6 +2194,261 @@ def _refine_and_verify_match_highlights(
         return any(lo <= t_val <= hi for lo, hi in opponent_score_windows)
 
     ceremony_end_bound = (float(final_sb_clip["start_sec"]) - 0.5) if final_sb_clip else (w_en - 0.8)
+    is_strike_first = (
+        norm_focus in ("blue", "red")
+        and any(isinstance(h, dict) and bool(h.get("strike_first")) for h in (raw_highlights or []))
+    )
+    if is_strike_first:
+        clean_ath_sf = str(athlete_name or "").strip()
+        hero_label_sf = f"청 {clean_ath_sf}" if (norm_focus == "blue" and clean_ath_sf) else (
+            f"홍 {clean_ath_sf}" if (norm_focus == "red" and clean_ath_sf) else ("청선수" if norm_focus == "blue" else "홍선수")
+        )
+        sf_actions: List[Dict[str, Any]] = []
+        sf_ceremonies: List[Dict[str, Any]] = []
+        opp_attack_pairs_sf: List[Tuple[float, float]] = []
+        cer_finish_from_meta: Optional[float] = None
+        cer_winner_from_meta: str = ""
+        for h in (raw_highlights or []):
+            if not isinstance(h, dict):
+                continue
+            if h.get("ceremony_finish_sec") is not None and cer_finish_from_meta is None:
+                try:
+                    cer_finish_from_meta = float(h["ceremony_finish_sec"])
+                except (TypeError, ValueError):
+                    pass
+            if h.get("ceremony_winner") and not cer_winner_from_meta:
+                cer_winner_from_meta = str(h.get("ceremony_winner") or "").strip().lower()
+            raw_opp_p = h.get("opp_attack_pairs")
+            if isinstance(raw_opp_p, list) and not opp_attack_pairs_sf:
+                for p_it in raw_opp_p:
+                    if isinstance(p_it, (list, tuple)) and len(p_it) >= 2:
+                        try:
+                            opp_attack_pairs_sf.append((float(p_it[0]), float(p_it[1])))
+                        except (TypeError, ValueError):
+                            pass
+            elif isinstance(h.get("opp_attack_times"), list) and not opp_attack_pairs_sf:
+                for t_it in h["opp_attack_times"]:
+                    try:
+                        tf = float(t_it)
+                        opp_attack_pairs_sf.append((tf, tf))
+                    except (TypeError, ValueError):
+                        pass
+            item = dict(h)
+            item["media_path"] = video_path
+            item["media_type"] = "video"
+            item["video_duration"] = total_dur
+            if item.get("is_ceremony"):
+                sf_ceremonies.append(item)
+            else:
+                st_f = max(w_st, float(item.get("start_sec") or 0.0))
+                en_f = min(ceremony_end_bound, max(st_f + 1.2, float(item.get("end_sec") or (st_f + 2.2))))
+                if item.get("hard_end_sec") is not None:
+                    try:
+                        en_f = min(en_f, max(st_f + 0.9, float(item["hard_end_sec"])))
+                    except (TypeError, ValueError):
+                        pass
+                item["start_sec"] = round(st_f, 2)
+                item["end_sec"] = round(en_f, 2)
+                item["duration"] = round(max(1.2, en_f - st_f), 2)
+                item["scorer"] = norm_focus
+                # Keep sb_confirmed_hero_pts=0 so microscope can always reject false throws / occlusions / blocked kicks
+                item["sb_confirmed_hero_pts"] = 0
+                imp_val_sf = float(item.get("impact_sec") if item.get("impact_sec") is not None else (st_f + en_f) * 0.5)
+                item["impact_sec"] = round(imp_val_sf, 2)
+                # Soft auxiliary scoreboard corroboration only (tolerates ~3.2s scan step + ~2.4s scorekeeper click lag)
+                for j in hero_score_jumps:
+                    if (float(j["prev_t"]) - 3.4) <= imp_val_sf <= (float(j["jump_t"]) - 0.1) and (float(j["jump_t"]) - imp_val_sf) <= 5.6:
+                        item["sb_corroborated_pts"] = int(j["points"])
+                        item["sb_score_before"] = str(j.get("score_before") or "")
+                        item["sb_score_after"] = str(j.get("score_after") or "")
+                        break
+                if (
+                    str(item.get("action_tag") or "").lower() == "throw_score"
+                    and _in_opp_window(imp_val_sf)
+                    and not item.get("sb_corroborated_pts")
+                ):
+                    item["needs_strict_throw_check"] = True
+                sf_actions.append(item)
+
+        # Hybrid Recall Safety Net (0 extra API cost): inject any uncovered hero scoreboard jump
+        # into the Strike-First candidate pool with sb_confirmed_hero_pts=0 so the zoomed microscope
+        # visually verifies EVERY hero scoring moment (while still rejecting pause adjustments & occlusions!).
+        injected_sb_count = 0
+        for j in hero_score_jumps:
+            prev_t = float(j["prev_t"])
+            jump_t = float(j["jump_t"])
+            j_pts = int(j["points"])
+            if jump_t >= ceremony_end_bound + 0.2:
+                continue
+            already_covered = any(
+                str(a.get("action_tag") or "").lower() != "throw_score"
+                and (prev_t - 3.2) <= float(a.get("impact_sec") or a.get("start_sec") or 0.0) <= (jump_t - 0.25)
+                and (jump_t - float(a.get("impact_sec") or a.get("start_sec") or 0.0)) <= 5.5
+                for a in sf_actions
+            )
+            if already_covered:
+                continue
+            s_hi_rec = min(ceremony_end_bound - 0.25, max(w_st + 2.0, jump_t - 0.65))
+            s_lo_rec = max(w_st, min(prev_t - 1.90, s_hi_rec - 2.6))
+            if s_hi_rec - s_lo_rec > 4.6:
+                s_lo_rec = max(w_st, s_hi_rec - 4.6)
+            if s_hi_rec <= s_lo_rec + 1.0:
+                continue
+            mid_rec = round(0.5 * (s_lo_rec + s_hi_rec), 2)
+            sf_actions.append({
+                "media_path": video_path,
+                "media_type": "video",
+                "video_duration": total_dur,
+                "start_sec": round(s_lo_rec, 2),
+                "end_sec": round(s_hi_rec, 2),
+                "duration": round(max(1.5, s_hi_rec - s_lo_rec), 2),
+                "impact_sec": mid_rec,
+                "action_tag": "head_kick" if j_pts >= 2 else "body_kick",
+                "reason_ko": f"득점 구간 정밀 확인({j.get('score_before','')}->{j.get('score_after','')})",
+                "impact_score": 10 if j_pts >= 2 else 9,
+                "caption_hint_ko": "",
+                "is_climax": False,
+                "scorer": norm_focus,
+                "points": j_pts,
+                "needs_replay": j_pts >= 2,
+                "strike_first": True,
+                "sb_recall_candidate": True,
+                "sb_confirmed_hero_pts": 0,
+                "sb_corroborated_pts": j_pts,
+                "sb_prev_t": prev_t,
+                "sb_jump_t": jump_t,
+                "sb_score_before": str(j.get("score_before") or ""),
+                "sb_score_after": str(j.get("score_after") or ""),
+                "opp_attack_pairs": list(opp_attack_pairs_sf),
+                "opp_attack_times": [round(p[0], 2) for p in opp_attack_pairs_sf],
+            })
+            injected_sb_count += 1
+
+        if opp_attack_pairs_sf:
+            for a_it in sf_actions:
+                if not a_it.get("opp_attack_pairs"):
+                    a_it["opp_attack_pairs"] = list(opp_attack_pairs_sf)
+
+        if len(sf_actions) > 10:
+            sf_actions.sort(
+                key=lambda x: (
+                    -(1 if int(x.get("sb_corroborated_pts") or 0) > 0 else 0),
+                    -(1 if not x.get("sb_recall_candidate") else 0),
+                    -int(x.get("points") or 1),
+                    -int(x.get("impact_score") or 7),
+                    float(x.get("impact_sec") or x.get("start_sec") or 0.0),
+                )
+            )
+            sf_actions = sf_actions[:10]
+        sf_actions.sort(key=lambda x: float(x.get("impact_sec") or x.get("start_sec") or 0.0))
+
+        # Strike-First focused sparring skips the long bowing ceremony VIDEO cut (per user preference:
+        # focus 20-30s runtime on pure scoring highlights + crisp ending snapshot PHOTO card only!).
+        cer_finish_sec_sf: Optional[float] = cer_finish_from_meta
+        c_winner_sf = cer_winner_from_meta
+        if sf_ceremonies:
+            c_src = sf_ceremonies[-1]
+            c_st_sf = max(w_st, float(c_src.get("start_sec") or (ceremony_end_bound - 3.6)))
+            c_en_sf = min(ceremony_end_bound, float(c_src.get("end_sec") or (c_st_sf + 3.0)))
+            cer_finish_sec_sf = round(0.5 * (c_st_sf + c_en_sf), 2)
+            if not c_winner_sf:
+                c_winner_sf = str(c_src.get("ceremony_winner") or "").strip().lower()
+        elif cer_finish_sec_sf is None and (w_en - w_st) >= 30.0:
+            cer_finish_sec_sf = round(max(w_st + 2.0, ceremony_end_bound - 2.4), 2)
+
+        hero_won_sf: Optional[bool] = sb_hero_won
+        if hero_won_sf is None and c_winner_sf in ("blue", "red"):
+            hero_won_sf = (c_winner_sf == norm_focus)
+        fs_pair = sb_scan.get("final_score")
+
+        if sf_actions and use_ai and use_vision:
+            cer_guard_sf = (
+                max(w_st + 5.0, float(cer_finish_sec_sf) - 2.2)
+                if cer_finish_sec_sf is not None
+                else (ceremony_end_bound - 0.5)
+            )
+            act_upgraded_sf = _inspect_scoring_impacts_with_vision(
+                video_path=video_path,
+                action_cuts=sf_actions[:10],
+                total_dur=total_dur,
+                focus_athlete=norm_focus,
+                athlete_name=clean_ath_sf,
+                window_start=w_st,
+                window_end=w_en,
+                cer_guard=cer_guard_sf,
+                use_ai=use_ai,
+                use_vision=use_vision,
+            )
+            if not act_upgraded_sf and sf_actions:
+                fb_kicks = [
+                    x for x in sf_actions
+                    if str(x.get("action_tag") or "").lower() != "throw_score"
+                    and not x.get("sb_recall_candidate")
+                ]
+                fb_pool = fb_kicks if fb_kicks else list(sf_actions)
+                fb_pool.sort(
+                    key=lambda x: (
+                        -(1 if x.get("sb_corroborated_pts") else 0),
+                        -int(x.get("points") or 1),
+                        -int(x.get("impact_score") or 7),
+                        float(x.get("impact_sec") or x.get("start_sec") or 0.0),
+                    )
+                )
+                act_upgraded_sf = fb_pool[:2]
+                print(
+                    f"[Step 2] [ReelEditor] 타격 직접 판독 현미경 전체 제외 폴백 -> "
+                    f"1차 확정 킥 후보 {len(act_upgraded_sf)}건 보존"
+                )
+        else:
+            act_upgraded_sf = list(sf_actions[:10])
+
+        # Deduplicate close impacts (< 1.8s), prioritizing true 2pt strikes & scoreboard-corroborated real scores
+        act_upgraded_sf.sort(
+            key=lambda x: (
+                -(1 if int(x.get("max_single_strike_pts") or 0) >= 2 else 0),
+                -(1 if int(x.get("sb_corroborated_pts") or 0) > 0 else 0),
+                -int(x.get("points") or 0),
+                -int(x.get("impact_score") or 7),
+                float(x.get("impact_sec") or x.get("start_sec") or 0.0),
+            )
+        )
+        dedup_sf: List[Dict[str, Any]] = []
+        for it_sf in act_upgraded_sf:
+            t_sf = float(it_sf.get("impact_sec") if it_sf.get("impact_sec") is not None else it_sf.get("start_sec") or 0.0)
+            if any(abs(t_sf - float(k.get("impact_sec") if k.get("impact_sec") is not None else k.get("start_sec") or 0.0)) < 1.8 for k in dedup_sf):
+                continue
+            dedup_sf.append(it_sf)
+
+        max_act_sf = max(1, min(10, max_keep))
+        dedup_sf = dedup_sf[:max_act_sf]
+        dedup_sf.sort(key=lambda x: float(x.get("start_sec") or 0.0))
+        res_sf = list(dedup_sf)
+        if res_sf:
+            for it_r in res_sf:
+                it_r["hero_won"] = hero_won_sf
+                it_r["hero_label"] = hero_label_sf
+            if isinstance(fs_pair, (tuple, list)) and len(fs_pair) == 2:
+                res_sf[-1]["final_score"] = (int(fs_pair[0]), int(fs_pair[1]))
+            if cer_finish_sec_sf is not None:
+                res_sf[-1]["ceremony_finish_sec"] = cer_finish_sec_sf
+            best_sf = max(
+                res_sf,
+                key=lambda x: (
+                    int(x.get("max_single_strike_pts") or 0) >= 2,
+                    str(x.get("primary_strike_type") or "") in ("head_kick", "throw_score", "crouch_spin_kick"),
+                    int(x.get("points") or 0) >= 2,
+                    int(x.get("sb_corroborated_pts") or 0) > 0,
+                    int(x.get("impact_score") or 7),
+                    float(x.get("start_sec") or 0.0),
+                ),
+            )
+            best_sf["is_climax"] = True
+        print(
+            f"[Step 2] [ReelEditor] 타격 직접 판독 정밀 검증 완료: 후보 {len(sf_actions)}건"
+            f"(득점보강 +{injected_sb_count}건) -> 검증 통과 {len(res_sf)}건 (인사영상 제외·엔딩사진 유지, 상태: 성공)"
+        )
+        return res_sf
+
     last_hero_jump_t = max((float(j["jump_t"]) for j in hero_score_jumps), default=0.0)
     if hero_score_jumps and (ceremony_end_bound - last_hero_jump_t) >= 8.0:
         # Match ended early inside the recording (e.g. 6:0 at 68s in an 84s clip) — anchor to arm-raise & bow!
@@ -2374,7 +3054,7 @@ def _refine_and_verify_match_highlights(
                     eff_pts = max(eff_pts, 1)
             if sb_pts > 0 and not is_ceremony:
                 imp_sc = max(imp_sc, 10 if eff_pts >= 2 else 9)
-                if not cap_ko or any(bad in cap_ko for bad in ("대치", "탐색", "공격을 시도", "대기", "중단", "기다립", "정리", "불확실", "확인 불가", "확인불가", "넘어짐", "엉켜")):
+                if not cap_ko or any(bad in cap_ko for bad in ("대치", "탐색", "공격을 시도", "대기", "중단", "기다립", "정리", "재개", "준비", "경기 장면", "불확실", "확인 불가", "확인불가", "넘어짐", "엉켜")):
                     cap_ko = f"{hero_label} +{min(2, eff_pts)}점 결정타!" if eff_pts >= 2 else f"{hero_label} 날카로운 득점!"
             eff_pts = min(2, eff_pts)
             if eff_pts >= 2 and not is_ceremony:
@@ -2561,8 +3241,10 @@ def _inspect_scoring_impacts_with_vision(
     w_st = max(0.0, float(window_start or 0.0))
     w_en = total_dur if window_end is None else min(total_dur, float(window_end))
     eff_cer_guard = min(w_en - 0.3, float(cer_guard)) if cer_guard is not None else (w_en - 0.3)
-    target_cuts = cuts_in[:6]
-    extra_cuts = cuts_in[6:]
+    target_cuts = cuts_in[:10]
+    extra_cuts = cuts_in[10:]
+    any_strike_first = any(bool(c.get("strike_first")) for c in target_cuts)
+    any_sb_confirmed = any(int(c.get("sb_confirmed_hero_pts") or 0) > 0 for c in target_cuts)
 
     try:
         import cv2
@@ -2571,7 +3253,8 @@ def _inspect_scoring_impacts_with_vision(
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
             return cuts_in
-        n_frames_per_cut, cols, sub_rows, tile_w, tile_h = 16, 4, 4, 320, 240
+        n_frames_per_cut, cols, sub_rows = 16, 4, 4
+        tile_w, tile_h = (360, 270) if any_strike_first else (320, 240)
         cut_images_b64: List[str] = []
         scan_ranges: List[Tuple[float, float]] = []
         try:
@@ -2588,7 +3271,36 @@ def _inspect_scoring_impacts_with_vision(
             for r_i, cut in enumerate(target_cuts):
                 sb_jump = cut.get("sb_jump_t")
                 sb_prev = cut.get("sb_prev_t")
-                if sb_jump is not None:
+                is_sb_recall = bool(cut.get("sb_recall_candidate"))
+                if is_sb_recall and sb_jump is not None:
+                    j_t = float(sb_jump)
+                    p_t = float(sb_prev) if sb_prev is not None else (j_t - 3.3)
+                    s_hi = min(eff_cer_guard, max(w_st + 1.8, j_t - 0.65))
+                    s_lo = max(w_st, min(p_t - 1.90, s_hi - 2.6))
+                    # Trim scan end before any known post-exchange opponent counter-throw so it doesn't flood the sheet
+                    opp_p_rec = cut.get("opp_attack_pairs")
+                    if isinstance(opp_p_rec, list):
+                        for op_it in opp_p_rec:
+                            if isinstance(op_it, (list, tuple)) and len(op_it) >= 2:
+                                try:
+                                    o_imp_r, o_st_r = float(op_it[0]), float(op_it[1])
+                                except (TypeError, ValueError):
+                                    continue
+                                if (p_t + 0.6) <= o_imp_r <= (j_t + 1.2):
+                                    s_hi = min(s_hi, max(s_lo + 2.2, min(o_st_r, o_imp_r - 0.35) + 0.45))
+                    if s_hi - s_lo > 4.6:
+                        s_lo = max(w_st, s_hi - 4.6)
+                    if s_hi < s_lo + 1.8:
+                        s_lo = max(w_st, min(s_lo, float(cut.get("start_sec") or 0.0)))
+                        s_hi = min(eff_cer_guard, max(s_lo + 2.0, float(cut.get("end_sec") or (s_lo + 2.4))))
+                elif bool(cut.get("strike_first")) and cut.get("impact_sec") is not None:
+                    imp_c = float(cut["impact_sec"])
+                    s_lo = max(w_st, imp_c - 1.25)
+                    s_hi = min(eff_cer_guard, imp_c + 1.35)
+                    if s_hi < s_lo + 1.6:
+                        s_lo = max(w_st, min(s_lo, float(cut.get("start_sec") or 0.0)))
+                        s_hi = min(eff_cer_guard, max(s_lo + 1.8, float(cut.get("end_sec") or (s_lo + 2.2))))
+                elif sb_jump is not None:
                     j_t = float(sb_jump)
                     p_t = float(sb_prev) if sb_prev is not None else (j_t - 3.2)
                     if cut.get("sb_split_jumps") and cut.get("sb_first_jump_t") is not None:
@@ -2609,49 +3321,70 @@ def _inspect_scoring_impacts_with_vision(
                     s_lo = max(w_st, float(cut.get("start_sec") or 0.0))
                     s_hi = min(eff_cer_guard, max(s_lo + 2.0, float(cut.get("end_sec") or (s_lo + 2.6))))
                 scan_ranges.append((round(s_lo, 2), round(s_hi, 2)))
-                step_t = (s_hi - s_lo) / float(max(1, n_frames_per_cut - 1))
+                cur_cols = 5 if (is_sb_recall and (s_hi - s_lo) > 3.1) else cols
+                cur_rows = sub_rows
+                cur_n_frames = cur_cols * cur_rows
+                cur_tw, cur_th = (320, 240) if cur_cols == 5 else (tile_w, tile_h)
+                step_t = (s_hi - s_lo) / float(max(1, cur_n_frames - 1))
 
-                canvas = np.zeros((sub_rows * tile_h, cols * tile_w, 3), dtype=np.uint8)
-                last_cx, last_cy = 0.50, 0.54
-                has_init_center = False
-                for f_i in range(n_frames_per_cut):
+                micro_trk = compute_dynamic_athlete_track(
+                    video_path,
+                    start_sec=s_lo,
+                    duration=max(0.5, s_hi - s_lo),
+                    focus_athlete=norm_focus,
+                )
+                micro_pts = list(micro_trk.get("track_points") or [])
+                canvas = np.zeros((cur_rows * cur_th, cur_cols * cur_tw, 3), dtype=np.uint8)
+                last_cx, last_cy = float(micro_trk.get("focus_x") or 0.50), float(micro_trk.get("focus_y") or 0.54)
+                has_init_center = bool(micro_pts)
+                for f_i in range(cur_n_frames):
                     t_s = max(0.0, min(max(0.0, total_dur - 0.08), s_lo + f_i * step_t))
                     cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(round(t_s * fps))))
                     ok, fr = cap.read()
                     if not ok or fr is None:
                         continue
-                    det = _detect_athletes_in_frame_detailed(fr)
-                    rd, bd = det.get("red"), det.get("blue")
-                    if rd and bd and abs(rd["cx"] - bd["cx"]) <= 0.38:
-                        cand_cx = (rd["cx"] + bd["cx"]) * 0.5
-                        cand_cy = (rd["body_y"] + bd["body_y"]) * 0.5
-                        if has_init_center:
-                            last_cx = 0.55 * cand_cx + 0.45 * last_cx
-                            last_cy = 0.55 * cand_cy + 0.45 * last_cy
+                    if micro_pts:
+                        t_rel_m = max(0.0, t_s - s_lo)
+                        if len(micro_pts) == 1:
+                            last_cx, last_cy = float(micro_pts[0][1]), float(micro_pts[0][2])
                         else:
-                            last_cx, last_cy = cand_cx, cand_cy
-                            has_init_center = True
-                    elif rd or bd:
-                        one = rd if rd else bd
-                        cand_cx, cand_cy = float(one["cx"]), float(one["body_y"])
-                        if (not has_init_center) or abs(cand_cx - last_cx) <= 0.16:
+                            from modules.sns.shorts_maker import _eval_piecewise_linear
+
+                            last_cx = _eval_piecewise_linear([(float(p[0]), float(p[1])) for p in micro_pts], t_rel_m, last_cx)
+                            last_cy = _eval_piecewise_linear([(float(p[0]), float(p[2])) for p in micro_pts], t_rel_m, last_cy)
+                    else:
+                        det = _detect_athletes_in_frame_detailed(fr)
+                        rd, bd = det.get("red"), det.get("blue")
+                        if rd and bd and abs(rd["cx"] - bd["cx"]) <= 0.38:
+                            cand_cx = (rd["cx"] + bd["cx"]) * 0.5
+                            cand_cy = (rd["body_y"] + bd["body_y"]) * 0.5
                             if has_init_center:
-                                last_cx = 0.50 * cand_cx + 0.50 * last_cx
-                                last_cy = 0.50 * cand_cy + 0.50 * last_cy
+                                last_cx = 0.55 * cand_cx + 0.45 * last_cx
+                                last_cy = 0.55 * cand_cy + 0.45 * last_cy
                             else:
                                 last_cx, last_cy = cand_cx, cand_cy
                                 has_init_center = True
+                        elif rd or bd:
+                            one = rd if rd else bd
+                            cand_cx, cand_cy = float(one["cx"]), float(one["body_y"])
+                            if (not has_init_center) or abs(cand_cx - last_cx) <= 0.16:
+                                if has_init_center:
+                                    last_cx = 0.50 * cand_cx + 0.50 * last_cx
+                                    last_cy = 0.50 * cand_cy + 0.50 * last_cy
+                                else:
+                                    last_cx, last_cy = cand_cx, cand_cy
+                                    has_init_center = True
                     x0 = max(0, min(fw - cw_z, int(round(last_cx * fw - cw_z * 0.5))))
                     y0 = max(0, min(fh - ch_z, int(round(last_cy * fh - ch_z * 0.54))))
                     crop = fr[y0 : y0 + ch_z, x0 : x0 + cw_z]
-                    tile = cv2.resize(crop, (tile_w, tile_h), interpolation=cv2.INTER_LINEAR)
+                    tile = cv2.resize(crop, (cur_tw, cur_th), interpolation=cv2.INTER_LINEAR)
                     # Timestamp & cut badge
-                    sr_i, c_i = divmod(f_i, cols)
+                    sr_i, c_i = divmod(f_i, cur_cols)
                     cv2.rectangle(tile, (0, 0), (118 if f_i == 0 else 86, 28), (220, 38, 38) if f_i == 0 else (0, 0, 0), -1)
                     lbl = f"C{r_i + 1} {t_s:05.2f}s" if f_i == 0 else f"{t_s:05.2f}s"
                     cv2.putText(tile, lbl, (5, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (255, 255, 255) if f_i == 0 else (0, 255, 255), 1, cv2.LINE_AA)
-                    cv2.rectangle(tile, (0, 0), (tile_w - 1, tile_h - 1), (60, 75, 95), 1)
-                    canvas[sr_i * tile_h : (sr_i + 1) * tile_h, c_i * tile_w : (c_i + 1) * tile_w] = tile
+                    cv2.rectangle(tile, (0, 0), (cur_tw - 1, cur_th - 1), (60, 75, 95), 1)
+                    canvas[sr_i * cur_th : (sr_i + 1) * cur_th, c_i * cur_tw : (c_i + 1) * cur_tw] = tile
                 ok_enc, jpg_buf = cv2.imencode(".jpg", canvas, [cv2.IMWRITE_JPEG_QUALITY, 90])
                 if not ok_enc:
                     return cuts_in
@@ -2669,108 +3402,210 @@ def _inspect_scoring_impacts_with_vision(
             )
         )
         hero_desc = "RED (빨간 호구·헤드기어)" if norm_focus == "red" else "BLUE (파란 호구·헤드기어)"
-        cut_meta_lines = []
-        for idx_c, cut in enumerate(target_cuts):
-            sb_pts_i = int(cut.get("sb_confirmed_hero_pts") or 0)
-            sb_note = f"scoreboard_delta=+{sb_pts_i} ({cut.get('sb_score_before','')}->{cut.get('sb_score_after','')})" if sb_pts_i > 0 else "scoreboard_delta=unknown"
-            cut_meta_lines.append(f"  - C{idx_c + 1} (Image {idx_c + 1}): scan=[{scan_ranges[idx_c][0]:.2f}s..{scan_ranges[idx_c][1]:.2f}s], {sb_note}")
-
-        micro_prompt = (
-            f"You are an official Korean Hapkido (합기도) sparring referee & highlight editor inspecting {len(target_cuts)} separate high-res images — Image 1 = C1, Image 2 = C2, ... C{len(target_cuts)}.\n"
-            f"HERO athlete is {hero_desc} ('{hero_kor}').\n"
-            "Each image is a crisp 4x4 grid (16 frames, ~0.16-0.25s step, zoomed on the fighters) with exact yellow timestamps (seconds).\n"
-            "Scoreboard updates are DELAYED 0.8-3.0 seconds AFTER physical contact — ALWAYS report the EXACT FIRST-CONTACT / INITIATION timestamp when HERO's foot strikes or initiates the throw/sweep!\n\n"
-            "[OFFICIAL HAPKIDO SPARRING SCORING & WARNING RULES]\n"
-            "1. body_kick (+1 pt, hit_zone='body'): Standing kick landing on opponent's chest protector (호구) WITHOUT grabbing.\n"
-            "2. head_kick (+2 pt, hit_zone='head'): STANDING high kick where HERO stands on one leg and HERO's kicking foot rises to opponent's upper chest/shoulder/headgear/face (헤드기어/얼굴). Under official Hapkido rules, even a light graze/brush of the opponent's headgear (헤드기어 스침) counts as a +2pt high kick (상단 차기). Fast high kicks peak for ONLY 1-2 frames (0.15-0.25s) — inspect EVERY frame carefully! Always write '상단 차기!' or '상단 차기 적중!' in caption_ko (NEVER write '상단 헤드기어'). NEVER classify a grapple/throw or low ground sweep as head_kick!\n"
-            "3. throw_score (+2 pt, hit_zone='throw'): Standing leg-catch throw (방족술 넘기기) or clinch throw (넘기기/메치기) sending opponent down onto the mat (even if HERO follows/lands on top). Report impact_sec at the throw/lift initiation moment (just BEFORE opponent hits the mat), NOT after both are lying still!\n"
-            "4. crouch_spin_kick (+2 pt, hit_zone='throw'): Crouching/low spinning kick/sweep (앉아 뒤돌려차기 / 앉아서 뒤돌려차기) where HERO intentionally drops low onto hands/knees on the mat while spinning their leg to kick or sweep opponent down! Under official Hapkido rules, even if the opponent does not fully fall flat, clipping low and causing the opponent to lose balance or touch a hand to the mat (하단 맞고 중심 잃어 손이 바닥에 닿음) counts as +2pt 앉아 뒤돌려차기! Always name this '앉아 뒤돌려차기!' in caption_ko (NEVER '걸기', '낮은 자세', or '상단 헤드기어')!\n"
-            "5. score_2pt (+2 pt, hit_zone='body'): Neutral +2 pt score ONLY if scoreboard_delta >= +2 is confirmed and the exact technique is genuinely occluded — NEVER guess head_kick when unsure!\n"
-            "6. MULTI-HIT 1+1 SPLIT RULE: Scorekeepers frequently enter a single +2pt head kick or rapid high-kick exchange as two consecutive +1 clicks (e.g. 2:0->3:0->4:0). ONLY split into two separate body_kick (+1pt) strikes when BOTH kicks clearly stay at lower/mid torso height (호구)! If ANY kick reaches headgear/face height, classify that strike as head_kick (+2pt, hit_zone='head')!\n"
-            "7. WARNING FOULS (is_warning_foul=true, points=0, NOT a score): foul_low_kick (below chest protector without sweep/throw), foul_grab_kick (grabbing while kicking).\n"
-            "8. no_score (points=0): Missed/blocked kick, clinch waiting, or opponent's attack.\n\n"
-            "CRITICAL: When scoreboard_delta >= +1 is given, HERO DEFINITELY SCORED in that image — NEVER return is_valid_hero_action=false, NEVER return empty strikes=[], and NEVER write '확인 불가'! Always identify the best scoring frame and technique.\n\n"
-            "Cut metadata:\n" + "\n".join(cut_meta_lines) + "\n\n"
-            "Return ONLY valid JSON:\n"
-            "{\"cuts\": [{\"cut\": 1, \"is_valid_hero_action\": true, \"is_warning_foul\": false, \"foul_reason\": \"\", "
-            "\"strikes\": [{\"impact_sec\": 60.80, \"strike_type\": \"throw_score\", \"points\": 2, \"hit_zone\": \"throw\"}], "
-            "\"clip_start_sec\": 59.95, \"clip_end_sec\": 62.20, \"caption_ko\": \"...\"}]}\n"
-            f"caption_ko: 0..14 Korean chars matching ONLY what is VISIBLY happening (use '{hero_kor}' naturally; e.g. '방족술 넘기기!', '완벽한 넘기기!', '앉아 뒤돌려차기!', '상단 차기 적중!', '번개 상단 차기!', '날카로운 몸통 발차기!', '결정적 +2점!'). NEVER call a throw or low sweep '상단' or '헤드기어'! NEVER write '확인 불가', '낮은 자세', '되돌리기', '되감기', or '슬로우'."
-        )
-
+        from concurrent.futures import ThreadPoolExecutor
         from config.config import Config
         from modules.sns.sns_copywriter import get_ai_model
 
-        raw_json = ""
-        if openai_key:
-            try:
-                user_content: List[Dict[str, Any]] = [
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}", "detail": "high"}}
-                    for img_b64 in cut_images_b64
-                ]
-                user_content.append({"type": "text", "text": micro_prompt})
-                raw_json = Config.call_openai_chat_rest(
-                    api_key=openai_key,
-                    model=get_ai_model("high"),
-                    messages=[
-                        {"role": "system", "content": "Return ONLY valid JSON with key 'cuts'."},
-                        {"role": "user", "content": user_content},
-                    ],
-                    max_tokens=1600,
-                    temperature=0.0,
-                    reasoning_effort="low",
-                    response_format={"type": "json_object"},
-                    prompt_cache_key="lion_reel_impact_micro",
-                    timeout=120,
+        def _build_micro_prompt(batch_indices: Sequence[int]) -> str:
+            cut_meta_lines = []
+            for local_i, global_i in enumerate(batch_indices):
+                cut = target_cuts[global_i]
+                sb_pts_i = int(cut.get("sb_confirmed_hero_pts") or 0)
+                init_tag_i = str(cut.get("action_tag") or "action")
+                if sb_pts_i > 0:
+                    sb_note = f"scoreboard_delta=+{sb_pts_i} ({cut.get('sb_score_before','')}->{cut.get('sb_score_after','')})"
+                elif cut.get("sb_corroborated_pts") and not cut.get("sb_recall_candidate"):
+                    sb_note = (
+                        f"[TIER-1 DUAL-CORROBORATED] initial_tag={init_tag_i}, scoreboard ALSO rose +{int(cut['sb_corroborated_pts'])} "
+                        f"({cut.get('sb_score_before','')}->{cut.get('sb_score_after','')})! HERO very likely scored here — locate exact peak frame & trim before any opponent counter!"
+                    )
+                elif cut.get("sb_corroborated_pts") and cut.get("sb_recall_candidate"):
+                    sb_note = (
+                        f"[TIER-2 SCOREBOARD-RECALLED] scoreboard rose +{int(cut['sb_corroborated_pts'])} "
+                        f"({cut.get('sb_score_before','')}->{cut.get('sb_score_after','')}) right after this window — locate HERO's fast kick/throw (reject ONLY if completely idle/paused, 100% hidden behind refs, or foul)!"
+                    )
+                elif cut.get("needs_strict_throw_check"):
+                    sb_note = f"[TIER-3 UNCORROBORATED — STRICT THROW CHECK] initial_tag={init_tag_i}, verify athlete colors carefully — opponent may have scored!"
+                else:
+                    sb_note = f"[TIER-3 UNCORROBORATED — STRICT] initial_tag={init_tag_i}, scoreboard did NOT change — keep ONLY if unmistakable clean legal contact!"
+                cut_meta_lines.append(f"  - C{global_i + 1} (Image {local_i + 1}, red badge C{global_i + 1}): scan=[{scan_ranges[global_i][0]:.2f}s..{scan_ranges[global_i][1]:.2f}s], {sb_note}")
+
+            sb_critical_line = (
+                "CRITICAL: When scoreboard_delta >= +1 is given, HERO DEFINITELY SCORED in that image — NEVER return is_valid_hero_action=false, NEVER return empty strikes=[], and NEVER write '확인 불가'! Always identify the best scoring frame and technique.\n\n"
+                if any_sb_confirmed
+                else (
+                    "[3-TIER STRIKE-FIRST VERIFICATION RULES — REAL SCORING FOCUS]\n"
+                    "- STEP 1 (MANDATORY ATTACKER-COLOR CHECK): Trace EVERY extended kicking leg UP to its TORSO HOGU & HEADGEAR color! Confirm which athlete is HERO vs OPPONENT!\n"
+                    "- STEP 2 (SEPARATE 'KEEP' vs 'TECHNIQUE CLASSIFICATION'):\n"
+                    "  * TIER-1 (DUAL-CORROBORATED) & TIER-2 (SCOREBOARD-RECALLED) CUTS — STRONG KEEP RULE:\n"
+                    "    - Official scoreboard ROSE for HERO right after this window! Fast kicks peak for ONLY 1-2 frames (0.15-0.25s) and a green-jacket referee walking in front VERY OFTEN partially overlaps the fighters' legs/torso.\n"
+                    "    - NEVER reject a Tier-1/Tier-2 cut just because a green referee partially overlaps the fighters or exact foot-to-target pixels are blurry! Whenever ANY live exchange with HERO kicking/attacking/countering is visible, you MUST KEEP it (is_valid_hero_action=true) and pick the best HERO strike frame!\n"
+                    "    - Reject a Tier-1/Tier-2 cut ONLY if: (1) ALL frames are idle/paused/walking with ZERO exchange (pause-time score adjustment), (2) BOTH fighters are 100% hidden behind people in EVERY frame so zero exchange is visible, (3) OPPONENT is unmistakably the ONLY fighter attacking in the entire window, OR (4) clear warning foul.\n"
+                    "    - Check [impact_sec+0.3..1.5s]: if opponent grabs/clinches/throws HERO AFTER HERO's strike at t2, set has_post_opponent_counter=true and clip_end_sec <= t2 - 0.25s!\n"
+                    "  * COUNTER-KICK & 1+1 BODY KICK RULE (CRITICAL FOR ACCURATE +1pt vs +2pt):\n"
+                    "    - A +2 scoreboard jump over a 3-4s window (e.g. 0:0->0:2) can be EITHER one +2pt technique OR TWO separate +1pt body kicks (check the in-frame scoreboard if visible — e.g. 0:0->0:1 means +1pt!).\n"
+                    "    - If OPPONENT throws a flashy high kick (and misses!) at t1 and HERO counters with a BODY kick to opponent's chest at t2: (a) KEEP the cut, (b) classify HERO's strike as body_kick (+1pt, hit_zone='body') — NEVER mistake OPPONENT's missed high kick for HERO's +2pt head_kick or score_2pt!, (c) set has_pre_opponent_attack=true, and (d) NEVER start clip_start_sec right ON opponent's missed high kick t1 — EITHER include HERO's earlier unobstructed body_kick before t1 if visible in the sheet, OR start clip_start_sec AFTER opponent's missed kick finishes (t1 + 0.25s, right as HERO steps in to counter)!\n"
+                    "  * TIER-3 (UNCORROBORATED — scoreboard did NOT change) CUTS — ULTRA-STRICT:\n"
+                    "    - KEEP (is_valid_hero_action=true, clean_contact_confirmed=true) ONLY when HERO visibly lands an UNMISTAKABLE clean scoring hit on opponent's chest hogu (+1) or headgear (+2) or opponent clearly falls/touches floor on crouch_spin_kick (+2)!\n"
+                    "    - STRICTLY REJECT any Tier-3 cut where: (a) opponent is the primary attacker pushing HERO back, (b) kick is blocked/clinch without clean hit, (c) crouch_spin_kick without opponent falling/touching hand to floor, (d) warning foul, or (e) referee occlusion.\n"
+                    "- FLYING / SPINNING KICK LANDING: If HERO lands a clean high spinning/jumping kick to opponent's headgear/body and then drops onto HERO's own hands/knees on landing while opponent stays standing, that is STILL HERO's VALID head_kick (+2pt) — classify as head_kick (NOT vague score_2pt) and never mistake HERO's landing for being thrown!\n\n"
                 )
-            except Exception as oai_err:
-                print(f"[Step 2] [ReelEditor] 임팩트 현미경 OpenAI 실패(Gemini 폴백): {oai_err}")
-
-        if not raw_json and api_key:
-            gem_parts: List[Dict[str, Any]] = [
-                {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}}
-                for img_b64 in cut_images_b64
-            ]
-            gem_parts.append({"text": micro_prompt})
-            raw_json = Config.call_gemini_rest(
-                api_key=api_key,
-                model=get_gemini_model(),
-                user_parts=gem_parts,
-                temperature=0.0,
-                max_output_tokens=1800,
-                thinking_level="low",
-                response_mime_type="application/json",
-                timeout=90,
             )
-        if not raw_json:
-            return cuts_in
+            img_map_str = ", ".join(f"Image {li + 1} = C{gi + 1}" for li, gi in enumerate(batch_indices))
+            first_cut_num = batch_indices[0] + 1
+            return (
+                f"You are an official Korean Hapkido (합기도) sparring referee & highlight editor inspecting {len(batch_indices)} separate high-res images ({img_map_str}).\n"
+                f"HERO athlete is {hero_desc} ('{hero_kor}').\n"
+                "Each image is a crisp 4x4 or 5x4 grid (16-20 frames, ~0.16-0.25s step, zoomed on the fighters) with exact yellow timestamps (seconds) and a red cut badge C# at top-left.\n"
+                "Scoreboard updates are DELAYED 0.8-3.0 seconds AFTER physical contact — ALWAYS report the EXACT FIRST-CONTACT / INITIATION timestamp when HERO's foot strikes or initiates the throw/sweep!\n\n"
+                "[OFFICIAL HAPKIDO SPARRING 6 SCORING & WARNING RULES]\n"
+                "1. body_kick (+1 pt, hit_zone='body'): Standing kick landing cleanly on opponent's chest protector (호구) WITHOUT grabbing.\n"
+                "2. head_kick (+2 pt, hit_zone='head'): STANDING high kick where HERO stands on one leg and HERO's kicking foot reaches/hits/grazes opponent's headgear/face (헤드기어/얼굴 스침 포함). Fast high kicks peak for ONLY 1-2 frames (0.15-0.25s) — inspect EVERY frame carefully! Always write '상단 차기!' or '상단 차기 적중!' in caption_ko (NEVER write '상단 헤드기어'). NEVER classify a grapple/throw or low ground sweep as head_kick!\n"
+                "3. throw_score (+2 pt, hit_zone='throw'): Standing leg-catch throw (방족술 넘기기) or clinch throw (넘기기/메치기) sending opponent down onto the mat (even if HERO follows/lands on top). Report impact_sec at the throw/lift initiation moment (just BEFORE opponent hits the mat), NOT after both are lying still!\n"
+                "4. crouch_spin_kick (+2 pt, hit_zone='throw'): Crouching/low spinning kick/sweep (앉아 뒤돌려차기) — STRICTLY ONLY +2pt IF opponent falls down OR loses balance and touches a hand to the floor (상대가 넘어지거나 바닥에 손을 짚었을 때)! If opponent stays upright without touching the floor, it is NO SCORE (reject!). Always name a valid one '앉아 뒤돌려차기!' in caption_ko (NEVER '걸기', '낮은 자세', or '상단 헤드기어')!\n"
+                "5. score_2pt (+2 pt, hit_zone='body'): Neutral +2 pt score for a Tier-1/Tier-2 +2 scoreboard jump when a foreground referee partially overlaps HERO's exact foot height during HERO's attack (NEVER use score_2pt when HERO visibly only threw a body_kick or countered opponent's missed high kick with a body kick — use body_kick +1pt for those; and whenever HERO's high kick reaches head height, use head_kick!).\n"
+                "6. MULTI-HIT 1+1 SPLIT RULE: Scorekeepers can enter either (a) two separate +1pt body kicks over 2-4s (0:0->0:1->0:2) OR (b) one +2pt head kick as two rapid +1 clicks. ALWAYS judge by the ACTUAL VISIBLE KICK HEIGHT: if HERO's kicks stay at chest/torso height (호구), classify each visible strike as body_kick (+1pt, hit_zone='body')! ONLY classify as head_kick (+2pt, hit_zone='head') when HERO's own kicking leg visibly reaches opponent's headgear/face height!\n"
+                "7. WARNING FOULS (is_warning_foul=true, points=0, REJECT): foul_low_kick (kicking below the hip/buttocks/thigh/knee/shin, EXCEPT legal crouch_spin_kick), foul_grab_kick (holding/grabbing opponent while kicking).\n"
+                "8. no_score (points=0, REJECT): Blocked/guard kick, short/whiffed kick, clinch waiting, or opponent's attack.\n\n"
+                f"{sb_critical_line}"
+                "Cut metadata:\n" + "\n".join(cut_meta_lines) + "\n\n"
+                f"Return ONLY valid JSON (use the EXACT integer cut number from each red badge C#, e.g. \"cut\": {first_cut_num}):\n"
+                f"{{\"cuts\": [{{\"cut\": {first_cut_num}, \"is_valid_hero_action\": true, \"clean_contact_confirmed\": true, \"is_warning_foul\": false, \"foul_reason\": \"\", "
+                "\"has_pre_opponent_attack\": false, \"has_post_opponent_counter\": false, \"reject_reason\": \"\", "
+                "\"strikes\": [{\"impact_sec\": 60.80, \"strike_type\": \"throw_score\", \"points\": 2, \"hit_zone\": \"throw\"}], "
+                "\"clip_start_sec\": 59.95, \"clip_end_sec\": 62.20, \"caption_ko\": \"...\"}]}\n"
+                f"caption_ko: 0..14 Korean chars matching ONLY what is VISIBLY happening (use '{hero_kor}' naturally; e.g. '방족술 넘기기!', '완벽한 넘기기!', '앉아 뒤돌려차기!', '상단 차기 적중!', '번개 상단 차기!', '날카로운 몸통 발차기!', '받아차기 몸통 득점!', '결정적 +2점!'). NEVER call a body kick '+2점' or '상단'! NEVER call a throw or low sweep '상단' or '헤드기어'! NEVER write '확인 불가', '낮은 자세', '되돌리기', '되감기', or '슬로우'."
+            )
 
-        parsed = json.loads(_strip_json_fences(raw_json))
-        raw_cuts = parsed.get("cuts") if isinstance(parsed, dict) else None
-        if not isinstance(raw_cuts, list) or not raw_cuts:
-            return cuts_in
+        def _call_micro_batch(batch_indices: Sequence[int]) -> Dict[int, Dict[str, Any]]:
+            b_prompt = _build_micro_prompt(batch_indices)
+            b_imgs = [cut_images_b64[gi] for gi in batch_indices]
+            raw_json_b = ""
+            if openai_key:
+                try:
+                    user_content: List[Dict[str, Any]] = [
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}", "detail": "high"}}
+                        for img_b64 in b_imgs
+                    ]
+                    user_content.append({"type": "text", "text": b_prompt})
+                    raw_json_b = Config.call_openai_chat_rest(
+                        api_key=openai_key,
+                        model=get_ai_model("high"),
+                        messages=[
+                            {"role": "system", "content": "Return ONLY valid JSON with key 'cuts'."},
+                            {"role": "user", "content": user_content},
+                        ],
+                        max_tokens=2000 if any_strike_first else 1600,
+                        temperature=0.0,
+                        reasoning_effort="medium" if any_strike_first else "low",
+                        response_format={"type": "json_object"},
+                        prompt_cache_key="lion_reel_impact_micro",
+                        timeout=120,
+                    )
+                except Exception as oai_err:
+                    print(f"[Step 2] [ReelEditor] 임팩트 현미경 OpenAI 실패(Gemini 폴백): {oai_err}")
+
+            if not raw_json_b and api_key:
+                try:
+                    gem_parts: List[Dict[str, Any]] = [
+                        {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}}
+                        for img_b64 in b_imgs
+                    ]
+                    gem_parts.append({"text": b_prompt})
+                    raw_json_b = Config.call_gemini_rest(
+                        api_key=api_key,
+                        model=get_gemini_model(),
+                        user_parts=gem_parts,
+                        temperature=0.0,
+                        max_output_tokens=2000 if any_strike_first else 1800,
+                        thinking_level="medium" if any_strike_first else "low",
+                        response_mime_type="application/json",
+                        timeout=90,
+                    )
+                except Exception as gem_err:
+                    print(f"[Step 2] [ReelEditor] 임팩트 현미경 Gemini 실패: {gem_err}")
+                    raw_json_b = ""
+            if not raw_json_b:
+                return {}
+            try:
+                parsed_b = json.loads(_strip_json_fences(raw_json_b))
+            except Exception as parse_err:
+                print(f"[Step 2] [ReelEditor] 임팩트 현미경 JSON 파싱 실패: {parse_err}")
+                return {}
+            raw_cuts_b = parsed_b.get("cuts") if isinstance(parsed_b, dict) else None
+            if not isinstance(raw_cuts_b, list):
+                return {}
+            out_b: Dict[int, Dict[str, Any]] = {}
+            batch_set = set(batch_indices)
+            for rc in raw_cuts_b:
+                if not isinstance(rc, dict):
+                    continue
+                try:
+                    c_zero = int(rc.get("cut") or 0) - 1
+                except (TypeError, ValueError):
+                    continue
+                if c_zero in batch_set:
+                    out_b[c_zero] = rc
+            if not out_b:
+                for rc in raw_cuts_b:
+                    if not isinstance(rc, dict):
+                        continue
+                    try:
+                        li = int(rc.get("cut") or 0) - 1
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= li < len(batch_indices):
+                        out_b[batch_indices[li]] = rc
+            return out_b
 
         by_idx: Dict[int, Dict[str, Any]] = {}
-        for rc in raw_cuts:
-            if not isinstance(rc, dict):
-                continue
-            try:
-                ci = int(rc.get("cut") or 0) - 1
-            except (TypeError, ValueError):
-                continue
-            if 0 <= ci < len(target_cuts):
-                by_idx[ci] = rc
+        all_indices = list(range(len(target_cuts)))
+        batch_sz = 3 if any_strike_first else 5
+        if len(all_indices) <= batch_sz:
+            by_idx.update(_call_micro_batch(all_indices))
+        else:
+            batches = [all_indices[i : i + batch_sz] for i in range(0, len(all_indices), batch_sz)]
+            with ThreadPoolExecutor(max_workers=min(3, len(batches))) as pool:
+                for res_b in pool.map(_call_micro_batch, batches):
+                    by_idx.update(res_b)
+        def _filter_unverified_strike_first(raw_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            if not any_strike_first:
+                return raw_list
+            return [
+                c for c in raw_list
+                if not c.get("sb_recall_candidate")
+                and not c.get("needs_strict_throw_check")
+                and str(c.get("action_tag") or "").lower() != "throw_score"
+            ]
+
+        if not by_idx:
+            return _filter_unverified_strike_first(cuts_in)
 
         upgraded: List[Dict[str, Any]] = []
         for idx_c, base_cut in enumerate(target_cuts):
             rc = by_idx.get(idx_c)
             if not rc:
+                if bool(base_cut.get("strike_first")) and (
+                    base_cut.get("sb_recall_candidate")
+                    or base_cut.get("needs_strict_throw_check")
+                    or str(base_cut.get("action_tag") or "").lower() == "throw_score"
+                ):
+                    print(f"[Step 2] [ReelEditor] C{idx_c + 1} 현미경 응답 누락 -> 미검증 후보 제외 (상태: 제외)")
+                    continue
                 upgraded.append(base_cut)
                 continue
             sb_pts = int(base_cut.get("sb_confirmed_hero_pts") or 0)
             is_foul = bool(rc.get("is_warning_foul", False))
             if is_foul and sb_pts <= 0:
                 print(f"[Step 2] [ReelEditor] C{idx_c + 1} 경고/반칙 제외: {rc.get('foul_reason') or 'foul'}")
+                continue
+            is_valid_hero = bool(rc.get("is_valid_hero_action", True))
+            clean_contact_ok = bool(rc.get("clean_contact_confirmed", True))
+            is_corroborated = int(base_cut.get("sb_corroborated_pts") or 0) > 0
+            if (not is_valid_hero or (bool(base_cut.get("strike_first")) and not is_corroborated and not clean_contact_ok)) and sb_pts <= 0:
+                rej_rsn = str(rc.get("reject_reason") or "").strip()
+                rej_sfx = f": {rej_rsn}" if rej_rsn else ""
+                print(f"[Step 2] [ReelEditor] C{idx_c + 1} 비유효/상대공격/가림 제외{rej_sfx} (상태: 제외)")
                 continue
             s_lo, s_hi = scan_ranges[idx_c]
             clean_strikes: List[Dict[str, Any]] = []
@@ -2814,6 +3649,18 @@ def _inspect_scoring_impacts_with_vision(
                     s_pts = 1
                     h_zone = "body"
                     s_type = "body_kick"
+                # Strike-First guard: if Microscope labels the visible action as a body kick in caption_ko
+                # while falling back to vague 'score_2pt', downgrade to body_kick (+1pt) so it never gets a fake +2pt replay!
+                _cap_raw_chk = str(rc.get("caption_ko") or "")
+                if (
+                    bool(base_cut.get("strike_first"))
+                    and sb_pts <= 0
+                    and s_type == "score_2pt"
+                    and ("몸통" in _cap_raw_chk)
+                ):
+                    s_pts = 1
+                    h_zone = "body"
+                    s_type = "body_kick"
                 clean_strikes.append({
                     "impact_sec": round(imp_t, 2),
                     "strike_type": s_type,
@@ -2841,6 +3688,9 @@ def _inspect_scoring_impacts_with_vision(
                     "points": fb_pts,
                     "hit_zone": "body",
                 })
+            elif not dedup_strikes and bool(base_cut.get("strike_first")) and sb_pts <= 0:
+                print(f"[Step 2] [ReelEditor] C{idx_c + 1} 유효 타격 미확인 제외 (상태: 제외)")
+                continue
 
             for st in dedup_strikes:
                 loc = _locate_strike_impact_point(video_path, float(st["impact_sec"]), norm_focus, hit_zone=str(st["hit_zone"]))
@@ -2852,18 +3702,86 @@ def _inspect_scoring_impacts_with_vision(
                 max_single = max(int(s["points"]) for s in dedup_strikes)
                 best_st = max(dedup_strikes, key=lambda s: (int(s["points"]), float(s["impact_sec"])))
                 is_big_2pt = (max_single >= 2 or str(best_st["strike_type"]) in ("head_kick", "throw_score", "crouch_spin_kick", "score_2pt"))
-                pre_buf = 1.35 if is_big_2pt else 1.00
-                post_buf = 1.45 if is_big_2pt else 1.25
-                min_dur = 2.6 if is_big_2pt else 2.4
+                pre_buf = 1.15 if (bool(base_cut.get("strike_first")) and is_big_2pt) else (0.90 if bool(base_cut.get("strike_first")) else (1.35 if is_big_2pt else 1.00))
+                post_buf = 1.00 if (bool(base_cut.get("strike_first")) and is_big_2pt) else (0.95 if bool(base_cut.get("strike_first")) else (1.45 if is_big_2pt else 1.25))
+                hard_st_raw = base_cut.get("hard_start_sec")
+                hard_en_raw = base_cut.get("hard_end_sec")
+                # Also cross-check opponent attack boundaries around newly located impact_sec (protects sb_recall_candidate too!)
+                opp_pairs_c = base_cut.get("opp_attack_pairs")
+                if not isinstance(opp_pairs_c, list) and isinstance(base_cut.get("opp_attack_times"), list):
+                    opp_pairs_c = [(t_o, t_o) for t_o in base_cut["opp_attack_times"]]
+                if isinstance(opp_pairs_c, list):
+                    for o_pair in opp_pairs_c:
+                        if not isinstance(o_pair, (list, tuple)) or len(o_pair) < 2:
+                            continue
+                        try:
+                            o_imp, o_st = float(o_pair[0]), float(o_pair[1])
+                        except (TypeError, ValueError):
+                            continue
+                        if (first_imp - 2.3) <= o_imp <= (first_imp - 0.35):
+                            cand_hs = round(min(first_imp - 0.45, o_imp + 0.35), 2)
+                            hard_st_raw = cand_hs if hard_st_raw is None else max(float(hard_st_raw), cand_hs)
+                        if (last_imp + 0.30) <= o_imp <= (last_imp + 2.3):
+                            cand_he = round(max(last_imp + 0.45, min(o_st, o_imp - 0.30) - 0.10), 2)
+                            hard_en_raw = cand_he if hard_en_raw is None else min(float(hard_en_raw), cand_he)
+                has_pre_opp = bool(rc.get("has_pre_opponent_attack", False)) or (hard_st_raw is not None)
+                has_post_opp = bool(rc.get("has_post_opponent_counter", False)) or (hard_en_raw is not None)
+                min_dur = 1.45 if (has_post_opp or has_pre_opp) else (1.90 if bool(base_cut.get("strike_first")) else (2.6 if is_big_2pt else 2.4))
                 new_st = max(w_st, round(first_imp - pre_buf, 2))
                 new_en = min(eff_cer_guard, round(last_imp + post_buf, 2))
-                if new_en - new_st < min_dur:
+                rc_st_raw = rc.get("clip_start_sec")
+                rc_en_raw = rc.get("clip_end_sec")
+                rc_st_applied = False
+                if bool(base_cut.get("strike_first")):
+                    if rc_st_raw is not None:
+                        try:
+                            rc_st_f = float(rc_st_raw)
+                            max_st_allow = first_imp - (0.15 if has_pre_opp else 0.35)
+                            if (first_imp - pre_buf) <= rc_st_f <= max_st_allow:
+                                new_st = max(w_st, round(rc_st_f, 2))
+                                rc_st_applied = True
+                        except (TypeError, ValueError):
+                            pass
+                    if has_post_opp and rc_en_raw is not None:
+                        try:
+                            rc_en_f = float(rc_en_raw)
+                            if (last_imp + 0.35) <= rc_en_f <= (last_imp + post_buf):
+                                new_en = min(eff_cer_guard, round(max(last_imp + 0.45, rc_en_f), 2))
+                        except (TypeError, ValueError):
+                            pass
+                    elif not has_post_opp:
+                        if not has_pre_opp:
+                            new_st = min(new_st, max(w_st, round(first_imp - 0.85, 2)))
+                        new_en = max(new_en, min(eff_cer_guard, round(last_imp + 0.85, 2)))
+                if hard_st_raw is not None:
+                    try:
+                        hs_f = float(hard_st_raw)
+                        if hs_f <= first_imp - 0.20:
+                            new_st = max(new_st, round(hs_f, 2))
+                            base_cut["hard_start_sec"] = round(hs_f, 2)
+                    except (TypeError, ValueError):
+                        pass
+                elif bool(base_cut.get("strike_first")) and has_pre_opp and rc_st_applied:
+                    base_cut["hard_start_sec"] = new_st
+                if hard_en_raw is not None:
+                    try:
+                        he_f = float(hard_en_raw)
+                        if he_f >= last_imp + 0.40:
+                            new_en = min(new_en, round(he_f, 2))
+                            base_cut["hard_end_sec"] = round(he_f, 2)
+                    except (TypeError, ValueError):
+                        pass
+                elif bool(base_cut.get("strike_first")) and has_post_opp:
+                    base_cut["hard_end_sec"] = new_en
+                if new_en - new_st < min_dur and hard_en_raw is None and not has_post_opp:
                     new_en = min(eff_cer_guard, round(new_st + min_dur, 2))
-                if new_en - new_st > 4.2:
-                    new_en = round(new_st + 4.2, 2)
+                max_cut_cap = 3.2 if bool(base_cut.get("strike_first")) else 4.2
+                if new_en - new_st > max_cut_cap:
+                    new_en = round(max(last_imp + 0.50, new_st + max_cut_cap), 2)
                 base_cut["start_sec"] = new_st
                 base_cut["end_sec"] = new_en
-                base_cut["duration"] = round(max(1.8, new_en - new_st), 2)
+                min_cut_d = 0.85 if base_cut.get("hard_end_sec") is not None else 1.2
+                base_cut["duration"] = round(max(min_cut_d, new_en - new_st), 2)
                 base_cut["impact_sec"] = float(best_st["impact_sec"])
                 base_cut["impact_point_x"] = float(best_st.get("impact_x") or 0.5)
                 base_cut["impact_point_y"] = float(best_st.get("impact_y") or 0.5)
@@ -2878,7 +3796,8 @@ def _inspect_scoring_impacts_with_vision(
                     base_cut["impact_score"] = max(int(base_cut.get("impact_score") or 9), 10)
                 _bad_score_caps = (
                     "넘어짐", "엉켜", "미끄러", "불확실", "확인 불가", "확인불가", "모호", "알 수 없",
-                    "빗나", "실패", "무득점", "대기", "중단", "되돌리기", "되감기", "슬로우", "리플레이",
+                    "빗나", "실패", "무득점", "대기", "중단", "재개", "준비", "정리", "경기 장면",
+                    "되돌리기", "되감기", "슬로우", "리플레이",
                 )
                 _bland_2pt_caps = ("낮은 자세", "숙인 자세", "자세를 낮", "근접 공방", "근접 대치", "움직임", "발차기 시도")
                 _best_type = str(best_st["strike_type"])
@@ -2891,8 +3810,13 @@ def _inspect_scoring_impacts_with_vision(
                 )
                 cap_new = sanitize_reel_copy(str(rc.get("caption_ko") or ""), strip_emoji=True, event_category="sparring_competition")[:16]
                 if cap_new:
-                    if max_single < 2 and len(dedup_strikes) == 1 and ("+2점" in cap_new or "2점" in cap_new):
-                        cap_new = cap_new.replace("+2점", "+1점").replace("2점", "1점")
+                    if max_single < 2 and ("+2점" in cap_new or "2점" in cap_new):
+                        if len(dedup_strikes) == 1:
+                            cap_new = cap_new.replace("+2점", "+1점").replace("2점", "1점")
+                        else:
+                            cap_new = f"{hero_kor} 연속 몸통 득점!"
+                    if _best_type == "body_kick" and ("상단" in cap_new or "헤드기어" in cap_new):
+                        cap_new = f"{hero_kor} 몸통 발차기!"
                     if _best_type == "head_kick":
                         if "몸통" in cap_new:
                             cap_new = cap_new.replace("몸통", "상단")
@@ -2935,6 +3859,13 @@ def _inspect_scoring_impacts_with_vision(
         return upgraded + extra_cuts
     except Exception as mic_err:
         print(f"[Step 2] [ReelEditor] 임팩트 현미경 건너뜀(기존 검수 유지): {mic_err}")
+        if any(bool(c.get("strike_first")) for c in cuts_in):
+            return [
+                c for c in cuts_in
+                if not c.get("sb_recall_candidate")
+                and not c.get("needs_strict_throw_check")
+                and str(c.get("action_tag") or "").lower() != "throw_score"
+            ]
         return cuts_in
 
 
@@ -3112,9 +4043,19 @@ def estimate_athlete_focus_box(
                 z_close, z_mid, z_wide, z_single = 1.62, 1.46, 1.28, 1.50
 
             if b_pt and r_pt:
-                mid_x = max(0.22, min(0.78, (b_pt[0] + r_pt[0]) * 0.5))
-                mid_y = max(0.42, min(0.68, (b_pt[2] + r_pt[2]) * 0.5))
                 dist_x = abs(b_pt[0] - r_pt[0])
+                side_norm_c = str(focus_athlete or "blue").strip().lower()
+                if side_norm_c == "blue":
+                    hw = 0.65 if dist_x <= 0.18 else 0.58
+                    mid_x = max(0.22, min(0.78, b_pt[0] * hw + r_pt[0] * (1.0 - hw)))
+                    mid_y = max(0.42, min(0.68, b_pt[2] * 0.58 + r_pt[2] * 0.42))
+                elif side_norm_c == "red":
+                    hw = 0.65 if dist_x <= 0.18 else 0.58
+                    mid_x = max(0.22, min(0.78, r_pt[0] * hw + b_pt[0] * (1.0 - hw)))
+                    mid_y = max(0.42, min(0.68, r_pt[2] * 0.58 + b_pt[2] * 0.42))
+                else:
+                    mid_x = max(0.22, min(0.78, (b_pt[0] + r_pt[0]) * 0.5))
+                    mid_y = max(0.42, min(0.68, (b_pt[2] + r_pt[2]) * 0.5))
                 zoom = z_close if dist_x < 0.16 else (z_mid if dist_x < 0.28 else z_wide)
             else:
                 only = b_pt or r_pt
@@ -3393,6 +4334,188 @@ def _build_analysis_proxy_video(
     return out_mp4, w_st, eff_span
 
 
+def _estimate_sparring_court_roi(
+    video_path: str,
+    window_start: float = 0.0,
+    window_end: Optional[float] = None,
+) -> Tuple[float, float, float, float]:
+    """Estimate normalized (x0, y0, x1, y1) ROI framing the active sparring mat while excluding bleachers."""
+    fallback_roi = (0.14, 0.30, 0.96, 0.84)
+    if not video_path or not os.path.isfile(video_path):
+        return fallback_roi
+    try:
+        import cv2
+        import numpy as np
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            return fallback_roi
+        try:
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            if fps < 1.0 or fps > 240.0:
+                fps = 30.0
+            total_frames = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+            total_dur = total_frames / fps if total_frames > 0 else 0.0
+            fw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            fh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            if fw < 160 or fh < 120:
+                return fallback_roi
+            if fh >= fw:
+                return (0.0, 0.0, 1.0, 1.0)
+            w_st = max(0.0, float(window_start or 0.0))
+            w_en = total_dur if window_end is None else (min(total_dur, float(window_end)) if total_dur > 0 else float(window_end))
+            if w_en <= w_st + 0.5:
+                return fallback_roi
+            n_samples = 12
+            step = (w_en - w_st) / float(n_samples + 1)
+            xs: List[float] = []
+            ys: List[float] = []
+            sb_cached: Optional[Tuple[int, int, int, int]] = None
+            for i in range(n_samples):
+                t_s = w_st + step * (i + 1)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(round(t_s * fps))))
+                ok, fr = cap.read()
+                if not ok or fr is None:
+                    continue
+                if i % 3 == 0 or sb_cached is None:
+                    bb = _detect_scoreboard_bbox_in_frame(fr)
+                    if bb is not None:
+                        sb_cached = bb
+                det = _detect_athlete_candidates_in_frame(fr, sb_box_cached=sb_cached)
+                for side in ("red_cands", "blue_cands"):
+                    for c in (det.get(side) or [])[:2]:
+                        cx_v = float(c.get("cx") or 0.0)
+                        by_v = float(c.get("body_y") or 0.0)
+                        if 0.04 <= cx_v <= 0.96 and 0.24 <= by_v <= 0.88:
+                            xs.append(cx_v)
+                            ys.append(by_v)
+            if len(xs) < 6:
+                return fallback_roi
+            x0 = max(0.06, min(0.28, float(np.percentile(xs, 5)) - 0.14))
+            x1 = min(0.98, max(0.76, float(np.percentile(xs, 95)) + 0.14))
+            y0 = max(0.18, min(0.36, float(np.percentile(ys, 5)) - 0.18))
+            y1 = min(0.90, max(0.76, float(np.percentile(ys, 95)) + 0.22))
+            if x1 - x0 < 0.58:
+                mid_x = 0.5 * (x0 + x1)
+                x0 = max(0.04, mid_x - 0.29)
+                x1 = min(0.98, x0 + 0.58)
+            if y1 - y0 < 0.44:
+                mid_y = 0.5 * (y0 + y1)
+                y0 = max(0.16, mid_y - 0.22)
+                y1 = min(0.92, y0 + 0.44)
+            return (round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3))
+        finally:
+            cap.release()
+    except Exception:
+        return fallback_roi
+
+
+def _build_sparring_court_chunk_video(
+    video_path: str,
+    chunk_start: float,
+    chunk_end: float,
+    roi: Tuple[float, float, float, float],
+    out_mp4: str,
+    target_fps: float = 3.0,
+) -> Tuple[str, float]:
+    """Encode a court-cropped MP4 chunk with exact absolute timestamps burned top-left for Strike-First Vision."""
+    span = max(0.0, float(chunk_end) - float(chunk_start))
+    if span < 2.0 or not video_path or not os.path.isfile(video_path):
+        return "", target_fps
+    try:
+        import cv2
+
+        ffmpeg = find_ffmpeg()
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            return "", target_fps
+        tmp_raw = out_mp4 + ".raw.mp4"
+        try:
+            fps_src = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            if fps_src < 1.0 or fps_src > 240.0:
+                fps_src = 30.0
+            fw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            fh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            if fw < 120 or fh < 120:
+                return "", target_fps
+            rx0, ry0, rx1, ry1 = roi
+            x0 = max(0, min(fw - 64, int(round(rx0 * fw))))
+            y0 = max(0, min(fh - 64, int(round(ry0 * fh))))
+            x1 = max(x0 + 64, min(fw, int(round(rx1 * fw))))
+            y1 = max(y0 + 64, min(fh, int(round(ry1 * fh))))
+            W, H = (640, 360) if fw >= fh else (360, 640)
+            n_frames = max(4, int(round(span * target_fps)))
+            vw = cv2.VideoWriter(tmp_raw, cv2.VideoWriter_fourcc(*"mp4v"), float(target_fps), (W, H))
+            if not vw.isOpened():
+                return "", target_fps
+            try:
+                for i in range(n_frames):
+                    ts = min(max(0.0, chunk_end - 0.05), chunk_start + i / float(target_fps))
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(round(ts * fps_src))))
+                    ok, fr = cap.read()
+                    if not ok or fr is None:
+                        continue
+                    tile = cv2.resize(fr[y0:y1, x0:x1], (W, H), interpolation=cv2.INTER_AREA)
+                    cv2.rectangle(tile, (4, 4), (122, 34), (0, 0, 0), -1)
+                    cv2.putText(
+                        tile,
+                        f"{ts:06.2f}s",
+                        (8, 27),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.72,
+                        (0, 255, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
+                    vw.write(tile)
+            finally:
+                vw.release()
+        finally:
+            cap.release()
+
+        if not os.path.isfile(tmp_raw) or os.path.getsize(tmp_raw) < 1024:
+            return "", target_fps
+        proc = run_subprocess_safe(
+            [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", tmp_raw,
+                "-c:v", "libx264", "-preset", "fast", "-crf", "27",
+                "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart",
+                out_mp4,
+            ],
+            capture_output=True, text=True, timeout=120,
+        )
+        if proc.returncode != 0 or not os.path.isfile(out_mp4):
+            return "", target_fps
+        max_raw_bytes = int(13.2 * 1024 * 1024)
+        if os.path.getsize(out_mp4) > max_raw_bytes:
+            tmp_sm = out_mp4 + ".sm.mp4"
+            sw_f, sh_f = (512, 288) if W >= H else (288, 512)
+            proc2 = run_subprocess_safe(
+                [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", out_mp4,
+                    "-vf", f"scale={sw_f}:{sh_f}",
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "31",
+                    "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart",
+                    tmp_sm,
+                ],
+                capture_output=True, text=True, timeout=120,
+            )
+            if proc2.returncode == 0 and os.path.isfile(tmp_sm):
+                os.replace(tmp_sm, out_mp4)
+        try:
+            if os.path.isfile(tmp_raw):
+                os.remove(tmp_raw)
+        except Exception:
+            pass
+        if os.path.getsize(out_mp4) > int(14.5 * 1024 * 1024):
+            return "", target_fps
+        return out_mp4, float(target_fps)
+    except Exception:
+        return "", target_fps
+
+
 def direct_reel_video_with_gemini(
     video_path: str,
     memo: str = "",
@@ -3403,7 +4526,7 @@ def direct_reel_video_with_gemini(
     use_ai: bool = True,
     focus_athlete: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Use Gemini Native Video (gemini-2.5-flash + MEDIA_RESOLUTION_LOW) to classify event & pick decisive highlights."""
+    """Use Gemini Native Video (Strike-First court-cropped 3fps for focused sparring; fast 1-call proxy otherwise)."""
     if not use_ai:
         return None
     api_key, _ = _resolve_api_keys()
@@ -3418,8 +4541,387 @@ def direct_reel_video_with_gemini(
         return None
     has_audio = bool(info.get("has_audio"))
 
+    norm_focus = str(focus_athlete or "").strip().lower()
+    sf_start = max(0.0, float(window_start or 0.0))
+    sf_end = min(total_dur, sf_start + 1200.0) if window_end is None else min(total_dur, float(window_end))
+    sf_span = max(0.0, sf_end - sf_start)
+    is_focused_sparring = (norm_focus in ("blue", "red") and sf_span >= 25.0)
+
     tmp_dir = tempfile.mkdtemp(prefix="lion_reel_proxy_")
     try:
+        if is_focused_sparring:
+            from concurrent.futures import ThreadPoolExecutor
+            from modules.sns.sns_copywriter import get_ai_model
+
+            roi = _estimate_sparring_court_roi(video_path, sf_start, sf_end)
+            if sf_span <= 75.0:
+                eff_sf_end = sf_end
+                chunks: List[Tuple[float, float]] = [(sf_start, sf_end)]
+                chunk_fps = 3.0
+            else:
+                eff_sf_end = min(sf_end, sf_start + 600.0)
+                eff_span = eff_sf_end - sf_start
+                if eff_span <= 145.0:
+                    n_chunks, chunk_fps = 2, 3.0
+                elif eff_span <= 215.0:
+                    n_chunks, chunk_fps = 3, 3.0
+                elif eff_span <= 360.0:
+                    n_chunks = 4
+                    chunk_fps = 3.0 if eff_span <= 300.0 else 2.5
+                elif eff_span <= 480.0:
+                    n_chunks, chunk_fps = 5, 2.0
+                else:
+                    n_chunks, chunk_fps = 6, 2.0
+                seg_w = eff_span / float(n_chunks)
+                chunks = [
+                    (
+                        max(sf_start, sf_start + ci * seg_w - (1.5 if ci > 0 else 0.0)),
+                        min(eff_sf_end, sf_start + (ci + 1) * seg_w + (1.5 if ci < n_chunks - 1 else 0.0)),
+                    )
+                    for ci in range(n_chunks)
+                ]
+
+            chunk_files: List[Tuple[int, float, float, str, float]] = []
+            for ci, (cst, cen) in enumerate(chunks):
+                out_c = os.path.join(tmp_dir, f"court_chunk_{ci}.mp4")
+                built_c, eff_fps_c = _build_sparring_court_chunk_video(
+                    video_path=video_path,
+                    chunk_start=cst,
+                    chunk_end=cen,
+                    roi=roi,
+                    out_mp4=out_c,
+                    target_fps=chunk_fps,
+                )
+                if built_c and os.path.isfile(built_c):
+                    chunk_files.append((ci, cst, cen, built_c, eff_fps_c))
+
+            if chunk_files:
+                hero_desc = "BLUE (파란 호구·헤드기어)" if norm_focus == "blue" else "RED (빨간 호구·헤드기어)"
+                opp_side = "red" if norm_focus == "blue" else "blue"
+                opp_desc = "RED (빨간 호구·헤드기어)" if norm_focus == "blue" else "BLUE (파란 호구·헤드기어)"
+                sf_model_chain = [get_ai_model("high_fallback")]
+                fb_vid_m = get_ai_model("video")
+                if fb_vid_m and fb_vid_m not in sf_model_chain:
+                    sf_model_chain.append(fb_vid_m)
+
+                strike_schema = {
+                    "type": "OBJECT",
+                    "properties": {
+                        "events": {
+                            "type": "ARRAY",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "impact_sec": {"type": "NUMBER"},
+                                    "attacker": {"type": "STRING", "enum": ["blue", "red"]},
+                                    "technique": {
+                                        "type": "STRING",
+                                        "enum": ["head_kick", "body_kick", "throw_score", "crouch_spin_kick", "miss"],
+                                    },
+                                    "landed": {"type": "BOOLEAN"},
+                                    "cut_start_sec": {"type": "NUMBER"},
+                                    "cut_end_sec": {"type": "NUMBER"},
+                                    "impact_score": {"type": "INTEGER"},
+                                    "caption_hint_ko": {"type": "STRING"},
+                                    "reason_ko": {"type": "STRING"},
+                                },
+                                "required": [
+                                    "impact_sec",
+                                    "attacker",
+                                    "technique",
+                                    "landed",
+                                    "cut_start_sec",
+                                    "cut_end_sec",
+                                    "impact_score",
+                                    "caption_hint_ko",
+                                    "reason_ko",
+                                ],
+                            },
+                        },
+                        "ceremony": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "present": {"type": "BOOLEAN"},
+                                "start_sec": {"type": "NUMBER"},
+                                "end_sec": {"type": "NUMBER"},
+                                "winner": {"type": "STRING", "enum": ["blue", "red", "unknown"]},
+                            },
+                            "required": ["present", "start_sec", "end_sec", "winner"],
+                        },
+                        "scene_summary": {"type": "STRING"},
+                    },
+                    "required": ["events", "ceremony", "scene_summary"],
+                }
+
+                def _analyze_chunk(item_c: Tuple[int, float, float, str, float]) -> Tuple[Optional[Dict[str, Any]], str]:
+                    _ci, cst, cen, cpath, cfps = item_c
+                    with open(cpath, "rb") as f_c:
+                        b64_chunk = base64.b64encode(f_c.read()).decode("ascii")
+                    strike_prompt = (
+                        f"You are an expert Korean Hapkido (합기도) sparring referee analyzing a court-cropped match clip ({cst:.2f}s to {cen:.2f}s).\n"
+                        f"HERO is {hero_desc}. Opponent is {opp_desc}.\n"
+                        "Read the EXACT yellow timestamp at top-left (seconds, e.g. 112.75s).\n"
+                        "JUDGE STRICTLY BY ACTUAL PHYSICAL SCORING STRIKES & THROWS ON SCREEN — IGNORE SCOREBOARD DELAYS OR REFEREE MISSES!\n"
+                        "Inspect EVERY rapid exchange carefully (including short 0.25s counter-kicks right before or after an opponent attack/throw!).\n"
+                        "It is completely NORMAL for a chunk to contain ZERO landed HERO strikes (e.g. when hero protects a lead or opponent attacks) — return `events: []` rather than forcing a blocked clash or opponent kick!\n\n"
+                        "[OFFICIAL HAPKIDO 6 SCORING & WARNING RULES]\n"
+                        "1. `body_kick` (+1pt): Clean standing kick hitting opponent's chest protector (호구) — NOT blocked by arms/guard.\n"
+                        "2. `head_kick` (+2pt): Standing high kick hitting or lightly grazing opponent's headgear/face (헤드기어·얼굴 스침 포함). Fast high kicks peak for 1-2 frames.\n"
+                        "3. `throw_score` (+2pt): Clean throw/takedown sending opponent onto the mat (check carefully WHO lifts WHOM and WHO falls on their back — NEVER credit a throw to the athlete who gets thrown!).\n"
+                        "4. `crouch_spin_kick` (+2pt): Low crouching spinning sweep kick (앉아 뒤돌려차기) — landed=TRUE ONLY IF opponent ACTUALLY FALLS OR TOUCHES A HAND TO THE FLOOR (상대가 넘어지거나 바닥에 손을 짚었을 때)! If opponent stays standing without touching the floor, set landed=false!\n"
+                        "5. WARNING FOUL (NOT A SCORE — set landed=false): Kicking below the hip/buttocks/thigh/knee/shin (엉덩이 아래 차기, EXCEPT legal crouch_spin_kick).\n"
+                        "6. WARNING FOUL (NOT A SCORE — set landed=false): Grabbing/holding opponent while kicking (상대를 잡고 차는 행위).\n\n"
+                        "Report EVERY real kick or throw by BOTH 'blue' and 'red' in `events` (so we know exact opponent attack/throw boundaries too!):\n"
+                        "- `impact_sec`: exact yellow clock second when the foot strikes or throw/sweep initiates.\n"
+                        "- `attacker`: 'blue' or 'red' — trace the kicking leg up to its torso hogu color! NEVER credit opponent's forward kick to HERO!\n"
+                        "- `technique`: 'head_kick', 'body_kick', 'throw_score', 'crouch_spin_kick', or 'miss'.\n"
+                        "- `landed`: TRUE only when a CLEAN LEGAL score under rules 1-4 visibly lands; FALSE for blocked/guard clashes, clinches, retreating defensive taps, fouls, or whiffed kicks.\n"
+                        "- `cut_start_sec`, `cut_end_sec`: exact wind-up start and follow-through end. For HERO attacks, `cut_end_sec` MUST stop strictly BEFORE any subsequent opponent counter-kick or opponent throw!\n"
+                        "- `impact_score`: 1..10 (10=clean 2pt head_kick/throw_score/crouch_spin_kick, 8-9=crisp 1pt body_kick, <=5=skip).\n"
+                        "- `caption_hint_ko`: 0..14 Korean chars in Hapkido terminology ONLY (NO MMA words like 테이크다운/태클/KO, NO '파란 선수'/'빨간 선수').\n"
+                        "- `reason_ko`: brief concrete Korean description of what physically happened.\n\n"
+                        "- If the final mutual bow & referee arm-raise appears in this clip, set `ceremony.present=true` with exact `start_sec`, `end_sec`, and `winner` ('blue'|'red'|'unknown') (used ONLY for the ending winner photo card).\n"
+                        "Return ONLY valid JSON."
+                    )
+                    for m_name in sf_model_chain:
+                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent"
+                        for attempt in range(3):
+                            try:
+                                resp = requests.post(
+                                    url,
+                                    headers={"x-goog-api-key": api_key},
+                                    json={
+                                        "contents": [
+                                            {
+                                                "role": "user",
+                                                "parts": [
+                                                    {
+                                                        "inline_data": {"mime_type": "video/mp4", "data": b64_chunk},
+                                                        "video_metadata": {"fps": cfps},
+                                                    },
+                                                    {"text": strike_prompt},
+                                                ],
+                                            }
+                                        ],
+                                        "generationConfig": {
+                                            "temperature": 0.0,
+                                            "mediaResolution": "MEDIA_RESOLUTION_MEDIUM",
+                                            "responseMimeType": "application/json",
+                                            "responseSchema": strike_schema,
+                                            "thinkingConfig": {"thinkingLevel": "low"},
+                                        },
+                                    },
+                                    timeout=120,
+                                )
+                                if not resp.ok:
+                                    print(f"[Step 2] [ReelEditor] 타격 직접 판독 {m_name} HTTP {resp.status_code}")
+                                    if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                                        time.sleep(1.5 * (attempt + 1))
+                                        continue
+                                    break
+                                cands = resp.json().get("candidates") or []
+                                if not cands:
+                                    break
+                                txt_parts = (cands[0].get("content") or {}).get("parts") or []
+                                non_thought = [
+                                    str(p.get("text") or "")
+                                    for p in txt_parts
+                                    if isinstance(p, dict) and not p.get("thought") and p.get("text")
+                                ]
+                                all_txt = [str(p.get("text") or "") for p in txt_parts if isinstance(p, dict) and p.get("text")]
+                                raw_j = "\n".join(non_thought or all_txt).strip()
+                                parsed_c = json.loads(_strip_json_fences(raw_j))
+                                if isinstance(parsed_c, dict) and isinstance(parsed_c.get("events"), list):
+                                    return parsed_c, m_name
+                                break
+                            except requests.RequestException as ex_req:
+                                print(f"[Step 2] [ReelEditor] 타격 직접 판독 {m_name} 네트워크 오류({attempt + 1}/3): {ex_req}")
+                                if attempt < 2:
+                                    time.sleep(1.5 * (attempt + 1))
+                                    continue
+                                break
+                            except Exception as ex_c:
+                                print(f"[Step 2] [ReelEditor] 타격 직접 판독 {m_name} 청크 오류: {ex_c}")
+                                break
+                    return None, ""
+
+                if len(chunk_files) == 1:
+                    chunk_results = [_analyze_chunk(chunk_files[0])]
+                else:
+                    with ThreadPoolExecutor(max_workers=min(3, len(chunk_files))) as pool:
+                        chunk_results = list(pool.map(_analyze_chunk, chunk_files))
+
+                all_events: List[Dict[str, Any]] = []
+                ceremonies_found: List[Dict[str, Any]] = []
+                summaries: List[str] = []
+                used_models: List[str] = []
+                for parsed_c, m_used in chunk_results:
+                    if not parsed_c:
+                        continue
+                    if m_used and m_used not in used_models:
+                        used_models.append(m_used)
+                    if parsed_c.get("scene_summary"):
+                        summaries.append(str(parsed_c["scene_summary"]))
+                    cer_obj = parsed_c.get("ceremony")
+                    if isinstance(cer_obj, dict) and bool(cer_obj.get("present")):
+                        try:
+                            c_st_raw = float(cer_obj.get("start_sec"))
+                            c_en_raw = float(cer_obj.get("end_sec"))
+                            if sf_start - 0.5 <= c_st_raw <= sf_end and c_en_raw > c_st_raw + 0.5:
+                                ceremonies_found.append({
+                                    "start_sec": max(sf_start, min(sf_end - 1.0, c_st_raw)),
+                                    "end_sec": min(sf_end, max(c_st_raw + 1.8, c_en_raw)),
+                                    "winner": str(cer_obj.get("winner") or "unknown").strip().lower(),
+                                })
+                        except (TypeError, ValueError):
+                            pass
+                    for ev in (parsed_c.get("events") or []):
+                        if not isinstance(ev, dict):
+                            continue
+                        try:
+                            imp_ev = float(ev.get("impact_sec"))
+                        except (TypeError, ValueError):
+                            continue
+                        if imp_ev < sf_start - 0.5 or imp_ev > sf_end + 0.5:
+                            continue
+                        all_events.append(ev)
+
+                opp_attack_times: List[Tuple[float, float]] = []
+                for ev in all_events:
+                    att = str(ev.get("attacker") or "").strip().lower()
+                    tech = str(ev.get("technique") or "miss").strip().lower()
+                    if att == opp_side and (bool(ev.get("landed")) or tech in ("throw_score", "crouch_spin_kick")):
+                        o_imp = float(ev["impact_sec"])
+                        try:
+                            o_st = float(ev.get("cut_start_sec")) if ev.get("cut_start_sec") is not None else o_imp
+                        except (TypeError, ValueError):
+                            o_st = o_imp
+                        opp_attack_times.append((o_imp, o_st))
+                opp_attack_times.sort(key=lambda x: x[0])
+
+                hero_raw: List[Dict[str, Any]] = []
+                for ev in all_events:
+                    att = str(ev.get("attacker") or "").strip().lower()
+                    tech = str(ev.get("technique") or "miss").strip().lower()
+                    imp_ev = float(ev["impact_sec"])
+                    if att != norm_focus or not bool(ev.get("landed")) or tech == "miss" or imp_ev >= sf_end - 4.0:
+                        continue
+                    hero_raw.append(ev)
+
+                # Deduplicate overlapping hero events (< 1.1s), prioritizing 2pt techniques & higher impact_score
+                hero_raw.sort(
+                    key=lambda x: (
+                        -(1 if str(x.get("technique") or "") in ("head_kick", "throw_score", "crouch_spin_kick") else 0),
+                        -int(x.get("impact_score") or 7),
+                        float(x["impact_sec"]),
+                    )
+                )
+                hero_dedup: List[Dict[str, Any]] = []
+                for ev in hero_raw:
+                    imp_ev = float(ev["impact_sec"])
+                    if any(abs(imp_ev - float(k["impact_sec"])) < 1.1 for k in hero_dedup):
+                        continue
+                    hero_dedup.append(ev)
+                hero_dedup.sort(key=lambda x: float(x["impact_sec"]))
+
+                if hero_dedup:
+                    cleaned_sf: List[Dict[str, Any]] = []
+                    opp_ts_list = [round(x[0], 2) for x in opp_attack_times]
+                    opp_pairs_list = [(round(x[0], 2), round(x[1], 2)) for x in opp_attack_times]
+                    for ev in hero_dedup:
+                        imp_t = float(ev["impact_sec"])
+                        tech = str(ev.get("technique") or "body_kick").strip().lower()
+                        try:
+                            raw_st = float(ev.get("cut_start_sec")) if ev.get("cut_start_sec") is not None else (imp_t - 1.0)
+                        except (TypeError, ValueError):
+                            raw_st = imp_t - 1.0
+                        try:
+                            raw_en = float(ev.get("cut_end_sec")) if ev.get("cut_end_sec") is not None else (imp_t + 1.1)
+                        except (TypeError, ValueError):
+                            raw_en = imp_t + 1.1
+                        c_st = max(sf_start, min(imp_t - 0.45, max(imp_t - 1.6, raw_st)))
+                        c_en = min(sf_end - 1.5, max(imp_t + 0.55, min(imp_t + 1.8, raw_en)))
+
+                        hard_start: Optional[float] = None
+                        for opp_imp, _opp_st in opp_attack_times:
+                            if (imp_t - 2.4) <= opp_imp <= (imp_t - 0.35):
+                                cand_hs = max(c_st, min(imp_t - 0.55, opp_imp + 0.35))
+                                hard_start = cand_hs if hard_start is None else max(hard_start, cand_hs)
+                        if hard_start is not None:
+                            hard_start = round(hard_start, 2)
+                            c_st = max(c_st, hard_start)
+
+                        hard_end: Optional[float] = None
+                        for opp_imp, opp_st in opp_attack_times:
+                            if (imp_t + 0.30) <= opp_imp <= (c_en + 2.2):
+                                opp_cut_ceil = min(opp_st, opp_imp - 0.30) - 0.10
+                                cand_he = max(imp_t + 0.45, min(c_en, opp_cut_ceil))
+                                hard_end = cand_he if hard_end is None else min(hard_end, cand_he)
+                        if hard_end is not None:
+                            hard_end = round(hard_end, 2)
+                            c_en = min(c_en, hard_end)
+
+                        pts_sf = 2 if tech in ("head_kick", "throw_score", "crouch_spin_kick") else 1
+                        try:
+                            imp_sc_sf = max(1, min(10, int(ev.get("impact_score") or (10 if pts_sf >= 2 else 8))))
+                        except (TypeError, ValueError):
+                            imp_sc_sf = 10 if pts_sf >= 2 else 8
+                        cleaned_sf.append({
+                            "start_sec": round(c_st, 2),
+                            "end_sec": round(max(c_st + 0.9, c_en), 2),
+                            "action_tag": tech,
+                            "reason_ko": sanitize_reel_copy(str(ev.get("reason_ko") or ""), strip_emoji=True, event_category="sparring_competition")[:120],
+                            "impact_score": imp_sc_sf,
+                            "caption_hint_ko": sanitize_reel_copy(str(ev.get("caption_hint_ko") or ""), strip_emoji=True, event_category="sparring_competition")[:16],
+                            "is_climax": False,
+                            "scorer": norm_focus,
+                            "points": pts_sf,
+                            "impact_sec": round(imp_t, 2),
+                            "needs_replay": pts_sf >= 2,
+                            "strike_first": True,
+                            "hard_start_sec": hard_start,
+                            "hard_end_sec": hard_end,
+                            "opp_attack_times": opp_ts_list,
+                            "opp_attack_pairs": opp_pairs_list,
+                        })
+
+                    best_clx_sf = max(
+                        cleaned_sf,
+                        key=lambda x: (int(x["points"]), int(x["impact_score"]), float(x["impact_sec"])),
+                    )
+                    best_clx_sf["is_climax"] = True
+                    climax_time_sf = float(best_clx_sf["start_sec"])
+
+                    cer_late = [c for c in ceremonies_found if float(c["start_sec"]) >= eff_sf_end - 18.0]
+                    finish_time_sf: Optional[float] = None
+                    cer_winner_sf = "unknown"
+                    if cer_late:
+                        best_cer = cer_late[-1]
+                        finish_time_sf = round(0.5 * (float(best_cer["start_sec"]) + float(best_cer["end_sec"])), 2)
+                        cer_winner_sf = str(best_cer.get("winner") or "unknown")
+                        # Record ceremony metadata on last action cut ONLY for ending winner photo card (NO ceremony video cut!)
+                        cleaned_sf[-1]["ceremony_finish_sec"] = finish_time_sf
+                        cleaned_sf[-1]["ceremony_winner"] = cer_winner_sf
+
+                    event_cat_sf = "sparring_competition"
+                    final_preset_sf = preset_override if preset_override in REEL_PRESET_SPECS else str(REEL_EVENT_CATEGORIES[event_cat_sf]["preset"])
+                    used_m_label = ",".join(used_models) or sf_model_chain[0]
+                    print(
+                        f"[Step 2] [ReelEditor] 타격 직접 판독 감독({used_m_label}, {chunk_fps:g}fps, {len(chunk_files)}청크) 완료: "
+                        f"주인공 타격 {len(hero_dedup)}건 · 상대 공격 경계 {len(opp_attack_times)}건 감지 (상태: 성공)"
+                    )
+                    return {
+                        "event_category": event_cat_sf,
+                        "preset": final_preset_sf,
+                        "highlights": cleaned_sf,
+                        "action_times": [float(x["start_sec"]) for x in cleaned_sf if not x.get("is_ceremony")],
+                        "climax_time": climax_time_sf,
+                        "finish_time": finish_time_sf,
+                        "scene_summary": sanitize_reel_copy(summaries[0] if summaries else "", strip_emoji=True, event_category=event_cat_sf),
+                        "video_duration": total_dur,
+                        "director_mode": "strike_first_video",
+                    }
+        # Legacy single-video proxy fallback (non-sparring clips OR if Strike-First returned 0 hits)
         proxy_path = os.path.join(tmp_dir, "analysis_proxy.mp4")
         built_path, eff_start, eff_span = _build_analysis_proxy_video(
             video_path=video_path,
@@ -4930,11 +6432,19 @@ def build_field_reel_storyboard(
                     if vision_cuts:
                         for c in vision_cuts:
                             cur_d = float(c.get("duration") or 2.6)
-                            cap_d = round(max(1.8, min(3.6, cur_d)), 2)
+                            min_cap = 1.25 if c.get("hard_end_sec") is not None else 1.8
+                            cap_d = round(max(min_cap, min(3.6, cur_d)), 2)
+                            if c.get("hard_end_sec") is not None:
+                                try:
+                                    he_lim = float(c["hard_end_sec"]) - float(c["start_sec"])
+                                    if he_lim >= 0.85:
+                                        cap_d = round(min(cap_d, he_lim), 2)
+                                except (TypeError, ValueError):
+                                    pass
                             vd = float(c.get("video_duration") or 0.0)
                             if vd > 0.5:
-                                cap_d = round(min(cap_d, max(1.4, vd - float(c["start_sec"]))), 2)
-                            c["duration"] = max(1.4, cap_d)
+                                cap_d = round(min(cap_d, max(1.0, vd - float(c["start_sec"]))), 2)
+                            c["duration"] = max(0.85 if c.get("hard_end_sec") is not None else 1.4, cap_d)
                             if is_match_nv and not c.get("is_ceremony"):
                                 c["speed_factor"] = 1.0
                             elif c.get("is_ceremony"):
@@ -5025,6 +6535,7 @@ def build_field_reel_storyboard(
     inserted_replay_count = 0
     is_auto_mode = (not bool(preselected_cuts)) or bool(auto_highlights_mode)
     est_base_total = sum(float(c.get("duration") or 2.4) for c in cut_plan) + (2.0 if include_finish_snapshot else 0.0)
+    scene_hard_bounds: Dict[int, Tuple[Optional[float], Optional[float]]] = {}
     for idx, cut in enumerate(cut_plan):
         verified_cap = str(cut.get("caption_hint_ko") or "").strip() if cut.get("caption_verified") else ""
         cap_txt = str(cut.get("caption_override") or verified_cap or (caps[idx] if idx < len(caps) else ""))
@@ -5104,7 +6615,13 @@ def build_field_reel_storyboard(
                 if zoom_ovr >= 1.02:
                     v_zoom = round(max(1.0, min(2.20, zoom_ovr)), 2)
                 elif not eff_impact_zoom:
-                    v_zoom = 1.00 if cut.get("is_ceremony") else 1.02
+                    v_zoom = _compute_wide_angle_framing_zoom(
+                        src_w_cur,
+                        src_h_cur,
+                        float(trk.get("median_prot_h") or 0.15),
+                        float(trk.get("p90_pair_dx") or 0.14),
+                        is_ceremony=bool(cut.get("is_ceremony")),
+                    )
                 else:
                     v_zoom = 1.08 if cut.get("is_ceremony") else 1.12
                 allow_auto_popup = (
@@ -5245,8 +6762,7 @@ def build_field_reel_storyboard(
         elif cut["media_type"] == "video" and zoom_ovr >= 1.0 and v_zoom <= 1.01:
             v_zoom = round(max(1.0, min(2.45, zoom_ovr)), 2)
 
-        scenes.append(
-            SceneItem(
+        norm_sc = SceneItem(
                 media_path=str(cut["media_path"]),
                 media_type=str(cut["media_type"]),
                 duration=float(cut["duration"]),
@@ -5272,7 +6788,12 @@ def build_field_reel_storyboard(
                 framing_mode=v_framing,
                 track_points=v_track_pts,
             )
-        )
+        scenes.append(norm_sc)
+        if cut.get("hard_start_sec") is not None or cut.get("hard_end_sec") is not None:
+            scene_hard_bounds[id(norm_sc)] = (
+                float(cut["hard_start_sec"]) if cut.get("hard_start_sec") is not None else None,
+                float(cut["hard_end_sec"]) if cut.get("hard_end_sec") is not None else None,
+            )
 
         is_hero_cut = not is_opponent_cut and not bool(cut.get("is_ceremony"))
         is_split_1plus1 = (
@@ -5320,7 +6841,7 @@ def build_field_reel_storyboard(
             and is_tournament_blur
             and should_trigger_replay
             and not any(bool(c.get("reverse")) for c in cut_plan)
-            and float(cut.get("duration") or 0.0) >= 1.6
+            and float(cut.get("duration") or 0.0) >= (1.2 if cut.get("hard_end_sec") is not None else 1.6)
         ):
             inserted_replay_count += 1
             cut_st_r = float(cut.get("start_sec") or 0.0)
@@ -5355,6 +6876,21 @@ def build_field_reel_storyboard(
                     rep_span = min(2.05, max(1.50, (imp_r_val + 0.85) - auto_rep_start))
                 if vd_r > 0.5:
                     rep_span = min(rep_span, max(0.8, vd_r - auto_rep_start))
+                h_st_cut = cut.get("hard_start_sec")
+                h_en_cut = cut.get("hard_end_sec")
+                if h_st_cut is not None:
+                    try:
+                        auto_rep_start = max(auto_rep_start, float(h_st_cut))
+                    except (TypeError, ValueError):
+                        pass
+                rep_hard_end: Optional[float] = None
+                if h_en_cut is not None:
+                    try:
+                        rep_hard_end = float(h_en_cut)
+                        if auto_rep_start + rep_span > rep_hard_end:
+                            rep_span = max(0.35, rep_hard_end - auto_rep_start)
+                    except (TypeError, ValueError):
+                        rep_hard_end = None
                 rep_zone = str((rep_strike or {}).get("hit_zone") or ("head" if primary_s_type == "head_kick" else ("throw" if primary_s_type in ("throw_score", "crouch_spin_kick") else "body")))
                 if rep_strike and rep_strike.get("impact_x") and rep_strike.get("impact_y"):
                     loc_rep = {
@@ -5377,6 +6913,7 @@ def build_field_reel_storyboard(
                         start_sec=auto_rep_start,
                         duration=rep_span,
                         focus_athlete=norm_focus_ath if norm_focus_ath in ("blue", "red") else "blue",
+                        anchor_hint=(v_fx, v_fy) if v_track_pts else None,
                     )
                     if is_landscape_vid
                     else {}
@@ -5395,6 +6932,22 @@ def build_field_reel_storyboard(
                     slow_dur = 3.10
                     rew_spd = round(min(2.10, max(1.25, rep_span / rew_dur)), 2)
                     slow_spd = round(max(0.48, min(0.65, rep_span / slow_dur)), 2)
+                # Strictly guarantee rewind & slow-mo never overshoot rep_span / hard_end_sec
+                if rew_dur * rew_spd > rep_span + 1e-6:
+                    rew_dur = math.floor((rep_span / max(0.20, rew_spd)) * 100.0) / 100.0
+                    if rew_dur < 0.55:
+                        rew_dur = 0.55
+                        rew_spd = max(0.20, math.floor((rep_span / rew_dur) * 100.0) / 100.0)
+                if slow_dur * slow_spd > rep_span + 1e-6:
+                    min_slow_spd = 0.32
+                    cand_spd = math.floor((rep_span / max(1.0, slow_dur)) * 100.0) / 100.0
+                    if cand_spd >= min_slow_spd:
+                        slow_spd = cand_spd
+                    else:
+                        slow_spd = min_slow_spd
+                        slow_dur = max(1.0, math.floor((rep_span / slow_spd) * 100.0) / 100.0)
+                        if slow_dur * slow_spd > rep_span + 1e-6:
+                            slow_spd = max(0.20, math.floor((rep_span / slow_dur) * 100.0) / 100.0)
                 p_dx = float(loc_rep.get("pair_dx") or 0.14)
                 if eff_impact_zoom:
                     if src_h_cur >= 1000:
@@ -5405,7 +6958,14 @@ def build_field_reel_storyboard(
                         zoom_peak = 1.45
                     zoom_start = 1.12
                 else:
-                    zoom_peak = 1.10
+                    rep_auto_z = _compute_wide_angle_framing_zoom(
+                        src_w_cur,
+                        src_h_cur,
+                        float(rep_track.get("median_prot_h") or 0.15),
+                        float(rep_track.get("p90_pair_dx") or 0.14),
+                        is_ceremony=False,
+                    )
+                    zoom_peak = round(min(v_zoom + 0.08, max(1.08, rep_auto_z)), 2)
                     zoom_start = 0.0
                 imp_t_in_rep = max(0.0, imp_r_val - auto_rep_start)
                 raw_imp_out = imp_t_in_rep / max(0.3, slow_spd)
@@ -5560,15 +7120,34 @@ def build_field_reel_storyboard(
                 )
 
     hero_lost = any(c.get("hero_won") is False for c in cut_plan)
+    hero_won_any = any(c.get("hero_won") is True for c in cut_plan)
+    is_strike_first_plan = any(bool(c.get("strike_first")) for c in cut_plan)
+    is_final_ep = (int(episode_number or 1) >= int(total_episodes or 1))
     eff_ending_text = str(copy_info["ending_text"])
+    if is_strike_first_plan:
+        fs_meta = next((c.get("final_score") for c in reversed(cut_plan) if isinstance(c.get("final_score"), (tuple, list)) and len(c["final_score"]) == 2), None)
+        hl_meta = next((str(c.get("hero_label") or "").strip() for c in reversed(cut_plan) if str(c.get("hero_label") or "").strip()), "")
+        if hero_lost:
+            eff_ending_text = "끝까지 빛난 투혼"
+        elif is_final_ep and hero_won_any and fs_meta and hl_meta:
+            eff_ending_text = f"{int(fs_meta[0])}:{int(fs_meta[1])} {hl_meta} 완승"
+        elif is_final_ep and hero_won_any and hl_meta:
+            eff_ending_text = f"{hl_meta} 완승"
     if hero_lost and "승리" in eff_ending_text:
         eff_ending_text = eff_ending_text.replace("승리", "투혼")
+    if resolved_finish_hint is None:
+        cer_fin_meta = next((c.get("ceremony_finish_sec") for c in reversed(cut_plan) if c.get("ceremony_finish_sec") is not None), None)
+        if cer_fin_meta is not None:
+            try:
+                resolved_finish_hint = float(cer_fin_meta)
+            except (TypeError, ValueError):
+                pass
     sb_end_clip: Optional[Dict[str, Any]] = None
     for c_item in reversed(cut_plan):
         if isinstance(c_item.get("final_scoreboard_clip"), dict):
             sb_end_clip = dict(c_item["final_scoreboard_clip"])
             break
-    if sb_end_clip and last_video_path:
+    if sb_end_clip and last_video_path and not is_strike_first_plan:
         sb_st_e = max(0.0, float(sb_end_clip.get("start_sec") or 0.0))
         sb_en_e = max(sb_st_e + 1.8, float(sb_end_clip.get("end_sec") or (sb_st_e + 2.0)))
         sb_dur_e = round(max(1.8, min(2.2, sb_en_e - sb_st_e)), 2)
@@ -5598,14 +7177,14 @@ def build_field_reel_storyboard(
     elif include_finish_snapshot and last_video_path:
         snap_w_st = window_start
         snap_w_en = window_end
-        if hero_lost and last_video_cut is not None:
+        if hero_lost and is_final_ep and last_video_cut is not None:
             vd_end = float(last_video_cut.get("video_duration") or 0.0)
             if vd_end > 4.0:
                 snap_w_st = max(0.0, vd_end - 3.2)
                 snap_w_en = max(snap_w_st + 1.0, vd_end - 0.8)
         elif resolved_finish_hint is not None and resolved_finish_hint > 0.5:
-            snap_w_st = max(0.0, resolved_finish_hint - 2.5)
-            snap_w_en = resolved_finish_hint + 2.5
+            snap_w_st = max(0.0, resolved_finish_hint - 2.0)
+            snap_w_en = resolved_finish_hint + 2.0
         elif last_video_cut is not None:
             # Anchor Part 1/2 Finish Snapshot to the last picked action cut (never an idle break at window_end)
             lc_st = max(0.0, float(last_video_cut.get("start_sec") or 0.0))
@@ -5615,12 +7194,25 @@ def build_field_reel_storyboard(
         snap_zoom = 1.0
         snap_fx = 0.5
         snap_fy = 0.5
-        for prev_sc in reversed(scenes):
-            if prev_sc.media_type == "video" and float(prev_sc.video_zoom or 1.0) > 1.05:
-                snap_zoom = min(1.85, float(prev_sc.video_zoom))
-                snap_fx = float(prev_sc.video_focus_x or 0.5)
-                snap_fy = float(prev_sc.video_focus_y or 0.5)
-                break
+        if resolved_finish_hint is not None and resolved_finish_hint > 0.5 and is_tournament_blur:
+            try:
+                fbox_sn = estimate_athlete_focus_box(
+                    last_video_path,
+                    float(resolved_finish_hint),
+                    focus_athlete=norm_focus_ath if norm_focus_ath in ("blue", "red") else "blue",
+                )
+                snap_zoom = round(max(1.05, min(1.55, float(fbox_sn.get("zoom") or 1.25))), 2)
+                snap_fx = float(fbox_sn.get("focus_x") or 0.5)
+                snap_fy = float(fbox_sn.get("focus_y") or 0.5)
+            except Exception:
+                snap_zoom, snap_fx, snap_fy = 1.0, 0.5, 0.5
+        else:
+            for prev_sc in reversed(scenes):
+                if prev_sc.media_type == "video" and float(prev_sc.video_zoom or 1.0) > 1.05:
+                    snap_zoom = min(1.85, float(prev_sc.video_zoom))
+                    snap_fx = float(prev_sc.video_focus_x or 0.5)
+                    snap_fy = float(prev_sc.video_focus_y or 0.5)
+                    break
         snap_scene = _build_finish_snapshot_scene(
             source_video_path=last_video_path,
             closing_text=eff_ending_text,
@@ -5657,7 +7249,9 @@ def build_field_reel_storyboard(
             ]
             if expandable:
                 deficit = goal - cur_total
-                per_add = min(2.20, deficit / float(len(expandable)))
+                max_per_add = 0.90 if is_strike_first_plan else 2.20
+                max_cut_dur_cap = (3.60 if len(expandable) <= 2 else 3.20) if is_strike_first_plan else 6.00
+                per_add = min(max_per_add, deficit / float(len(expandable)))
                 normal_starts = sorted(
                     float(sc.start_sec or 0.0)
                     for sc in expandable
@@ -5665,7 +7259,10 @@ def build_field_reel_storyboard(
                 for sc in expandable:
                     if deficit <= 0.05:
                         break
-                    add_d = round(min(2.20, per_add, deficit), 2)
+                    room_cap = max(0.0, max_cut_dur_cap - float(sc.duration or 0.0))
+                    add_d = round(min(max_per_add, per_add, deficit, room_cap), 2)
+                    if add_d <= 0.05:
+                        continue
                     mp_s = str(sc.media_path or "")
                     if mp_s not in vid_dur_cache:
                         try:
@@ -5673,20 +7270,49 @@ def build_field_reel_storyboard(
                         except Exception:
                             vid_dur_cache[mp_s] = 0.0
                     vd_lim = vid_dur_cache[mp_s]
-                    shift_back = round(min(0.65, max(0.0, float(sc.start_sec) - 0.35), add_d * 0.40), 2)
-                    new_st = max(0.0, round(float(sc.start_sec) - shift_back, 2))
+                    hb_st, hb_en = scene_hard_bounds.get(id(sc), (None, None))
                     spd_s = max(0.45, float(sc.speed_factor or 1.0))
-                    next_st_lim = next((ns for ns in normal_starts if ns > float(sc.start_sec) + 0.5), vd_lim)
-                    eff_end_lim = min(vd_lim - 0.1, next_st_lim - 0.1) if vd_lim > 1.0 else (float(sc.start_sec) + (float(sc.duration) + add_d) * spd_s)
-                    max_dur_ok = max(float(sc.duration), (eff_end_lim - new_st) / spd_s)
-                    new_d = round(min(max_dur_ok, float(sc.duration) + add_d), 2)
+                    same_media_prev_ends = [
+                        float(other.start_sec or 0.0) + float(other.duration or 0.0) * max(0.45, float(other.speed_factor or 1.0))
+                        for other in expandable
+                        if other is not sc
+                        and str(other.media_path or "") == mp_s
+                        and float(other.start_sec or 0.0) < float(sc.start_sec or 0.0) - 0.05
+                    ]
+                    prev_end_lim = (max(same_media_prev_ends) + 0.10) if same_media_prev_ends else 0.0
+                    if is_strike_first_plan:
+                        # Strike-First guard: NEVER extend forward past Microscope's verified end_sec
+                        # (avoids leaking into post-exchange opponent counters/throws!). Add lead-in BACKWARD only.
+                        shift_back = round(min(1.10, max(0.0, float(sc.start_sec) - 0.35), add_d * spd_s), 2)
+                        new_st = max(0.0, round(float(sc.start_sec) - shift_back, 2))
+                        if hb_st is not None:
+                            new_st = max(new_st, float(hb_st))
+                        if prev_end_lim > 0.0:
+                            new_st = max(new_st, round(min(float(sc.start_sec), prev_end_lim), 2))
+                        actual_shift = max(0.0, float(sc.start_sec) - new_st)
+                        new_d = round(float(sc.duration) + actual_shift / spd_s, 2)
+                        eff_shift = actual_shift
+                    else:
+                        shift_back = round(min(0.65, max(0.0, float(sc.start_sec) - 0.35), add_d * 0.40), 2)
+                        new_st = max(0.0, round(float(sc.start_sec) - shift_back, 2))
+                        if hb_st is not None:
+                            new_st = max(new_st, float(hb_st))
+                        if prev_end_lim > 0.0:
+                            new_st = max(new_st, round(min(float(sc.start_sec), prev_end_lim), 2))
+                        next_st_lim = next((ns for ns in normal_starts if ns > float(sc.start_sec) + 0.5), vd_lim)
+                        eff_end_lim = min(vd_lim - 0.1, next_st_lim - 0.1) if vd_lim > 1.0 else (float(sc.start_sec) + (float(sc.duration) + add_d) * spd_s)
+                        if hb_en is not None:
+                            eff_end_lim = min(eff_end_lim, float(hb_en))
+                        max_dur_ok = max(float(sc.duration), (eff_end_lim - new_st) / spd_s)
+                        new_d = round(min(max_dur_ok, float(sc.duration) + add_d), 2)
+                        eff_shift = max(0.0, float(sc.start_sec) - new_st)
                     if new_d > float(sc.duration) + 0.05:
                         actual_gain = new_d - float(sc.duration)
                         sc.start_sec = new_st
                         sc.duration = new_d
                         deficit -= actual_gain
-                        if shift_back > 0.01:
-                            dt_out = shift_back / spd_s
+                        if eff_shift > 0.01:
+                            dt_out = eff_shift / spd_s
                             if sc.score_popup_text:
                                 sc.score_popup_delay = round(min(max(0.20, new_d - 0.45), float(sc.score_popup_delay or 0.35) + dt_out), 2)
                             if sc.score_popups:
@@ -5703,6 +7329,42 @@ def build_field_reel_storyboard(
                                 sc.track_points = list(re_trk["track_points"])
                                 sc.video_focus_x = float(re_trk.get("focus_x") or sc.video_focus_x)
                                 sc.video_focus_y = float(re_trk.get("focus_y") or sc.video_focus_y)
+            # If Strike-First video is still under 20.5s (e.g. 3 verified scoring cuts), top up safely
+            # using ZERO extra raw frames (slightly slower replay on the same verified span + Polaroid hold).
+            if is_strike_first_plan:
+                cur_after = sum(float(s.duration or 0.0) for s in scenes) - trans_s * max(0, len(scenes) - 1)
+                if cur_after < 20.8:
+                    need_s = 21.0 - cur_after
+                    slow_scs = [
+                        sc for sc in scenes
+                        if sc.media_type == "video" and not sc.reverse and float(sc.speed_factor or 1.0) < 0.80
+                    ]
+                    if slow_scs and need_s > 0.1:
+                        add_each = min(1.05, need_s / float(len(slow_scs)))
+                        for sc in slow_scs:
+                            old_d = float(sc.duration or 3.1)
+                            old_spd = float(sc.speed_factor or 0.50)
+                            src_span = old_d * old_spd
+                            max_d_for_span = math.floor((src_span / 0.32) * 100.0) / 100.0
+                            tgt_d = round(min(4.25, old_d + add_each, max_d_for_span), 2)
+                            if tgt_d > old_d + 0.05:
+                                new_spd = max(0.32, math.floor((src_span / tgt_d) * 100.0) / 100.0)
+                                if tgt_d * new_spd > src_span + 1e-6:
+                                    tgt_d = math.floor((src_span / new_spd) * 100.0) / 100.0
+                                if tgt_d > old_d + 0.05:
+                                    sc.duration = tgt_d
+                                    sc.speed_factor = new_spd
+                                    scale_t = old_spd / max(0.20, new_spd)
+                                    if sc.score_popup_text and float(sc.score_popup_delay or 0.0) > 0.0:
+                                        sc.score_popup_delay = round(min(max(0.20, tgt_d - 0.45), float(sc.score_popup_delay) * scale_t), 2)
+                                    if float(getattr(sc, "impact_zoom_at_sec", 0.0) or 0.0) > 0.0:
+                                        sc.impact_zoom_at_sec = round(min(max(0.25, tgt_d - 0.50), float(sc.impact_zoom_at_sec) * scale_t), 2)
+                                    need_s -= (tgt_d - old_d)
+                    if need_s > 0.1 and scenes and scenes[-1].media_type == "image":
+                        old_im_d = float(scenes[-1].duration or 2.2)
+                        tgt_im_d = round(min(3.10, old_im_d + need_s), 2)
+                        if tgt_im_d > old_im_d + 0.05:
+                            scenes[-1].duration = tgt_im_d
         elif cur_total > 29.0:
             excess = cur_total - 28.2
             trimmable = [
@@ -5959,11 +7621,19 @@ def plan_field_reel_series(
                 if cuts_p:
                     for c in cuts_p:
                         cur_d = float(c.get("duration") or 2.6)
-                        cap_d = round(max(1.8, min(3.6, cur_d)), 2)
+                        min_cap = 1.25 if c.get("hard_end_sec") is not None else 1.8
+                        cap_d = round(max(min_cap, min(3.6, cur_d)), 2)
+                        if c.get("hard_end_sec") is not None:
+                            try:
+                                he_lim = float(c["hard_end_sec"]) - float(c["start_sec"])
+                                if he_lim >= 0.85:
+                                    cap_d = round(min(cap_d, he_lim), 2)
+                            except (TypeError, ValueError):
+                                pass
                         vd = float(c.get("video_duration") or 0.0)
                         if vd > 0.5:
-                            cap_d = round(min(cap_d, max(1.4, vd - float(c["start_sec"]))), 2)
-                        c["duration"] = max(1.4, cap_d)
+                            cap_d = round(min(cap_d, max(1.0, vd - float(c["start_sec"]))), 2)
+                        c["duration"] = max(0.85 if c.get("hard_end_sec") is not None else 1.4, cap_d)
                         if is_match_dom and not c.get("is_ceremony"):
                             c["speed_factor"] = 1.0
                         elif c.get("is_ceremony"):
