@@ -113,15 +113,22 @@ def _rounded_mask(size: Tuple[int, int], radius: int) -> Image.Image:
     return mask
 
 
-def _cover_resize(img: Image.Image, target_w: int, target_h: int, y_bias: float = 0.5) -> Image.Image:
+def _cover_resize(
+    img: Image.Image,
+    target_w: int,
+    target_h: int,
+    y_bias: float = 0.5,
+    x_bias: float = 0.5,
+) -> Image.Image:
     src_w, src_h = img.size
     scale = max(target_w / float(src_w), target_h / float(src_h))
     new_w = max(target_w, int(round(src_w * scale)))
     new_h = max(target_h, int(round(src_h * scale)))
     resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    left = max(0, (new_w - target_w) // 2)
-    top = max(0, int(round((new_h - target_h) * y_bias)))
-    top = min(top, max(0, new_h - target_h))
+    xb = max(0.0, min(1.0, float(x_bias)))
+    yb = max(0.0, min(1.0, float(y_bias)))
+    left = max(0, min(new_w - target_w, int(round((new_w - target_w) * xb))))
+    top = max(0, min(new_h - target_h, int(round((new_h - target_h) * yb))))
     return resized.crop((left, top, left + target_w, top + target_h))
 
 
@@ -130,6 +137,8 @@ def prepare_photo_canvas(
     width: int = 1080,
     height: int = 1920,
     scale_factor: float = 1.12,
+    fill_fullscreen: bool = False,
+    x_bias: float = 0.5,
 ) -> Image.Image:
     """Build an oversized 9:16 RGB canvas ready for smooth FFmpeg zoompan motion."""
     cw = _even(width * scale_factor)
@@ -145,9 +154,9 @@ def prepare_photo_canvas(
         # Already 9:16 portrait (e.g. rendered investigative evidence card): pass through edge-to-edge
         return _cover_resize(img, cw, ch, y_bias=0.5)
 
-    if aspect <= 0.78:
-        # Portrait photo: fill canvas with upward crop bias so faces/heads stay clear
-        return _cover_resize(img, cw, ch, y_bias=0.38)
+    if fill_fullscreen or aspect <= 0.78:
+        # Full-bleed edge-to-edge crop with upward bias so faces/heads stay clear
+        return _cover_resize(img, cw, ch, y_bias=0.38, x_bias=x_bias)
 
     # Landscape or square photo: blurred ambient backdrop + larger centered vertical-friendly panel
     bg = _cover_resize(img, cw, ch, y_bias=0.5).filter(ImageFilter.GaussianBlur(radius=30))
@@ -1279,6 +1288,7 @@ def render_caption_overlay(
     static_ticker_text: str = "",
     replay_badge: str = "",
     coach_note: str = "",
+    show_key_point_banner: bool = True,
 ) -> Image.Image:
     """Render an RGBA transparent overlay with top ticker ribbon, 2-line headline, big 핵심 N banner, and lower subtitles."""
     if theme == "reel":
@@ -1297,14 +1307,19 @@ def render_caption_overlay(
             coach_note=coach_note,
         )
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    _draw_top_vignette(overlay, height_px=470, max_alpha=205, start_y=36)
-    _draw_bottom_vignette(overlay, start_y=int(height * 0.62), max_alpha=185)
+    norm_theme = theme if theme in _THEME_HIGHLIGHT_COLORS else "action"
+    is_clean_fullbleed = (not show_top_ticker) and (not show_key_point_banner) and norm_theme != "news"
+    if is_clean_fullbleed:
+        _draw_top_vignette(overlay, height_px=340, max_alpha=155, start_y=0)
+        _draw_bottom_vignette(overlay, start_y=int(height * 0.65), max_alpha=165)
+    else:
+        _draw_top_vignette(overlay, height_px=470, max_alpha=205, start_y=36)
+        _draw_bottom_vignette(overlay, start_y=int(height * 0.62), max_alpha=185)
     draw = ImageDraw.Draw(overlay)
 
     if show_progress_bar:
         _draw_progress_bar(draw, width, scene_index, total_scenes)
 
-    norm_theme = theme if theme in _THEME_HIGHLIGHT_COLORS else "action"
     hook_clean = _clean_render_text(hook_text)
     if episode_number > 0 and total_episodes > 1:
         ep_badge = f"EP.{episode_number:02d}/{total_episodes:02d}"
@@ -1360,22 +1375,35 @@ def render_caption_overlay(
     else:
         top_title = hook_clean or _clean_render_text(series_name)
         if top_title:
-            _draw_top_headline_2line(
-                draw,
-                top_title,
-                width=width,
-                norm_theme=norm_theme,
-                font_path=font_path,
-                start_sizes=(94, 86, 78, 70, 62, 54, 46),
-                top_y_2line=(ribbon_bottom + 24) if show_top_ticker else 128,
-                top_y_1line=(ribbon_bottom + 72) if show_top_ticker else 196,
-                stroke_width=12,
-            )
+            if is_clean_fullbleed:
+                _draw_top_headline_2line(
+                    draw,
+                    top_title,
+                    width=width,
+                    norm_theme=norm_theme,
+                    font_path=font_path,
+                    start_sizes=(88, 80, 72, 64, 56, 48),
+                    top_y_2line=108,
+                    top_y_1line=152,
+                    stroke_width=12,
+                )
+            else:
+                _draw_top_headline_2line(
+                    draw,
+                    top_title,
+                    width=width,
+                    norm_theme=norm_theme,
+                    font_path=font_path,
+                    start_sizes=(94, 86, 78, 70, 62, 54, 46),
+                    top_y_2line=(ribbon_bottom + 24) if show_top_ticker else 128,
+                    top_y_1line=(ribbon_bottom + 72) if show_top_ticker else 196,
+                    stroke_width=12,
+                )
 
     safe_center_x = width // 2 - 22  # Leaves generous clearance for right-side Reels/Shorts icons
 
     # 2. Big, unmissable 핵심 N banner right below the framed photo / edu card (y=1264..1348)
-    if norm_theme != "news":
+    if norm_theme != "news" and show_key_point_banner:
         takeaway_label = f"핵심 {scene_index + 1}" if norm_theme == "series" else f"포인트 {scene_index + 1}"
         takeaway_msg = bottom_tag or (series_name or "라이온 체육관 · 바른 자세 성장 가이드")
         _draw_key_point_banner(
@@ -1440,7 +1468,9 @@ def render_caption_overlay(
                 cap_bottom_y = max(cap_bottom_y, by0 + box_h)
         else:
             if is_narration_sub:
-                cap_font = _load_font(size=46, bold=True, preferred_path=font_path)
+                base_sub_sz = 50 if (not show_key_point_banner and norm_theme != "news") else 46
+                fb_sub_sz = 44 if (not show_key_point_banner and norm_theme != "news") else 41
+                cap_font = _load_font(size=base_sub_sz, bold=True, preferred_path=font_path)
                 styled_cap = _auto_highlight_narration_chunk(cap_clean)
                 rich_lines = _wrap_rich_lines(
                     draw,
@@ -1454,7 +1484,7 @@ def render_caption_overlay(
                     len(rich_lines) == 2
                     and (len(rich_lines[1]) == 1 or sum(len(w) for w, _ in rich_lines[1]) <= 4)
                 ):
-                    cap_font = _load_font(size=41, bold=True, preferred_path=font_path)
+                    cap_font = _load_font(size=fb_sub_sz, bold=True, preferred_path=font_path)
                     rich_lines = _wrap_rich_lines(
                         draw,
                         styled_cap,
@@ -1464,13 +1494,18 @@ def render_caption_overlay(
                         auto_highlight_last_line=False,
                     )
                 if rich_lines:
-                    cap_sz = getattr(cap_font, "size", 46)
-                    line_h = 56 if cap_sz >= 45 else 50
+                    cap_sz = getattr(cap_font, "size", base_sub_sz)
+                    line_h = 60 if cap_sz >= 49 else (56 if cap_sz >= 45 else 50)
                     line_gap = 14 if cap_sz >= 45 else 12
                     box_w = 880
                     box_pad = 30
                     box_h = len(rich_lines) * (line_h + line_gap) + box_pad
-                    by0 = 1368 if len(rich_lines) >= 2 else 1394
+                    if not show_key_point_banner and norm_theme != "news":
+                        by0 = 1365 if len(rich_lines) >= 2 else 1396
+                        box_fill = (10, 15, 28, 212)
+                    else:
+                        by0 = 1368 if len(rich_lines) >= 2 else 1394
+                        box_fill = (10, 15, 28, 224)
                     bx0 = safe_center_x - box_w // 2
                     draw.rounded_rectangle(
                         [(bx0 + 4, by0 + 6), (bx0 + box_w + 4, by0 + box_h + 6)],
@@ -1480,7 +1515,7 @@ def render_caption_overlay(
                     draw.rounded_rectangle(
                         [(bx0, by0), (bx0 + box_w, by0 + box_h)],
                         radius=20,
-                        fill=(10, 15, 28, 224),
+                        fill=box_fill,
                         outline=(255, 255, 255, 85),
                         width=2,
                     )
@@ -1663,9 +1698,19 @@ def render_thumbnail_card(
     series_name: str = "",
     episode_number: int = 0,
     total_episodes: int = 0,
+    show_top_ticker: bool = True,
+    fill_fullscreen: bool = False,
+    x_bias: float = 0.5,
 ) -> Image.Image:
     """Render a bold 9:16 viral cover thumbnail matching the top ribbon, series pill, & giant 2-line header."""
-    base = prepare_photo_canvas(image_path, width=width, height=height, scale_factor=1.0).convert("RGBA")
+    base = prepare_photo_canvas(
+        image_path,
+        width=width,
+        height=height,
+        scale_factor=1.0,
+        fill_fullscreen=fill_fullscreen,
+        x_bias=x_bias,
+    ).convert("RGBA")
     _draw_top_vignette(base, height_px=480, max_alpha=215, start_y=0)
     _draw_bottom_vignette(base, start_y=int(height * 0.64), max_alpha=195)
     draw = ImageDraw.Draw(base)
@@ -1683,31 +1728,34 @@ def render_thumbnail_card(
     is_series_pair = norm_theme != "news" and ((ep_num > 0 and tot_eps > 1) or (" | " in badge_clean))
     short_series = _summarize_series_label(series_name, fallback=title_text, max_chars=15) if (is_series_pair or norm_theme == "news") else ""
 
-    ribbon_bottom = _draw_top_ticker_ribbon_bg(
-        draw, width, norm_theme, y0=TOP_TICKER_Y, height_px=TOP_TICKER_HEIGHT
-    )
-    if norm_theme == "news":
-        if ep_num > 0 and tot_eps > 1:
-            ribbon_txt = f"LIVE · {short_series or '합기도 현장 뉴스'}  EP.{ep_num:02d}/{tot_eps:02d}"
-        else:
-            ribbon_txt = f"LIVE · {badge_clean or '합기도 뉴스'} · 팩트 브리핑"
-    elif is_series_pair and ep_num > 0 and tot_eps > 1:
-        ribbon_txt = f"시리즈 {ep_num}/{tot_eps}부 · {short_series}" if short_series else f"시리즈 {ep_num}/{tot_eps}부"
+    if not show_top_ticker and norm_theme != "news":
+        ribbon_bottom = 86
     else:
-        ribbon_txt = (
-            badge_clean
-            or foot_clean
-            or "라이온 체육관 · 바른 자세 & 성장 가이드"
+        ribbon_bottom = _draw_top_ticker_ribbon_bg(
+            draw, width, norm_theme, y0=TOP_TICKER_Y, height_px=TOP_TICKER_HEIGHT
         )
-    strip_im, _ = render_top_ticker_strip(
-        ribbon_txt,
-        width=width,
-        bar_height=TOP_TICKER_HEIGHT,
-        theme=norm_theme,
-        font_path=font_path,
-    )
-    base.alpha_composite(strip_im.crop((0, 0, width, TOP_TICKER_HEIGHT)), dest=(0, TOP_TICKER_Y))
-    draw = ImageDraw.Draw(base)
+        if norm_theme == "news":
+            if ep_num > 0 and tot_eps > 1:
+                ribbon_txt = f"LIVE · {short_series or '합기도 현장 뉴스'}  EP.{ep_num:02d}/{tot_eps:02d}"
+            else:
+                ribbon_txt = f"LIVE · {badge_clean or '합기도 뉴스'} · 팩트 브리핑"
+        elif is_series_pair and ep_num > 0 and tot_eps > 1:
+            ribbon_txt = f"시리즈 {ep_num}/{tot_eps}부 · {short_series}" if short_series else f"시리즈 {ep_num}/{tot_eps}부"
+        else:
+            ribbon_txt = (
+                badge_clean
+                or foot_clean
+                or "라이온 체육관 · 바른 자세 & 성장 가이드"
+            )
+        strip_im, _ = render_top_ticker_strip(
+            ribbon_txt,
+            width=width,
+            bar_height=TOP_TICKER_HEIGHT,
+            theme=norm_theme,
+            font_path=font_path,
+        )
+        base.alpha_composite(strip_im.crop((0, 0, width, TOP_TICKER_HEIGHT)), dest=(0, TOP_TICKER_Y))
+        draw = ImageDraw.Draw(base)
 
     if norm_theme == "news" and badge_clean:
         b_font = _load_font(size=30, bold=True, preferred_path=font_path)
@@ -2420,27 +2468,27 @@ def render_edu_info_card(
         panels = [
             (
                 cur_y,
-                (28, 38, 60, 240),
-                (148, 163, 184, 120),
+                (44, 22, 32, 242),
+                (248, 113, 113, 185),
                 2,
-                (71, 85, 105, 255),
+                (220, 38, 38, 255),
                 (255, 255, 255, 255),
                 _clean_render_text(left_title) or "일반 연습 · 기존 방식",
                 l_list or ["정해진 패턴 반복 위주", "수동적 동작 습득"],
-                (226, 232, 240, 255),
-                (148, 163, 184, 230),
+                (254, 226, 226, 255),
+                (248, 113, 113, 255),
             ),
             (
                 cur_y + box_h + gap_h,
-                (16, 44, 48, 245),
-                (245, 158, 11, 235),
+                (12, 46, 44, 246),
+                (250, 204, 21, 245),
                 3,
-                (245, 158, 11, 255),
+                (250, 204, 21, 255),
                 (15, 23, 42, 255),
                 _clean_render_text(right_title) or "핵심 운동 · 개선 포인트",
                 r_list or ["예측 불가 상황 즉각 반응", "균형·집중력 동시 향상"],
                 (255, 255, 255, 255),
-                (245, 158, 11, 255),
+                (52, 211, 153, 255),
             ),
         ]
 

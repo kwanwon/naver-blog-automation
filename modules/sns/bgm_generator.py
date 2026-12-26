@@ -1248,3 +1248,83 @@ def build_scene_score_sfx_track(
         mix_l = np.tanh(mix_l * 1.15) / np.tanh(1.15)
         mix_r = np.tanh(mix_r * 1.15) / np.tanh(1.15)
     return _write_stereo_wav_atomic(output_path, mix_l, mix_r, sample_rate=sr)
+
+
+def build_transition_sfx_track(
+    output_path: str,
+    total_dur: float,
+    cue_times: Sequence[float],
+    sample_rate: int = 48000,
+) -> str:
+    """Build a 48kHz stereo WAV with an opening pop-chime and subtle air-whoosh+pop cues at cut transitions."""
+    import math
+    import numpy as np
+
+    sr = max(16000, int(sample_rate or 48000))
+    dur_sec = max(1.0, float(total_dur or 1.0))
+    total_n = max(sr, int(math.ceil(dur_sec * sr)))
+    buf_l = np.zeros(total_n, dtype=np.float32)
+    buf_r = np.zeros(total_n, dtype=np.float32)
+
+    # Opening pop-chime at t=0.05s (~0.14s, 540Hz -> 920Hz upward sweep)
+    op_start = int(round(0.05 * sr))
+    op_n = min(total_n - op_start, max(1, int(round(0.14 * sr))))
+    if op_n > 0:
+        t = np.arange(op_n, dtype=np.float32) / float(sr)
+        u = t / max(1e-4, float(t[-1]))
+        phase_l = 2.0 * np.pi * (540.0 * t + 0.5 * (920.0 - 540.0) * (t * u))
+        phase_r = 2.0 * np.pi * (544.0 * t + 0.5 * (926.0 - 544.0) * (t * u))
+        env = np.minimum(1.0, t / 0.004) * np.exp(-16.0 * t)
+        rel_n = min(op_n, int(0.025 * sr))
+        if rel_n > 0:
+            env[-rel_n:] *= np.linspace(1.0, 0.0, rel_n, dtype=np.float32)
+        buf_l[op_start : op_start + op_n] += (np.sin(phase_l) * env * 0.26).astype(np.float32)
+        buf_r[op_start : op_start + op_n] += (np.sin(phase_r) * env * 0.26).astype(np.float32)
+
+    # Transition air-whoosh + soft pop at each cut boundary
+    wh_dur = 0.18
+    wh_n = max(8, int(round(wh_dur * sr)))
+    pop_n = max(4, int(round(0.06 * sr)))
+    win = max(5, int(round(sr * 0.0007))) | 1
+    kernel = np.hanning(win).astype(np.float32)
+    kernel /= float(np.sum(kernel))
+
+    for idx, raw_t in enumerate(cue_times or []):
+        try:
+            cue_t = float(raw_t)
+        except (TypeError, ValueError):
+            continue
+        if cue_t < 0.2 or cue_t > dur_sec - 0.2:
+            continue
+        # Center whoosh slightly before the cut boundary
+        st_i = max(0, min(total_n - 1, int(round((cue_t - wh_dur * 0.55) * sr))))
+        seg_n = min(wh_n, total_n - st_i)
+        if seg_n > 8:
+            rng = np.random.default_rng(42 + idx)
+            noise_l = rng.standard_normal(seg_n).astype(np.float32)
+            noise_r = rng.standard_normal(seg_n).astype(np.float32)
+            sm_l = np.convolve(noise_l, kernel, mode="same")
+            sm_r = np.convolve(noise_r, kernel, mode="same")
+            sm_l /= max(1e-4, float(np.max(np.abs(sm_l))))
+            sm_r /= max(1e-4, float(np.max(np.abs(sm_r))))
+            u = np.linspace(0.0, 1.0, seg_n, dtype=np.float32)
+            swell = (np.sin(np.pi * u) ** 2) * 0.16
+            buf_l[st_i : st_i + seg_n] += (sm_l * swell).astype(np.float32)
+            buf_r[st_i : st_i + seg_n] += (sm_r * swell).astype(np.float32)
+
+        # Soft 320 -> 520Hz pop right at the cut
+        p_st = max(0, min(total_n - 1, int(round(cue_t * sr))))
+        p_len = min(pop_n, total_n - p_st)
+        if p_len > 4:
+            tp = np.arange(p_len, dtype=np.float32) / float(sr)
+            up = tp / max(1e-4, float(tp[-1]))
+            ph = 2.0 * np.pi * (320.0 * tp + 0.5 * (520.0 - 320.0) * (tp * up))
+            penv = np.minimum(1.0, tp / 0.003) * np.exp(-32.0 * tp)
+            buf_l[p_st : p_st + p_len] += (np.sin(ph) * penv * 0.18).astype(np.float32)
+            buf_r[p_st : p_st + p_len] += (np.sin(ph * 1.003) * penv * 0.18).astype(np.float32)
+
+    peak = float(max(np.max(np.abs(buf_l)), np.max(np.abs(buf_r)), 0.0))
+    if peak > 0.90:
+        buf_l = np.tanh(buf_l * 1.12) / np.tanh(1.12)
+        buf_r = np.tanh(buf_r * 1.12) / np.tanh(1.12)
+    return _write_stereo_wav_atomic(output_path, buf_l, buf_r, sample_rate=sr)

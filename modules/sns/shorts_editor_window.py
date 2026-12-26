@@ -846,7 +846,7 @@ def build_shorts_editor_view(
                     "sb": ShortsStoryboard(
                         mode="semi",
                         theme="action",
-                        voice_style="gemini_bright_f",
+                        voice_style="gemini_story",
                         title="새 라이온 숏츠 #Shorts",
                         hook_text="여기에 상단 훅 문구 입력",
                         thumbnail_title="커버 *핵심* 문구",
@@ -1003,7 +1003,7 @@ def build_shorts_editor_view(
     )
     voice_dd = ft.Dropdown(
         label="AI 성우",
-        value="gemini_bright_f",
+        value="gemini_story",
         width=260,
         dense=True,
         text_size=12,
@@ -1052,8 +1052,9 @@ def build_shorts_editor_view(
         text_size=12,
         options=[
             ft.dropdown.Option("0", "⏱️ 자동 (원본 대본)"),
+            ft.dropdown.Option("25", "🔥 25초 (20~28초 · 추천)"),
             ft.dropdown.Option("30", "⚡ 30초 (초압축)"),
-            ft.dropdown.Option("40", "🎯 40초 (추천)"),
+            ft.dropdown.Option("40", "🎯 40초 (표준)"),
             ft.dropdown.Option("55", "📺 55초 (설명형)"),
         ],
     )
@@ -1977,7 +1978,7 @@ def build_shorts_editor_view(
             cta_field.value = sb.ending_cta
             tags_field.value = " ".join(f"#{t}" for t in sb.hashtags)
             theme_dd.value = sb.theme if any(k == sb.theme for k, _ in _SHORTS_THEME_OPTIONS) else "action"
-            voice_dd.value = sb.voice_style if sb.voice_style in VOICE_PROFILES else ("gemini_news" if mode == "news" and "gemini_news" in VOICE_PROFILES else "gemini_bright_f")
+            voice_dd.value = sb.voice_style if sb.voice_style in VOICE_PROFILES else ("gemini_news" if mode == "news" and "gemini_news" in VOICE_PROFILES else "gemini_story")
             rp_val = str(getattr(sb.render, "reel_preset", "auto") or "auto")
             reel_preset_dd.value = rp_val if any(k == rp_val for k, _ in _REEL_PRESET_OPTIONS) else "auto"
             cg_val = str(getattr(sb.render, "color_grade", "") or "")

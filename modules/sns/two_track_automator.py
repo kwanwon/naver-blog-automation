@@ -116,15 +116,15 @@ def save_band_digest_settings(
 
 
 def get_auto_shorts_target_duration(settings_path: Optional[str] = None) -> int:
-    """Return configured default target duration in seconds for automated Shorts (default 40s)."""
+    """Return configured default target duration in seconds for automated Shorts (default 25s)."""
     data = load_sns_automation_settings(settings_path=settings_path)
     if not data or "auto_shorts_target_sec" not in data:
-        return 40
+        return 25
     try:
         raw = int(float(data.get("auto_shorts_target_sec")))
         return 0 if raw <= 0 else max(20, min(75, raw))
     except Exception:
-        return 40
+        return 25
 
 
 def save_auto_shorts_target_duration(
@@ -142,7 +142,7 @@ def save_auto_shorts_target_duration(
 
 
 def get_shorts_speech_rate(settings_path: Optional[str] = None) -> float:
-    """Return configured default AI narration speech rate multiplier (default 1.2x)."""
+    """Return configured default AI narration speech rate multiplier (default 1.4x)."""
     data = load_sns_automation_settings(settings_path=settings_path)
     if not data or "shorts_speech_rate" not in data:
         return DEFAULT_SPEECH_RATE
@@ -153,6 +153,31 @@ def get_shorts_speech_rate(settings_path: Optional[str] = None) -> float:
         return round(max(MIN_SPEECH_RATE, min(MAX_SPEECH_RATE, raw)), 2)
     except Exception:
         return DEFAULT_SPEECH_RATE
+
+
+def get_blog_shorts_max_parts(settings_path: Optional[str] = None) -> int:
+    """Return configured max parts for informative blog-to-Shorts generation (default 1)."""
+    data = load_sns_automation_settings(settings_path=settings_path)
+    if not data or "blog_shorts_max_parts" not in data:
+        return 1
+    try:
+        raw = int(float(data.get("blog_shorts_max_parts")))
+        return max(1, min(2, raw))
+    except Exception:
+        return 1
+
+
+def save_blog_shorts_max_parts(
+    max_parts: int,
+    settings_path: Optional[str] = None,
+) -> int:
+    """Persist max parts (1..2) for informative blog-to-Shorts generation safely."""
+    clean_parts = max(1, min(2, int(max_parts)))
+    update_sns_automation_settings(
+        {"blog_shorts_max_parts": clean_parts},
+        settings_path=settings_path,
+    )
+    return clean_parts
 
 
 def save_shorts_speech_rate(
@@ -225,7 +250,7 @@ def get_studio_ui_defaults(settings_path: Optional[str] = None) -> Dict[str, str
     return {
         "theme": str(data.get("studio_default_theme") or "action").strip() or "action",
         "pace": str(data.get("studio_default_pace") or "standard").strip() or "standard",
-        "voice": str(data.get("studio_default_voice") or "gemini_bright_f").strip() or "gemini_bright_f",
+        "voice": str(data.get("studio_default_voice") or "gemini_story").strip() or "gemini_story",
         "bgm": str(data.get("studio_default_bgm") or "auto").strip() or "auto",
     }
 
@@ -443,7 +468,7 @@ def build_daily_band_digest_draft(
     date_str: Optional[str] = None,
     force: bool = False,
     use_ai: bool = True,
-    voice_style: str = "gemini_bright_f",
+    voice_style: str = "gemini_story",
     pool_path: Optional[str] = None,
     queue_path: Optional[str] = None,
     target_duration_sec: Optional[float] = None,
@@ -661,7 +686,7 @@ def on_informative_blog_published(
     is_field_post: bool = False,
     is_detection_mode: bool = False,
     dojang_name: str = "",
-    voice_style: str = "gemini_bright_f",
+    voice_style: str = "gemini_story",
     use_ai: bool = True,
     queue_path: Optional[str] = None,
     async_run: bool = False,
@@ -671,8 +696,9 @@ def on_informative_blog_published(
     target_duration_sec: Optional[float] = None,
     settings_path: Optional[str] = None,
     speech_rate: Optional[float] = None,
+    max_parts: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
-    """Auto-generate 1..2 ~40s Shorts approval drafts right after an informative Naver blog post succeeds."""
+    """Auto-generate 1..2 compressed Shorts approval drafts right after an informative Naver blog post succeeds."""
     if is_field_post or is_detection_mode:
         return []
 
@@ -695,6 +721,11 @@ def on_informative_blog_published(
                 if (speech_rate is not None and float(speech_rate) > 0.0)
                 else get_shorts_speech_rate(settings_path=settings_path)
             )
+            eff_max_parts = (
+                max(1, min(2, int(max_parts)))
+                if max_parts is not None
+                else get_blog_shorts_max_parts(settings_path=settings_path)
+            )
             plan = plan_blog_to_shorts(
                 title=clean_title or "우리 아이 바른 성장 정보",
                 body=clean_body or clean_title,
@@ -702,6 +733,7 @@ def on_informative_blog_published(
                 dojang_name=dojang_name,
                 voice_style=voice_style,
                 use_ai=use_ai,
+                max_parts=eff_max_parts,
                 shared_illustration_path=shared_illustration_path,
                 target_duration_sec=eff_target_dur,
                 speech_rate=eff_speech_rate,
@@ -809,7 +841,7 @@ def get_pending_shorts_summary(
             "episode_number": int(d.get("episode_number") or 0),
             "total_episodes": int(d.get("total_episodes") or 0),
             "scene_count": len(scenes),
-            "voice_style": str(sb.get("voice_style") or "gemini_bright_f"),
+            "voice_style": str(sb.get("voice_style") or "gemini_story"),
             "preview_storage_path": str(d.get("preview_storage_path") or ""),
             "script_lines": script_lines,
             "created_at": str(d.get("created_at") or ""),

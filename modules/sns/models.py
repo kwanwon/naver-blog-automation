@@ -20,16 +20,17 @@ VALID_MOTIONS = (
     "none",
 )
 VALID_SPEECH_SPEEDS = ("slow", "normal", "fast")
-DEFAULT_SPEECH_RATE = 1.2
+DEFAULT_SPEECH_RATE = 1.4
 MIN_SPEECH_RATE = 0.85
 MAX_SPEECH_RATE = 1.50
 SPEECH_RATE_OPTIONS: Tuple[Tuple[str, str], ...] = (
     ("0.95", "🐢 0.95배 (차분하게)"),
     ("1.0", "🗣️ 1.0배 (원속도)"),
     ("1.1", "🙂 1.1배 (약간 빠르게)"),
-    ("1.2", "⚡ 1.2배 (기본 추천)"),
-    ("1.3", "🚀 1.3배 (빠르게)"),
-    ("1.4", "🔥 1.4배 (초고속)"),
+    ("1.2", "⚡ 1.2배 (빠르게)"),
+    ("1.3", "🚀 1.3배 (더 빠르게)"),
+    ("1.4", "🔥 1.4배 (기본 추천)"),
+    ("1.5", "⚡ 1.5배 (초고속)"),
 )
 
 
@@ -330,6 +331,9 @@ class RenderConfig:
     sync_narration_subtitles: bool = True
     show_top_ticker: bool = True
     top_ticker_text: str = ""
+    full_bleed: bool = False
+    show_key_point_banner: bool = True
+    transition_sfx: bool = False
     target_duration_sec: float = 0.0
     speech_speed: str = "normal"
     speech_rate: float = 0.0
@@ -357,6 +361,9 @@ class RenderConfig:
         self.sync_narration_subtitles = bool(self.sync_narration_subtitles)
         self.show_top_ticker = bool(self.show_top_ticker)
         self.top_ticker_text = _safe_str(self.top_ticker_text).strip()
+        self.full_bleed = bool(self.full_bleed)
+        self.show_key_point_banner = bool(self.show_key_point_banner)
+        self.transition_sfx = bool(self.transition_sfx)
         t_dur = _safe_float(self.target_duration_sec, 0.0)
         self.target_duration_sec = 0.0 if t_dur <= 0.0 else max(15.0, min(90.0, t_dur))
         sp = _safe_str(self.speech_speed, "normal").strip().lower()
@@ -390,6 +397,9 @@ class RenderConfig:
             sync_narration_subtitles=bool(True if data.get("sync_narration_subtitles") is None else data.get("sync_narration_subtitles")),
             show_top_ticker=bool(True if data.get("show_top_ticker") is None else data.get("show_top_ticker")),
             top_ticker_text=_safe_str(data.get("top_ticker_text"), ""),
+            full_bleed=bool(data.get("full_bleed", False)),
+            show_key_point_banner=bool(True if data.get("show_key_point_banner") is None else data.get("show_key_point_banner")),
+            transition_sfx=bool(data.get("transition_sfx", False)),
             target_duration_sec=_safe_float(data.get("target_duration_sec"), 0.0),
             speech_speed=_safe_str(data.get("speech_speed"), "normal"),
             speech_rate=_safe_float(data.get("speech_rate"), 0.0),
@@ -408,7 +418,7 @@ class ShortsStoryboard:
 
     mode: str = "auto"
     theme: str = "action"
-    voice_style: str = "gemini_bright_f"
+    voice_style: str = "gemini_story"
     series_name: str = ""
     episode_number: int = 0
     total_episodes: int = 0
@@ -431,7 +441,7 @@ class ShortsStoryboard:
     def __post_init__(self) -> None:
         self.mode = self.mode if self.mode in VALID_MODES else "auto"
         self.theme = self.theme if self.theme in VALID_THEMES else "action"
-        self.voice_style = self.voice_style if self.voice_style in VALID_VOICES else "gemini_bright_f"
+        self.voice_style = self.voice_style if self.voice_style in VALID_VOICES else "gemini_story"
         self.series_name = _safe_str(self.series_name).strip()
         self.episode_number = max(0, _safe_int(self.episode_number, 0))
         self.total_episodes = max(0, _safe_int(self.total_episodes, 0))
@@ -500,7 +510,7 @@ class ShortsStoryboard:
         return cls(
             mode=_safe_str(data.get("mode"), "auto"),
             theme=_safe_str(data.get("theme"), "action"),
-            voice_style=_safe_str(data.get("voice_style"), "gemini_bright_f"),
+            voice_style=_safe_str(data.get("voice_style"), "gemini_story"),
             series_name=_safe_str(data.get("series_name"), ""),
             episode_number=_safe_int(data.get("episode_number"), 0),
             total_episodes=_safe_int(data.get("total_episodes"), 0),

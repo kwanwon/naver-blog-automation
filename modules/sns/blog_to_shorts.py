@@ -104,8 +104,43 @@ def _cross_process_lock(target_file: str, timeout_sec: float = 15.0) -> Iterator
                 pass
 
 
+_HANJA_TO_HANGUL: Dict[str, str] = {
+    "急": "급", "大": "대", "小": "소", "中": "중", "高": "고", "低": "저", "强": "강", "弱": "약",
+    "新": "신", "無": "무", "有": "유", "非": "비", "不": "불", "再": "재", "前": "전", "後": "후",
+    "上": "상", "下": "하", "多": "다", "少": "소", "長": "장", "短": "단", "心": "심", "身": "신",
+    "腦": "뇌", "體": "체", "氣": "기", "力": "력", "正": "정", "誤": "오", "必": "필", "要": "요",
+    "重": "중", "速": "속", "安": "안", "危": "위", "生": "생", "活": "활", "學": "학", "習": "습",
+    "動": "동", "感": "감", "情": "정", "目": "목", "標": "표", "數": "수", "量": "량", "質": "질",
+    "度": "도", "率": "률", "期": "기", "間": "간", "時": "시", "日": "일", "年": "년", "月": "월",
+    "週": "주", "回": "회", "次": "차", "部": "부", "約": "약", "超": "초", "極": "극", "最": "최",
+    "初": "초", "全": "전", "各": "각", "每": "매", "特": "특", "主": "주", "本": "본", "基": "기",
+    "原": "원", "理": "리", "因": "인", "果": "과", "效": "효", "害": "해", "病": "병", "痛": "통",
+    "藥": "약", "醫": "의", "食": "식", "水": "수", "睡": "수", "眠": "면", "息": "식", "休": "휴",
+    "疲": "피", "骨": "골", "筋": "근", "肉": "육", "血": "혈", "鼻": "비", "眼": "안", "手": "수",
+    "足": "족", "頭": "두", "首": "수", "肩": "견", "腰": "요", "膝": "슬", "運": "운", "會": "회",
+    "育": "육", "館": "관", "兒": "아", "童": "동", "成": "성", "健": "건", "康": "강", "呼": "호",
+    "吸": "흡", "集": "집", "準": "준", "備": "비",
+}
+_PAREN_HANJA_RE = re.compile(r"\s*\([\u4e00-\u9fff\u3400-\u4dbf\s]+\)")
+_STRAY_HANJA_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
+_MIDWORD_STAR_RE = re.compile(r"\*([가-힣0-9A-Za-z]+)\*([가-힣]+)")
+
+
+def _sanitize_hanja_in_korean(text: str) -> str:
+    """Convert common Hanja chars to Hangul and strip parenthesized or stray CJK ideographs."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _PAREN_HANJA_RE.sub("", s)
+    if _STRAY_HANJA_RE.search(s):
+        s = "".join(_HANJA_TO_HANGUL.get(ch, ch) for ch in s)
+        s = _STRAY_HANJA_RE.sub("", s)
+    s = _MIDWORD_STAR_RE.sub(r"*\1\2*", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _trim_balanced_text(text: str, max_len: int) -> str:
-    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    clean = _sanitize_hanja_in_korean(re.sub(r"\s+", " ", str(text or "")).strip())
     if not clean:
         return ""
     if len(clean) > max_len:
@@ -150,7 +185,7 @@ def _clean_awkward_part_signoff(text: str) -> str:
 
 def _normalize_narration_sentence(text: str) -> str:
     """Clean emphasis markers and guarantee clean sentence-ending punctuation without trailing commas."""
-    clean = re.sub(r"\s+", " ", str(text or "").replace("*", "")).strip()
+    clean = _sanitize_hanja_in_korean(re.sub(r"\s+", " ", str(text or "").replace("*", "")).strip())
     clean = _clean_awkward_part_signoff(clean)
     if not clean:
         return ""
@@ -363,6 +398,7 @@ def _call_gemini_blog_parts(
     dojang_name: str,
     target_duration_sec: float = 40.0,
     recent_ctas: Optional[Sequence[str]] = None,
+    speech_rate: float = 1.4,
 ) -> Optional[List[Dict[str, Any]]]:
     gemini_key, openai_key = _resolve_api_keys()
     if not gemini_key and not openai_key:
@@ -375,8 +411,10 @@ def _call_gemini_blog_parts(
     t_int = int(round(t_sec))
     lo_sec = max(18, t_int - 4)
     hi_sec = t_int + 4
-    per_min = max(28, int(round(((t_sec - 2.5) * 7.8) / max(1, scenes_per_part))))
-    per_max = max(per_min + 12, int(round(((t_sec - 2.5) * 9.8) / max(1, scenes_per_part))))
+    rate_scale = max(0.85, min(1.50, float(speech_rate or 1.2))) / 1.2
+    speak_sec = max(11.0, t_sec - (scenes_per_part * 0.72))
+    per_min = max(16, int(round((speak_sec * 4.9 * rate_scale) / max(1, scenes_per_part))))
+    per_max = max(per_min + 7, int(round((speak_sec * 5.9 * rate_scale) / max(1, scenes_per_part))))
 
     if n_parts == 2:
         structure_guide = f"""[2부작 약 {t_int}초 완주율 극대화 심층 구성 (각 {scenes_per_part}장면 · {lo_sec}~{hi_sec}초)]
@@ -424,6 +462,13 @@ def _call_gemini_blog_parts(
 {structure_guide}
 
 [작성 규칙]
+0. **시선 정지 후킹 & 제목 규칙 (최우선! 클릭률 결정)**:
+   - 교과서·공공기관 안내문 같은 제목(`~원리`, `~기준`, `~안전한 참여가 먼저`, `~1부`, `~2부`로 시작하는 제목)을 절대 금지하세요.
+   - 반드시 **호기심 · 흔한 부모 실수 · 구체적 숫자 · 손실 회피**형으로 작성하세요 (예: ❌ "운동회 준비, 기록보다 안전한 참여가 먼저" → ✅ "운동회 전날, 부모가 제일 많이 하는 실수 1가지" / "아이 키 멈추는 습관, 이 1가지만 체크하세요").
+   - `hook_text`: 반드시 **10~18자 이내**의 강렬한 2줄 후킹 문구 + 핵심 1단어 `*강조*` (절대 `"OO 2부"` 금지!).
+   - **Scene 0(index 0)**은 처음 본 시청자가 1.5초 안에 멈추도록 **16~26자 이내의 짧고 묵직한 첫 문장(약 2.5~3.2초)**으로 시작하세요.
+   - **2부 독립성 규칙**: 2부작이더라도 2부는 1부를 안 본 99%의 시청자가 바로 몰입하는 독립 영상이어야 합니다. 2부 첫 문장에 `"1부에서는 ~를 살펴봤습니다"` / `"지난 편에 이어"` 금지, `hook_text`나 `title` 앞 15자에 `"2부"` 금지!
+   - **한자 절대 금지**: `急`, `大` 등 한자를 절대 섞지 말고 **100% 순수 한글만** 작성하세요.
 1. **아이 성장·발달 중심 & 종목의 실질적 역할 (70:30 황금 비율)**: 체육관 운동·동작 자체에 치우치거나 막연한 운동 홍보로 흐르지 마세요. 대중(학부모)이 진짜 관심 있는 **'아이의 성장·발달(두뇌·지능·집중력·감정조절·자세·성장)이 왜 중요한지' 약 70% + 해당 종목·수련(대련·발차기·낙법·호신술 등)과의 상관관계·실질적 도움 약 30%** 비율로 균형을 맞추세요.
    - **적정 전문성 수위 & 뇌·지능 심층 해설**: 학부모가 단번에 이해하면서도 전문성을 느끼는 수준(**전두엽·소뇌·실행기능·상황 판단·충동 조절·위기 대처 회로** 등)으로 쉽게 풀어 쓰고, 과도한 의학 논문 전문용어나 영문 약어 남발은 피하세요. 주제에 뇌·두뇌·지능·집중력·반응속도·감정조절이 나오면 "두뇌가 좋아집니다" 같은 겉핥기는 절대 금지하고, 이 원리가 실제 아이의 학습 집중력·문제 해결력·자신감으로 어떻게 이어지는지 구체적으로 설명하세요.
    - **억지 '집에서 1분 루틴' 및 겉핥기 동작 꿀팁 전면 금지**: 영상으로 동작을 자세히 시범 보일 수 없는데 마치 대단한 동작 꿀팁이나 1분 홈 루틴을 알려주는 척하지 마세요. 블로그 본문 맨 끝에 부록처럼 덧붙은 짧은 홈케어 팁(예: 눈 8자 굴리기 등)이 있더라도 그것을 억지로 2부 메인 주제로 끌어와 본래 주제에서 이탈하지 말고, 오직 블로그 핵심 주제(성장·발달 원리와 종목의 역할)를 1부→2부 심화로 끝까지 깊이 있게 이어가세요.
@@ -723,7 +768,7 @@ def plan_blog_to_shorts(
     body: str,
     media_paths: Optional[List[str]] = None,
     dojang_name: str = "",
-    voice_style: str = "gemini_bright_f",
+    voice_style: str = "gemini_story",
     use_ai: bool = True,
     max_parts: int = 2,
     include_visual_cards: bool = True,
@@ -804,6 +849,7 @@ def plan_blog_to_shorts(
             dojo,
             target_duration_sec=eff_target,
             recent_ctas=recent_ctas,
+            speech_rate=eff_speech_rate,
         )
         if use_ai
         else None
@@ -889,20 +935,28 @@ def plan_blog_to_shorts(
         )
 
         card_map: Dict[int, str] = {}
+        max_cards_per_part = 1 if eff_target <= 32.0 else 2
         if include_visual_cards:
             raw_cards = p_data.get("visual_cards")
             specs: List[Dict[str, Any]] = []
             if isinstance(raw_cards, list):
-                for c in raw_cards[:2]:
+                for c in raw_cards[:max_cards_per_part]:
                     if isinstance(c, dict):
                         specs.append(c)
             if not specs:
-                specs = _build_default_visual_cards_for_part(p_idx, n_parts, series_title, captions, narrations)
+                specs = _build_default_visual_cards_for_part(p_idx, n_parts, series_title, captions, narrations)[:max_cards_per_part]
 
             image_backdrops = [p for p in resolved_media if detect_media_type(p) == "image" and os.path.isfile(p)]
             seen_slots: set[int] = set()
-            for spec_i, spec in enumerate(specs[:2]):
-                raw_val = spec.get("scene_index", 2)
+            for spec_i, spec in enumerate(specs[:max_cards_per_part]):
+                clean_spec = dict(spec)
+                for sk in ("kicker", "title", "left_title", "right_title"):
+                    if clean_spec.get(sk):
+                        clean_spec[sk] = _sanitize_hanja_in_korean(str(clean_spec[sk]))
+                for lk in ("items", "left_items", "right_items"):
+                    if isinstance(clean_spec.get(lk), list):
+                        clean_spec[lk] = [_sanitize_hanja_in_korean(str(x)) for x in clean_spec[lk]]
+                raw_val = clean_spec.get("scene_index", 2)
                 try:
                     raw_idx = int(float(raw_val)) if raw_val not in (None, "") else 2
                 except (TypeError, ValueError):
@@ -922,7 +976,7 @@ def plan_blog_to_shorts(
                     else ""
                 )
                 card_path, generated_illust = materialize_visual_card(
-                    spec=spec,
+                    spec=clean_spec,
                     shared_illustration_path=used_ai_illust_path,
                     allow_ai_illustration=can_use_ai_here,
                     topic=series_title,
@@ -936,7 +990,7 @@ def plan_blog_to_shorts(
 
         motion_slot_map: Dict[int, str] = {}
         if motion_clips:
-            avail_slots = [s_i for s_i in (1, 3, 4) if s_i < scenes_per_part and s_i not in card_map]
+            avail_slots = [s_i for s_i in (0, 1, 3, 4) if s_i < scenes_per_part and s_i not in card_map]
             avail_slots.sort(
                 key=lambda s_i: (len(str(narrations[s_i] or "").strip()) if s_i < len(narrations) else 999, s_i)
             )
@@ -947,7 +1001,7 @@ def plan_blog_to_shorts(
 
         stock_slot_idx = -1
         if stock_video_path and p_idx == 0 and os.path.isfile(stock_video_path):
-            for cand_slot in (3, 1):
+            for cand_slot in (0, 3, 1):
                 if cand_slot < scenes_per_part and cand_slot not in card_map and cand_slot not in motion_slot_map:
                     stock_slot_idx = cand_slot
                     break
@@ -1074,18 +1128,23 @@ def plan_blog_to_shorts(
             episode_summary=f"{effective_series_name} {part_num}/{n_parts}부" if n_parts > 1 else series_title,
             hook_text=_trim_balanced_text(str(p_data.get("hook_text") or series_title), 22),
             thumbnail_title=_trim_balanced_text(str(p_data.get("thumbnail_title") or series_title), 30),
-            ending_cta=varied_ending_cta,
-            title=str(p_data.get("title") or f"{series_title} #Shorts"),
-            description=str(p_data.get("description") or series_title),
+            ending_cta=_sanitize_hanja_in_korean(varied_ending_cta),
+            title=_sanitize_hanja_in_korean(str(p_data.get("title") or f"{series_title} #Shorts")),
+            description=_sanitize_hanja_in_korean(str(p_data.get("description") or series_title)),
             hashtags=ep_tags,
             mood=mood,
             bgm_path=bgm,
-            bgm_volume=0.24,
+            bgm_volume=0.22,
             scenes=scenes,
             outro=OutroConfig.from_dict(outro_cfg.to_dict()),
             render=RenderConfig(
                 show_progress_bar=False,
                 sync_narration_subtitles=True,
+                show_top_ticker=False,
+                show_key_point_banner=False,
+                full_bleed=True,
+                transition_sfx=True,
+                bgm_ducking=True,
                 target_duration_sec=round(eff_target, 1),
                 speech_speed=eff_speed_preset,
                 speech_rate=eff_speech_rate,
@@ -1095,7 +1154,7 @@ def plan_blog_to_shorts(
             sb.title = f"{sb.title} #Shorts"
         if use_ai and bool(ai_parts):
             _, est_sec = estimate_storyboard_duration(sb)
-            if est_sec > eff_target + 7.5:
+            if est_sec > eff_target + 2.5:
                 compress_storyboard_to_target_duration(
                     sb,
                     target_sec=eff_target,

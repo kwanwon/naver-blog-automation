@@ -25,21 +25,21 @@ TOPIC_PRESETS: Dict[str, Dict[str, Any]] = {
         "keywords": ["낙법"],
         "theme": "action",
         "mood": "energetic",
-        "voice": "gemini_bright_f",
+        "voice": "gemini_story",
         "pace": "fast",
     },
     "음악 줄넘기": {
         "keywords": ["줄넘기", "음악줄넘기"],
         "theme": "action",
         "mood": "jump",
-        "voice": "gemini_bright_f",
+        "voice": "gemini_story",
         "pace": "fast",
     },
     "레크레이션": {
         "keywords": ["레크레이션", "놀이"],
         "theme": "kids",
         "mood": "fun",
-        "voice": "gemini_bright_f",
+        "voice": "gemini_story",
         "pace": "fast",
     },
     "라이온 티칭": {
@@ -53,7 +53,7 @@ TOPIC_PRESETS: Dict[str, Dict[str, Any]] = {
         "keywords": ["시범", "행사", "캠프", "예절", "인성", "외발자전거"],
         "theme": "kids",
         "mood": "warm",
-        "voice": "gemini_bright_f",
+        "voice": "gemini_story",
         "pace": "standard",
     },
     "합기도 뉴스": {
@@ -398,7 +398,7 @@ def _resolve_preset_meta(topic: str) -> Dict[str, Any]:
         "keywords": [tok for tok in re.split(r"[\s,]+", nfc_topic) if tok],
         "theme": "action",
         "mood": "energetic",
-        "voice": "gemini_bright_f",
+        "voice": "gemini_story",
         "pace": "standard",
     }
 
@@ -550,7 +550,7 @@ def match_topic_media(
         "low_fresh_media_warning": low_fresh_warning,
         "recommended_theme": preset.get("theme", "action"),
         "recommended_mood": preset.get("mood", "energetic"),
-        "recommended_voice": preset.get("voice", "gemini_bright_f"),
+        "recommended_voice": preset.get("voice", "gemini_story"),
         "recommended_pace": preset.get("pace", "standard"),
     }
 
@@ -589,6 +589,23 @@ def pick_dojo_motion_clips(
     excluded_set = {_norm_media_path(p) for p in (exclude_paths or []) if p}
     _, usage_records = _load_media_history_records()
 
+    topic_blob = _nfc(f"{topic or ''} {' '.join(raw_keywords)}").lower()
+    specific_clip_guards: Tuple[Tuple[Tuple[str, ...], Tuple[str, ...]], ...] = (
+        (("차량", "챠량", "탑승", "셔틀", "버스"), ("차량", "셔틀", "등하원", "승차", "통학", "하원")),
+        (("금메달", "메달", "우승", "시상", "입상"), ("대회", "메달", "우승", "선수", "시합", "대련", "전국체전", "도지사", "대통령기", "국무총리")),
+        (("득점", "방족", "겨루기", "발차기"), ("대련", "발차기", "대회", "시합", "호신", "겨루기", "합기도", "무도")),
+        (("심사장", "승단", "승급"), ("심사", "승단", "승급", "합기도", "도장", "예절", "인사")),
+        (("건물오르기", "간판"), ("도장", "체육관", "합기도", "운동", "성장", "체력", "운동회", "키성장", "자세", "체중", "비만", "부상", "집중력")),
+    )
+    clinical_terms = ("비염", "코막힘", "비염약", "알레르기", "감기", "독감", "아토피", "치아", "충치", "시력", "안과", "이비인후과")
+    exercise_terms = ("합기도", "운동", "대련", "자세", "성장", "체력", "운동회", "스트레칭", "낙법", "호신")
+    is_strictly_clinical = (
+        dedicated_only
+        and bool(topic_blob.strip())
+        and any(ct in topic_blob for ct in clinical_terms)
+        and not any(et in topic_blob for et in exercise_terms)
+    )
+
     motion_exts = VIDEO_EXTS | MOTION_EXTS
     candidates: List[Tuple[int, int, float, str, str]] = []
     seen_paths: Set[str] = set()
@@ -607,7 +624,6 @@ def pick_dojo_motion_clips(
                 return
         except OSError:
             return
-        seen_paths.add(norm_p)
 
         bn = _nfc(os.path.basename(fpath))
         norm_bn = _norm_key(f"{folder_hint} {bn}")
@@ -615,6 +631,17 @@ def pick_dojo_motion_clips(
         for kw in norm_keywords:
             if kw and kw in norm_bn:
                 kw_score += 5
+
+        if topic_blob.strip():
+            bn_low = _nfc(f"{folder_hint} {bn}").lower()
+            for clip_tokens, allowed_topic_tokens in specific_clip_guards:
+                if any(ct in bn_low for ct in clip_tokens):
+                    if not any(at in topic_blob for at in allowed_topic_tokens):
+                        return
+        if is_strictly_clinical and kw_score <= 0:
+            return
+
+        seen_paths.add(norm_p)
         if ext in MOTION_EXTS:
             kw_score += 2  # Slightly prefer crisp GIFs when equally relevant
         rec = usage_records.get(norm_p) or {}

@@ -96,7 +96,7 @@ def build_storyboard(
     pace: str = "standard",
     topic: str = "",
     theme: str = "action",
-    voice_style: str = "gemini_bright_f",
+    voice_style: str = "gemini_story",
     series_name: str = "",
     episode_number: int = 0,
     source_note: str = "",
@@ -303,7 +303,7 @@ def create_shorts_auto(
     pace: str = "standard",
     topic: str = "",
     theme: str = "action",
-    voice_style: str = "gemini_bright_f",
+    voice_style: str = "gemini_story",
     series_name: str = "",
     episode_number: int = 0,
     on_progress: ProgressCallback = None,
@@ -346,6 +346,9 @@ _CHARS_PER_SEC = {
 }
 
 
+_CPS_BASELINE_RATE = 1.2
+
+
 def _effective_chars_per_sec(speech_speed: str, speech_rate: float = 0.0) -> float:
     """Compute Korean narration chars/sec for duration estimation (1.2x == 7.1 chars/sec)."""
     try:
@@ -353,7 +356,7 @@ def _effective_chars_per_sec(speech_speed: str, speech_rate: float = 0.0) -> flo
     except (TypeError, ValueError):
         sr = 0.0
     if sr > 0.0:
-        return round(max(4.5, min(10.0, (7.1 / DEFAULT_SPEECH_RATE) * sr)), 2)
+        return round(max(4.5, min(10.0, (7.1 / _CPS_BASELINE_RATE) * sr)), 2)
     return _CHARS_PER_SEC.get(str(speech_speed or "normal").strip().lower(), 7.1)
 
 _MISMATCHED_1MIN_META_RE = re.compile(
@@ -455,7 +458,7 @@ def estimate_storyboard_duration(storyboard: ShortsStoryboard) -> Tuple[int, flo
     t_sec = float(getattr(cfg, "transition_sec", 0.22) or 0.0)
     target_dur = float(getattr(cfg, "target_duration_sec", 0.0) or 0.0)
     tight = (speed == "fast") or (sr >= 1.25) or (0.0 < target_dur <= 45.0)
-    use_tts = str(getattr(storyboard, "voice_style", "gemini_bright_f") or "gemini_bright_f") != "none"
+    use_tts = str(getattr(storyboard, "voice_style", "gemini_story") or "gemini_story") != "none"
 
     total_chars = 0
     scene_durs: List[float] = []

@@ -17,36 +17,38 @@ from typing import Any, Dict, Optional, Tuple
 from modules.sns.media_utils import find_ffmpeg, find_ffprobe, run_subprocess_safe
 from modules.sns.models import DEFAULT_SPEECH_RATE, MAX_SPEECH_RATE, MIN_SPEECH_RATE, ShortsStoryboard
 
+_EDGE_RATE_BASELINE = 1.2
+
 VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "gemini_story": {
+        "engine": "gemini",
+        "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
+        "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
+        "voice": "Puck",
+        "tempo": 1.40,
+        "speech_style": "energetic, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, lively pitch variation, never flat or robotic",
+        "fallback": "hyunsu_bright",
+        "label": "⚡ 활기찬 남성 쇼츠 크리에이터 (Gemini 3.8 Lite · 기본 추천 · 1분 12~24원)",
+    },
     "gemini_bright_f": {
         "engine": "gemini",
         "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
         "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
         "voice": "Kore",
-        "tempo": 1.20,
+        "tempo": 1.40,
         "speech_style": "bright, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, crisp conversational rhythm, never flat or robotic",
         "fallback": "female_bright",
-        "label": "✨ 밝고 통통 튀는 여성 초실사 성우 (Gemini 3.8 Lite · 기본 추천 · 1분 12~24원)",
+        "label": "✨ 밝고 통통 튀는 여성 초실사 성우 (Gemini 3.8 Lite · 1분 12~24원)",
     },
     "gemini_news": {
         "engine": "gemini",
         "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
         "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
         "voice": "Charon",
-        "tempo": 1.20,
+        "tempo": 1.40,
         "speech_style": "sharp, urgent, fast-paced investigative news YouTuber voice with crisp punchy emphasis",
         "fallback": "hyunsu_news",
         "label": "🔥 뉴스·탐사 남성 초실사 성우 (Gemini 3.8 Lite · 뉴스 기본 · 1분 12~24원)",
-    },
-    "gemini_story": {
-        "engine": "gemini",
-        "model": os.getenv("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
-        "fallback_models": [os.getenv("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts")],
-        "voice": "Puck",
-        "tempo": 1.20,
-        "speech_style": "energetic, warm trustworthy Korean instructor delivery with clear dynamic emphasis, brief natural pauses before key points, lively pitch variation, never flat or robotic",
-        "fallback": "hyunsu_bright",
-        "label": "⚡ 활기찬 남성 쇼츠 크리에이터 (Gemini 3.8 Lite · 1분 12~24원)",
     },
     "female_bright": {
         "engine": "edge",
@@ -251,10 +253,10 @@ def resolve_effective_speech_rate(
 
 
 def _adjust_edge_rate_by_multiplier(base_rate: str, eff_rate: float) -> str:
-    """Shift edge-tts percentage rate relative to DEFAULT_SPEECH_RATE (1.2x keeps +26%/+28%)."""
+    """Shift edge-tts percentage rate relative to 1.2x baseline (1.2x keeps +26%/+28%)."""
     m = re.search(r"([+-]?\d+)", str(base_rate or "0"))
     base_pct = int(m.group(1)) if m else 0
-    delta = int(round((float(eff_rate) - DEFAULT_SPEECH_RATE) * 100.0))
+    delta = int(round((float(eff_rate) - _EDGE_RATE_BASELINE) * 100.0))
     clamped = max(-15, min(45, base_pct + delta))
     return f"{clamped:+d}%" if clamped != 0 else "+0%"
 
@@ -678,7 +680,15 @@ def _synthesize_with_profile(
     engine = str(profile.get("engine") or "edge")
     eff_rate = resolve_effective_speech_rate(speech_speed=speech_speed, speech_rate=speech_rate)
     if engine == "gemini":
-        _gemini_tts_save(clean, raw_mp3, profile)
+        eff_profile = dict(profile)
+        if eff_rate >= 1.30:
+            base_style = str(eff_profile.get("speech_style") or "").strip()
+            eff_profile["speech_style"] = (
+                f"{base_style}, brisk energetic punchy YouTube Shorts delivery with zero sluggishness"
+                if base_style
+                else "brisk energetic punchy YouTube Shorts delivery with zero sluggishness"
+            )
+        _gemini_tts_save(clean, raw_mp3, eff_profile)
         return round(min(1.50, max(0.80, eff_rate)), 3)
     if engine == "openai":
         eff_profile = dict(profile)
@@ -689,7 +699,7 @@ def _synthesize_with_profile(
         explicit_rate = float(speech_rate or 0.0)
         if explicit_rate > 0.0 or (
             str(speech_speed or "normal").strip().lower() == "normal"
-            and abs(eff_rate - DEFAULT_SPEECH_RATE) > 0.01
+            and abs(eff_rate - _EDGE_RATE_BASELINE) > 0.01
         ):
             rate_str = _adjust_edge_rate_by_multiplier(str(profile["rate"]), eff_rate)
         else:
@@ -711,14 +721,14 @@ def _synthesize_with_profile(
 def synthesize_text(
     text: str,
     out_mp3: str,
-    voice_style: str = "gemini_bright_f",
+    voice_style: str = "gemini_story",
     timeout_sec: float = 65.0,
     speech_speed: str = "normal",
     speech_rate: float = 0.0,
     allow_fallback: bool = True,
 ) -> Tuple[str, float]:
     """Synthesize spoken Korean MP3 and return (file_path, exact_duration_sec)."""
-    profile = VOICE_PROFILES.get(voice_style) or VOICE_PROFILES["gemini_bright_f"]
+    profile = VOICE_PROFILES.get(voice_style) or VOICE_PROFILES["gemini_story"]
     engine = str(profile.get("engine") or "edge")
     clean = _clean_tts_text(text)
     if engine == "none" or not clean:
@@ -804,7 +814,7 @@ def synthesize_storyboard_voices(
     tight_pad = (speech_speed == "fast") or (eff_rate >= 1.25) or (0.0 < target_dur <= 45.0)
 
     # Build whole-storyboard single-voice fallback chain so a video NEVER mixes two different narrators
-    start_key = storyboard.voice_style if storyboard.voice_style in VOICE_PROFILES else "gemini_bright_f"
+    start_key = storyboard.voice_style if storyboard.voice_style in VOICE_PROFILES else "gemini_story"
     voice_chain: list[str] = []
     cur_key = start_key
     while cur_key and cur_key in VOICE_PROFILES and cur_key not in voice_chain:

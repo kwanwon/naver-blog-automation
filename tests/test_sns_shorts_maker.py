@@ -1200,6 +1200,7 @@ class TestShortsEngine(unittest.TestCase):
                 use_ai=False,
                 queue_path=q_p,
                 stage_root=stage_d,
+                max_parts=2,
             )
         self.assertGreaterEqual(len(created), 2)
         self.assertEqual(len(load_draft_queue(queue_path=q_p)), len(created))
@@ -1997,11 +1998,12 @@ class TestShortsEngine(unittest.TestCase):
         from modules.sns.tts_narrator import VOICE_PROFILES
 
         # 1) Default voices across models/profiles/presets are paid ultra-realistic Gemini 3.8 Lite with free Edge fallback
-        self.assertEqual(ShortsStoryboard().voice_style, "gemini_bright_f")
-        self.assertEqual(list(VOICE_PROFILES.keys())[0], "gemini_bright_f")
-        self.assertEqual(VOICE_PROFILES["gemini_bright_f"]["engine"], "gemini")
+        self.assertEqual(ShortsStoryboard().voice_style, "gemini_story")
+        self.assertEqual(list(VOICE_PROFILES.keys())[0], "gemini_story")
+        self.assertEqual(VOICE_PROFILES["gemini_story"]["engine"], "gemini")
+        self.assertEqual(VOICE_PROFILES["gemini_story"]["fallback"], "hyunsu_bright")
         self.assertEqual(VOICE_PROFILES["gemini_bright_f"]["fallback"], "female_bright")
-        self.assertEqual(TOPIC_PRESETS["낙법"]["voice"], "gemini_bright_f")
+        self.assertEqual(TOPIC_PRESETS["낙법"]["voice"], "gemini_story")
         self.assertEqual(TOPIC_PRESETS["합기도 뉴스"]["voice"], "gemini_news")
 
         # 2) Active-draft-safe cleanup deletes stale junk while strictly protecting queued drafts & caches
@@ -2899,9 +2901,9 @@ class TestShortsEngine(unittest.TestCase):
         self.assertEqual(clean_mismatched_duration_phrases(home_tip_1, 40.0), home_tip_1)
         self.assertEqual(clean_mismatched_duration_phrases(home_tip_2, 40.0), home_tip_2)
 
-        # 3) Default 40s automation across blog_to_shorts & two_track_automator
+        # 3) Default 25s automation across blog_to_shorts & two_track_automator
         cfg_p = os.path.join(self.tmp_dir, "auto_dur_settings.json")
-        self.assertEqual(get_auto_shorts_target_duration(settings_path=cfg_p), 40)
+        self.assertEqual(get_auto_shorts_target_duration(settings_path=cfg_p), 25)
         save_band_digest_settings(22, True, settings_path=cfg_p)
         self.assertEqual(save_auto_shorts_target_duration(30, settings_path=cfg_p), 30)
         self.assertEqual(get_auto_shorts_target_duration(settings_path=cfg_p), 30)
@@ -4183,6 +4185,7 @@ class TestShortsEngine(unittest.TestCase):
                 use_ai=True,
                 queue_path=q_ord,
                 stage_root=st_ord,
+                max_parts=2,
             )
         self.assertEqual([c["episode_number"] for c in created_ord], [1, 2])
         q_loaded = load_draft_queue(queue_path=q_ord)
@@ -5109,7 +5112,7 @@ class TestShortsEngine(unittest.TestCase):
         init = get_studio_ui_defaults(settings_path=s_path)
         self.assertEqual(init["theme"], "action")
         self.assertEqual(init["pace"], "standard")
-        self.assertEqual(init["voice"], "gemini_bright_f")
+        self.assertEqual(init["voice"], "gemini_story")
         self.assertEqual(init["bgm"], "auto")
 
         # Save user preferences -> must persist & not clobber auto_shorts_target_sec
@@ -10075,8 +10078,15 @@ class TestShortsEngine(unittest.TestCase):
         )
 
         # 1) RenderConfig speech_rate bounds & legacy VALID_SPEECH_SPEEDS intact
+        from modules.sns.models import SPEECH_RATE_OPTIONS
+        from modules.sns.shorts_pipeline import _effective_chars_per_sec
         self.assertEqual(VALID_SPEECH_SPEEDS, ("slow", "normal", "fast"))
-        self.assertEqual(DEFAULT_SPEECH_RATE, 1.2)
+        self.assertEqual(DEFAULT_SPEECH_RATE, 1.4)
+        opt_keys = {k for k, _ in SPEECH_RATE_OPTIONS}
+        self.assertIn("1.4", opt_keys)
+        self.assertIn("1.5", opt_keys)
+        self.assertEqual(_effective_chars_per_sec("normal", 1.2), 7.1)
+        self.assertGreater(_effective_chars_per_sec("normal", 1.4), 8.0)
         self.assertEqual(RenderConfig().speech_rate, 0.0)
         self.assertEqual(RenderConfig.from_dict({"speech_rate": 1.35}).speech_rate, 1.35)
         self.assertEqual(RenderConfig.from_dict({"speech_rate": 2.9}).speech_rate, 1.5)
@@ -10088,23 +10098,24 @@ class TestShortsEngine(unittest.TestCase):
         self.assertEqual(speech_rate_to_speed_preset(1.2), "normal")
         self.assertEqual(speech_rate_to_speed_preset(1.3), "fast")
 
-        # 2) Settings persistence (default 1.2x, non-clobbering)
+        # 2) Settings persistence (default 1.4x, non-clobbering)
         s_path = os.path.join(self.tmp_dir, "sr_settings.json")
         save_auto_shorts_target_duration(30, settings_path=s_path)
-        self.assertEqual(get_shorts_speech_rate(settings_path=s_path), 1.2)
+        self.assertEqual(get_shorts_speech_rate(settings_path=s_path), 1.4)
         self.assertEqual(save_shorts_speech_rate(1.3, settings_path=s_path), 1.3)
         self.assertEqual(get_shorts_speech_rate(settings_path=s_path), 1.3)
         self.assertEqual(get_auto_shorts_target_duration(settings_path=s_path), 30)
 
-        # 3) VOICE_PROFILES Gemini defaults at 1.20x & effective rate resolution
+        # 3) VOICE_PROFILES Gemini defaults at 1.40x & effective rate resolution
         for gk in ("gemini_bright_f", "gemini_news", "gemini_story"):
-            self.assertEqual(VOICE_PROFILES[gk]["tempo"], 1.20)
+            self.assertEqual(VOICE_PROFILES[gk]["tempo"], 1.40)
         self.assertEqual(resolve_effective_speech_rate("normal", 0.0, default_rate=1.2), 1.2)
         self.assertEqual(resolve_effective_speech_rate("fast", 0.0, default_rate=1.2), 1.3)
         self.assertEqual(resolve_effective_speech_rate("slow", 0.0, default_rate=1.2), 1.05)
         self.assertEqual(resolve_effective_speech_rate("normal", 1.4, default_rate=1.2), 1.4)
         self.assertEqual(_adjust_edge_rate_by_multiplier("+26%", 1.2), "+26%")
         self.assertEqual(_adjust_edge_rate_by_multiplier("+26%", 1.3), "+36%")
+        self.assertEqual(_adjust_edge_rate_by_multiplier("+26%", 1.4), "+45%")
         self.assertEqual(_adjust_edge_rate_by_multiplier("+26%", 1.0), "+6%")
 
         raw_dummy = os.path.join(self.tmp_dir, "gem_raw.mp3")
@@ -10219,6 +10230,31 @@ class TestShortsEngine(unittest.TestCase):
         saved_entry = next(d for d in load_draft_queue(queue_path=q_path) if d["draft_id"] == entry["draft_id"])
         self.assertEqual(saved_entry["storyboard"]["render"]["speech_rate"], 1.3)
         self.assertEqual(saved_entry["storyboard"]["render"]["speech_speed"], "fast")
+
+        # 8) Studio UI exposes 25s option and 1.4x/1.5x speech rate options
+        from modules.sns.shorts_studio_ui import build_shorts_studio_tab
+        import flet as _ft
+        _ctrl_map: dict = {}
+        _mock_st_page = MagicMock()
+        _mock_st_page.overlay = []
+        _st_root = build_shorts_studio_tab(_mock_st_page, controller=_ctrl_map, start_background_tasks=False)
+        _ctrl_map["select_subtab"](2)
+        _dds: dict[str, object] = {}
+        def _walk_ui(c):
+            if c is None:
+                return
+            if isinstance(c, _ft.Dropdown):
+                lbl = str(getattr(c, "label", "") or "")
+                if lbl:
+                    _dds[lbl] = {str(o.key) for o in (c.options or [])}
+            if getattr(c, "content", None) is not None:
+                _walk_ui(c.content)
+            for ch in (getattr(c, "controls", None) or []):
+                _walk_ui(ch)
+        _walk_ui(_st_root)
+        self.assertIn("25", _dds.get("블로그 자동 숏츠 길이", set()))
+        self.assertIn("1.4", _dds.get("성우 말속도", set()))
+        self.assertIn("1.5", _dds.get("성우 말속도", set()))
 
     def test_sparring_strike_first_court_crop_opp_guard_and_microscope_rejection(self) -> None:
         import json as _json
@@ -10741,6 +10777,430 @@ class TestShortsEngine(unittest.TestCase):
         mock_sleep.assert_called()
         high_fb = Config.get_model("high_fallback")
         self.assertTrue(all(high_fb in u for u in post_calls))
+
+    def test_bright_tv_navy_bezel_scoreboard_spike_filter_edge_tracking_and_zero_score_guard(self) -> None:
+        import cv2
+        import numpy as np
+        from unittest.mock import patch
+        from modules.sns.reel_editor import (
+            _detect_scoreboard_bbox_in_frame,
+            _filter_scoreboard_timeline_events,
+            _refine_and_verify_match_highlights,
+            build_field_reel_storyboard,
+            compute_dynamic_athlete_track,
+        )
+
+        # 1) Bright overexposed LCD/TV scoreboard (V=245..255, pink-red S~100, dark-navy header/footer bar) MUST be detected
+        w, h = 640, 360
+        bright_tv = np.full((h, w, 3), (185, 195, 200), dtype=np.uint8)
+        navy_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[115, 210, 95]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        pink_red_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[170, 105, 250]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        bright_blue_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[100, 235, 250]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        cv2.rectangle(bright_tv, (260, 60), (380, 132), navy_bgr, -1)
+        cv2.rectangle(bright_tv, (268, 76), (318, 114), pink_red_bgr, -1)
+        cv2.rectangle(bright_tv, (322, 76), (372, 114), bright_blue_bgr, -1)
+        bb_tv = _detect_scoreboard_bbox_in_frame(bright_tv)
+        self.assertIsNotNone(bb_tv)
+        self.assertGreaterEqual(bb_tv[0], 240)
+        self.assertLessEqual(bb_tv[2], 400)
+
+        # 2) Isolated single-tile OCR spike (3:4 -> 8:4 -> 3:4) MUST be removed so subsequent scores (4:5, 8:7) aren't dropped
+        raw_ev = [(10.0, 0, 0), (40.0, 3, 4), (45.0, 8, 4), (50.0, 3, 4), (55.0, 3, 4), (80.0, 4, 5), (100.0, 8, 7)]
+        cleaned = _filter_scoreboard_timeline_events(raw_ev)
+        self.assertFalse(any(r == 8 and t < 60.0 for t, r, _b in cleaned))
+        self.assertEqual(cleaned[-1], (100.0, 8, 7))
+
+        # 3) Fast charging red athlete moving from center (x=0.48) to far right edge (x=0.90) MUST be tracked (not frozen!)
+        w_l, h_l = 1280, 720
+        blue_mat_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[107, 115, 225]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        red_hogu_bgr = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[3, 215, 185]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        charge_vid = os.path.join(self.tmp_dir, "charge_edge_3s.mp4")
+        vw = cv2.VideoWriter(charge_vid, cv2.VideoWriter_fourcc(*"mp4v"), 8.0, (w_l, h_l))
+        for fi in range(24):
+            fr = np.full((h_l, w_l, 3), (75, 85, 95), dtype=np.uint8)
+            cv2.rectangle(fr, (0, int(h_l * 0.42)), (w_l, h_l), blue_mat_bgr, -1)
+            frac = fi / 23.0
+            rx = int(w_l * (0.48 + 0.42 * frac))  # 0.48 -> 0.90
+            cv2.rectangle(fr, (rx - 22, 330), (rx + 22, 540), (242, 242, 242), -1)
+            cv2.rectangle(fr, (rx - 20, 360), (rx + 20, 440), red_hogu_bgr, -1)
+            cv2.circle(fr, (rx, 316), 16, red_hogu_bgr, -1)
+            vw.write(fr)
+        vw.release()
+        trk_edge = compute_dynamic_athlete_track(charge_vid, start_sec=0.0, duration=2.8, focus_athlete="red")
+        pts_edge = trk_edge.get("track_points") or []
+        self.assertGreaterEqual(len(pts_edge), 4)
+        self.assertGreater(float(pts_edge[-1][1]), float(pts_edge[0][1]) + 0.22)
+
+        # 4) Late winning jump confirmed on post-match zoom (jump_t > ceremony_end_bound) is preserved & 0:0 ending score is suppressed
+        fake_sb_late = {
+            "hero_score_jumps": [
+                {"prev_t": 25.0, "jump_t": 29.5, "points": 2, "raw_delta": 2, "score_before": "6:7", "score_after": "8:7"},
+            ],
+            "opponent_score_windows": [],
+            "final_score": (8, 7),
+            "hero_won": True,
+            "final_scoreboard_clip": {"start_sec": 28.0, "end_sec": 29.8, "final_r": 8, "final_b": 7, "hero_won": True},
+        }
+        base_sf = [{
+            "start_sec": 8.0, "end_sec": 10.0, "duration": 2.0, "impact_sec": 9.0,
+            "action_tag": "body_kick", "points": 1, "impact_score": 8, "scorer": "red",
+            "strike_first": True, "is_ceremony": False,
+        }]
+        with (
+            patch("modules.sns.reel_editor._scan_scoreboard_timeline_with_vision", return_value=fake_sb_late),
+            patch("modules.sns.reel_editor._inspect_scoring_impacts_with_vision", side_effect=lambda **kw: list(kw["action_cuts"])),
+        ):
+            ver_late = _refine_and_verify_match_highlights(
+                charge_vid, raw_highlights=base_sf, total_dur=30.0, focus_athlete="red",
+                use_ai=True, use_vision=True, athlete_name="이예린",
+            )
+        self.assertTrue(any(float(v.get("impact_sec") or 0.0) >= 24.0 for v in ver_late))
+
+        zero_cut = [{
+            "media_path": charge_vid, "media_type": "video", "video_duration": 3.0,
+            "start_sec": 0.2, "end_sec": 2.4, "duration": 2.2, "impact_sec": 1.2,
+            "action_tag": "body_kick", "points": 1, "scorer": "red", "strike_first": True,
+            "hero_won": True, "hero_label": "홍 이예린", "final_score": (0, 0),
+        }]
+        fake_copy = {
+            "preset": "action_match", "hook_text": "홍 이예린", "scene_captions": [""],
+            "ending_text": "승리", "title": "홍 이예린", "caption": "본문", "hashtags": ["합기도", "대련", "라이온합기도", "무도"],
+        }
+        with (
+            patch("modules.sns.reel_editor.direct_reel_video_with_gemini", return_value={"highlights": zero_cut, "preset": "action_match", "event_category": "sparring_competition", "director_mode": "strike_first_video"}),
+            patch("modules.sns.reel_editor._refine_and_verify_match_highlights", return_value=zero_cut),
+            patch("modules.sns.reel_editor._analyze_reel_copy_with_vision", return_value=fake_copy),
+        ):
+            sb_zero = build_field_reel_storyboard(
+                [charge_vid], memo="홍 이예린", preset="action_match",
+                target_duration_sec=26.0, use_ai=True, use_vision=True,
+                include_finish_snapshot=False, focus_athlete="red", auto_highlights_mode=True,
+            )
+        self.assertNotIn("0:0", sb_zero.ending_cta)
+
+    def test_blog_shorts_full_bleed_hooks_hanja_sfx_and_offtopic_guard(self) -> None:
+        import wave
+        from unittest.mock import patch
+
+        from modules.sns.bgm_generator import build_transition_sfx_track
+        from modules.sns.blog_to_shorts import _sanitize_hanja_in_korean, plan_blog_to_shorts
+        from modules.sns.card_renderer import prepare_photo_canvas
+        from modules.sns.shorts_maker import ShortsMaker
+        from modules.sns.topic_matcher import pick_dojo_motion_clips
+
+        # 1) Hanja sanitizer converts common ideographs and strips parenthesized/stray Hanja
+        self.assertEqual(_sanitize_hanja_in_korean("急히 뛰면 大문제(急)"), "급히 뛰면 대문제")
+        self.assertEqual(_sanitize_hanja_in_korean("龍처럼 뛰자"), "처럼 뛰자")
+
+        # 2) Off-topic dojo clip guard skips vehicle/medal/sparring clips for unrelated clinical topics
+        fake_motion_dir = os.path.join(self.tmp_dir, "offtopic_motion")
+        os.makedirs(fake_motion_dir, exist_ok=True)
+        for bad_name in (
+            "챠량탑승포하상태.mp4",
+            "이서율득점_방족득점_합본.mp4",
+            "사범이예린금메달_합본.mp4",
+        ):
+            with open(os.path.join(fake_motion_dir, bad_name), "wb") as f:
+                f.write(b"\x00" * 16384)
+        with patch("modules.sns.topic_matcher.get_motion_clips_dir", return_value=fake_motion_dir):
+            self.assertEqual(
+                pick_dojo_motion_clips(topic="비염 코막힘과 비염약 진료 시점", max_clips=3, dedicated_only=True),
+                [],
+            )
+
+        # 3) prepare_photo_canvas(fill_fullscreen=True) fills top/bottom edge-to-edge without dark letterbox
+        red_land = _create_synthetic_image(os.path.join(self.tmp_dir, "red_land.jpg"), (1600, 900), (220, 40, 40))
+        full_cv = prepare_photo_canvas(red_land, width=1080, height=1920, scale_factor=1.0, fill_fullscreen=True)
+        top_px = full_cv.getpixel((540, 40))
+        bot_px = full_cv.getpixel((540, 1880))
+        self.assertGreater(top_px[0], 180)
+        self.assertLess(top_px[2], 90)
+        self.assertGreater(bot_px[0], 180)
+        self.assertLess(bot_px[2], 90)
+
+        # 4) build_transition_sfx_track outputs a valid 48kHz stereo WAV
+        sfx_wav = os.path.join(self.tmp_dir, "trans_sfx_test.wav")
+        build_transition_sfx_track(sfx_wav, total_dur=6.0, cue_times=[2.0, 4.0])
+        self.assertTrue(os.path.isfile(sfx_wav))
+        with wave.open(sfx_wav, "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 2)
+            self.assertEqual(wf.getframerate(), 48000)
+            self.assertGreater(wf.getnframes(), 48000 * 5)
+
+        # 5) plan_blog_to_shorts(..., max_parts=1, target_duration_sec=28.0) sets clean full-bleed defaults and renders
+        vc_dir = os.path.join(self.tmp_dir, "vc_fb_test")
+        with patch("modules.sns.visual_cards.get_visual_cards_dir", return_value=vc_dir):
+            plan = plan_blog_to_shorts(
+                title="운동회 전날, 부모가 제일 많이 하는 실수",
+                body="急히 뛰면 무릎과 발목에 부담이 갑니다. " * 10,
+                media_paths=[red_land],
+                voice_style="none",
+                use_ai=False,
+                max_parts=1,
+                target_duration_sec=28.0,
+                include_motion_clips=False,
+                include_reaction_stickers=False,
+                include_stock_videos=False,
+                allow_ai_illustration=False,
+            )
+        self.assertEqual(len(plan["storyboards"]), 1)
+        sb = plan["storyboards"][0]
+        self.assertTrue(sb.render.full_bleed)
+        self.assertFalse(sb.render.show_top_ticker)
+        self.assertFalse(sb.render.show_key_point_banner)
+        self.assertTrue(sb.render.transition_sfx)
+        self.assertTrue(all("急" not in sc.narration for sc in sb.scenes))
+
+        sb.scenes = sb.scenes[:2]
+        sb.render.width = 540
+        sb.render.height = 960
+        sb.render.fps = 24
+        out_mp4 = os.path.join(self.tmp_dir, "fb_smoke.mp4")
+        ShortsMaker().render(sb, out_mp4)
+        self.assertTrue(os.path.isfile(out_mp4))
+        self.assertTrue(os.path.isfile(f"{os.path.splitext(out_mp4)[0]}_thumb.jpg"))
+
+    def test_full_bleed_smart_camera_pan_and_video_subject_tracking(self) -> None:
+        import cv2
+        import numpy as np
+        from PIL import Image, ImageDraw
+        from modules.sns.shorts_maker import (
+            ShortsMaker,
+            _analyze_landscape_photo_camera_path,
+            _auto_track_landscape_video,
+        )
+
+        # 1) Two-subject white-background wide illustration -> pans left to right
+        two_path = os.path.join(self.tmp_dir, "two_subj.jpg")
+        im_two = Image.new("RGB", (1600, 900), (255, 255, 255))
+        dr = ImageDraw.Draw(im_two)
+        dr.ellipse([240, 260, 480, 640], fill=(35, 110, 220))   # x ~ 0.22
+        dr.ellipse([1120, 260, 1360, 640], fill=(230, 80, 45))  # x ~ 0.78
+        im_two.save(two_path, format="JPEG", quality=92)
+        cam_two = _analyze_landscape_photo_camera_path(two_path)
+        self.assertTrue(cam_two["use_wide_pan"])
+        self.assertLess(cam_two["x_start"], 0.40)
+        self.assertGreater(cam_two["x_end"], 0.60)
+
+        # 2) Single right-side subject -> focus_x anchors on the right
+        right_path = os.path.join(self.tmp_dir, "right_subj.jpg")
+        im_r = Image.new("RGB", (1600, 900), (250, 250, 250))
+        dr_r = ImageDraw.Draw(im_r)
+        dr_r.ellipse([1120, 240, 1380, 660], fill=(20, 160, 90))  # x ~ 0.78
+        im_r.save(right_path, format="JPEG", quality=92)
+        cam_r = _analyze_landscape_photo_camera_path(right_path)
+        self.assertTrue(cam_r["use_wide_pan"])
+        self.assertGreater(cam_r["focus_x"], 0.58)
+
+        # 3) Synthetic 640x360 landscape video with bright moving object at x~0.78
+        vid_path = os.path.join(self.tmp_dir, "right_mov.mp4")
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        vw = cv2.VideoWriter(vid_path, fourcc, 20.0, (640, 360))
+        try:
+            for fi in range(40):
+                frame = np.full((360, 640, 3), (30, 30, 30), dtype=np.uint8)
+                cx = int(495 + 18 * np.sin(fi * 0.35))
+                cy = int(185 + 12 * np.cos(fi * 0.35))
+                cv2.circle(frame, (cx, cy), 42, (255, 255, 255), -1)
+                vw.write(frame)
+        finally:
+            vw.release()
+        pts, fx_v, _ = _auto_track_landscape_video(vid_path, 0.0, 2.0)
+        self.assertGreaterEqual(len(pts), 2)
+        self.assertGreater(fx_v, 0.60)
+
+        # 4) End-to-end full_bleed render with 1 wide photo + 1 wide video
+        sb = ShortsStoryboard(
+            title="추적 테스트 #Shorts",
+            theme="kids",
+            voice_style="none",
+            hook_text="자동 추적 테스트",
+            scenes=[
+                SceneItem(media_path=two_path, media_type="image", duration=2.4, caption="좌에서 우로", motion="zoom_in", order=0),
+                SceneItem(media_path=vid_path, media_type="video", duration=2.0, caption="피사체 추적", motion="none", keep_original_audio=False, order=1),
+            ],
+            render=RenderConfig(
+                width=540,
+                height=960,
+                fps=24,
+                transition_sec=0.20,
+                show_top_ticker=False,
+                show_key_point_banner=False,
+                full_bleed=True,
+                transition_sfx=True,
+            ),
+        )
+        out_mp4 = os.path.join(self.tmp_dir, "fb_track_smoke.mp4")
+        ShortsMaker().render(sb, out_mp4)
+        self.assertTrue(os.path.isfile(out_mp4))
+        self.assertTrue(os.path.isfile(f"{os.path.splitext(out_mp4)[0]}_thumb.jpg"))
+
+    def test_sparring_2pt_throw_completion_combo_merge_and_hybrid_model_routing(self) -> None:
+        import json as _json
+        import cv2
+        import numpy as np
+        from unittest.mock import MagicMock, patch
+        from config.config import Config
+        from modules.sns.reel_editor import (
+            _refine_and_verify_match_highlights,
+            direct_reel_video_with_gemini,
+        )
+
+        w_l, h_l = 640, 360
+        vid_p = os.path.join(self.tmp_dir, "hybrid_throw_combo_60s.mp4")
+        vw = cv2.VideoWriter(vid_p, cv2.VideoWriter_fourcc(*"mp4v"), 4.0, (w_l, h_l))
+        dummy_fr = np.full((h_l, w_l, 3), (75, 115, 175), dtype=np.uint8)
+        for _ in range(60 * 4):
+            vw.write(dummy_fr)
+        vw.release()
+
+        # 1) Hybrid model routing: >=3 hero scoreboard jumps -> lite video model; <3 jumps -> high_fallback; explicit override works both ways
+        fake_gem_resp = MagicMock()
+        fake_gem_resp.ok = True
+        fake_gem_resp.status_code = 200
+        fake_gem_resp.json.return_value = {
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": _json.dumps({
+                            "events": [
+                                {
+                                    "impact_sec": 14.3, "attacker": "red", "technique": "throw_score", "landed": True,
+                                    "cut_start_sec": 13.2, "cut_end_sec": 16.0, "impact_score": 10,
+                                    "caption_hint_ko": "완벽한 넘기기!", "reason_ko": "홍 방족술 넘기기",
+                                },
+                                {
+                                    "impact_sec": 15.1, "attacker": "blue", "technique": "body_kick", "landed": True,
+                                    "cut_start_sec": 14.9, "cut_end_sec": 15.5, "impact_score": 6,
+                                    "caption_hint_ko": "", "reason_ko": "넘어지며 닿은 발",
+                                },
+                            ],
+                            "ceremony": {"present": True, "start_sec": 55.0, "end_sec": 58.0, "winner": "red"},
+                            "scene_summary": "홍 역전승",
+                        }, ensure_ascii=False)
+                    }]
+                }
+            }]
+        }
+        sb_many = {
+            "hero_score_jumps": [
+                {"prev_t": 14.0, "jump_t": 17.5, "points": 2, "score_before": "0:0", "score_after": "2:0"},
+                {"prev_t": 30.0, "jump_t": 33.0, "points": 1, "score_before": "2:0", "score_after": "3:0"},
+                {"prev_t": 48.0, "jump_t": 50.5, "points": 2, "score_before": "3:0", "score_after": "5:0"},
+            ],
+            "opponent_score_windows": [],
+            "final_score": (5, 0),
+            "hero_won": True,
+            "final_scoreboard_clip": None,
+        }
+        sb_low = {
+            "hero_score_jumps": [
+                {"prev_t": 14.0, "jump_t": 17.5, "points": 1, "score_before": "0:0", "score_after": "1:0"},
+            ],
+            "opponent_score_windows": [],
+            "final_score": (1, 0),
+            "hero_won": True,
+            "final_scoreboard_clip": None,
+        }
+        with (
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("fake-gem", "")),
+            patch("modules.sns.reel_editor.requests.post", return_value=fake_gem_resp) as mock_post_lite,
+        ):
+            nv_auto_lite = direct_reel_video_with_gemini(
+                vid_p, memo="홍 이예린", use_ai=True, focus_athlete="red",
+                scoreboard_hint=sb_many, strike_first_model_mode="auto",
+            )
+        self.assertIsNotNone(nv_auto_lite)
+        self.assertIn(Config.get_model("video"), mock_post_lite.call_args.args[0])
+        # Hero throw at 14.3s must NOT be clamped by noisy blue tag at 15.1s (<= 14.3+1.8s)
+        self.assertIsNone(nv_auto_lite["highlights"][0]["hard_end_sec"])
+        self.assertGreaterEqual(nv_auto_lite["highlights"][0]["end_sec"], 15.8)
+
+        with (
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("fake-gem", "")),
+            patch("modules.sns.reel_editor.requests.post", return_value=fake_gem_resp) as mock_post_low,
+        ):
+            nv_auto_high = direct_reel_video_with_gemini(
+                vid_p, memo="홍 1대0", use_ai=True, focus_athlete="red",
+                scoreboard_hint=sb_low, strike_first_model_mode="auto",
+            )
+        self.assertIsNotNone(nv_auto_high)
+        self.assertIn(Config.get_model("high_fallback"), mock_post_low.call_args.args[0])
+
+        with (
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("fake-gem", "")),
+            patch("modules.sns.reel_editor.requests.post", return_value=fake_gem_resp) as mock_post_force_high,
+        ):
+            direct_reel_video_with_gemini(
+                vid_p, memo="홍 강제 고성능", use_ai=True, focus_athlete="red",
+                scoreboard_hint=sb_many, strike_first_model_mode="high",
+            )
+        self.assertIn(Config.get_model("high_fallback"), mock_post_force_high.call_args.args[0])
+
+        # 2) Official +2pt rescue (tangled winning throw at 48.5s) + full throw completion + back-to-back combo merge (+1 at 46.8s -> +2 at 48.6s)
+        sb_combo = {
+            "hero_score_jumps": [
+                {"prev_t": 14.0, "jump_t": 17.5, "points": 2, "score_before": "0:0", "score_after": "2:0"},
+                {"prev_t": 46.5, "jump_t": 48.2, "points": 1, "score_before": "5:7", "score_after": "6:7"},
+                {"prev_t": 48.8, "jump_t": 50.8, "points": 2, "score_before": "6:7", "score_after": "8:7"},
+            ],
+            "opponent_score_windows": [],
+            "final_score": (8, 7),
+            "hero_won": True,
+            "final_scoreboard_clip": None,
+        }
+        raw_cands = [
+            {
+                "start_sec": 13.2, "end_sec": 16.0, "impact_sec": 14.3, "action_tag": "throw_score",
+                "points": 2, "impact_score": 10, "scorer": "red", "strike_first": True,
+                "opp_attack_pairs": [(15.1, 14.9)],
+            },
+            {
+                "start_sec": 45.8, "end_sec": 47.6, "impact_sec": 46.8, "action_tag": "body_kick",
+                "points": 1, "impact_score": 8, "scorer": "red", "strike_first": True,
+            },
+        ]
+        # Microscope approves C1 (throw at 14.3s, clip_end 16.2s), C2 (body_kick at 46.8s), and ambiguously rejects C3 (official +2pt 6:7->8:7 tangled throw!)
+        micro_combo = _json.dumps({
+            "cuts": [
+                {
+                    "cut": 1, "is_valid_hero_action": True, "clean_contact_confirmed": True,
+                    "is_warning_foul": False, "has_pre_opponent_attack": False, "has_post_opponent_counter": False,
+                    "strikes": [{"impact_sec": 14.3, "strike_type": "throw_score", "points": 2, "hit_zone": "throw"}],
+                    "clip_start_sec": 13.3, "clip_end_sec": 16.2, "caption_ko": "홍 완벽한 넘기기!",
+                },
+                {
+                    "cut": 2, "is_valid_hero_action": True, "clean_contact_confirmed": True,
+                    "is_warning_foul": False, "has_pre_opponent_attack": False, "has_post_opponent_counter": False,
+                    "strikes": [{"impact_sec": 46.8, "strike_type": "body_kick", "points": 1, "hit_zone": "body"}],
+                    "clip_start_sec": 45.9, "clip_end_sec": 47.7, "caption_ko": "홍 몸통 차기!",
+                },
+                {
+                    "cut": 3, "is_valid_hero_action": False, "clean_contact_confirmed": False,
+                    "is_warning_foul": False, "reject_reason": "Both fighters tangled in clinch fall at far edge",
+                    "strikes": [], "clip_start_sec": 47.6, "clip_end_sec": 50.4, "caption_ko": "",
+                },
+            ]
+        }, ensure_ascii=False)
+        with (
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("", "oai_test")),
+            patch("config.config.Config.call_openai_chat_rest", return_value=micro_combo),
+        ):
+            ver_combo = _refine_and_verify_match_highlights(
+                vid_p, raw_highlights=raw_cands, total_dur=60.0, focus_athlete="red",
+                use_ai=True, use_vision=True, athlete_name="이예린", pre_sb_scan=sb_combo,
+            )
+        # C1 throw extends through full landing (>=16.1s, NOT cut at 14.7s!)
+        c_throw = next(c for c in ver_combo if float(c["start_sec"]) < 20.0)
+        self.assertGreaterEqual(float(c_throw["end_sec"]), 16.1)
+        # C2 (+1pt body_kick) + rescued official C3 (+2pt winning throw) merge into ONE seamless combo cut with +2pt replay!
+        c_fin = next(c for c in ver_combo if float(c["start_sec"]) > 40.0)
+        self.assertTrue(c_fin.get("is_combo_cut"))
+        self.assertEqual(int(c_fin.get("max_single_strike_pts") or 0), 2)
+        self.assertTrue(c_fin.get("needs_replay"))
+        self.assertEqual(c_fin.get("primary_strike_type"), "throw_score")
+        self.assertLessEqual(float(c_fin["start_sec"]), 46.0)
+        self.assertGreaterEqual(float(c_fin["end_sec"]), 49.8)
 
 
 if __name__ == "__main__":

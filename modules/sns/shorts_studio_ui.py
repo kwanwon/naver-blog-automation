@@ -133,6 +133,7 @@ from modules.sns.tts_narrator import VOICE_PROFILES
 from modules.sns.two_track_automator import (
     build_daily_band_digest_draft,
     get_auto_shorts_target_duration,
+    get_blog_shorts_max_parts,
     get_band_digest_settings,
     get_band_shorts_target_duration,
     get_shorts_speech_rate,
@@ -604,7 +605,7 @@ def build_shorts_studio_tab(
     _valid_pace_keys = {k for k, _ in _DOJANG_PACE_OPTIONS}
     _init_theme = _saved_studio["theme"] if _saved_studio["theme"] in _valid_theme_keys else "action"
     _init_pace = _saved_studio["pace"] if _saved_studio["pace"] in _valid_pace_keys else "standard"
-    default_voice = _saved_studio["voice"] if _saved_studio["voice"] in VOICE_PROFILES else "gemini_bright_f"
+    default_voice = _saved_studio["voice"] if _saved_studio["voice"] in VOICE_PROFILES else "gemini_story"
 
     def _on_studio_default_change(_e=None) -> None:
         try:
@@ -635,14 +636,23 @@ def build_shorts_studio_tab(
     )
     _blog_auto_dur_sync_targets: List[ft.Dropdown] = []
 
+    def _snap_auto_dur_option(sec: int) -> str:
+        if sec <= 28:
+            return "25"
+        if sec <= 35:
+            return "30"
+        if sec <= 47:
+            return "40"
+        return "55"
+
     def _on_blog_auto_dur_change(e=None) -> None:
         raw_val = getattr(getattr(e, "control", None), "value", None)
         try:
-            chosen_sec = int(raw_val or get_auto_shorts_target_duration() or 40)
+            chosen_sec = int(raw_val or get_auto_shorts_target_duration() or 25)
         except (TypeError, ValueError):
-            chosen_sec = 40
+            chosen_sec = 25
         saved_sec = save_auto_shorts_target_duration(chosen_sec)
-        saved_str = str(saved_sec) if str(saved_sec) in ("30", "40", "55") else "40"
+        saved_str = _snap_auto_dur_option(saved_sec)
         for dd in _blog_auto_dur_sync_targets:
             dd.value = saved_str
         _safe_update()
@@ -651,11 +661,12 @@ def build_shorts_studio_tab(
     _init_blog_auto_dur = get_auto_shorts_target_duration()
     blog_auto_dur_dd = ft.Dropdown(
         label="블로그 자동 숏츠 길이",
-        value=str(_init_blog_auto_dur) if str(_init_blog_auto_dur) in ("30", "40", "55") else "40",
-        width=195,
+        value=_snap_auto_dur_option(_init_blog_auto_dur),
+        width=210,
         options=[
+            ft.dropdown.Option("25", "🔥 25초 (20~28초 · 추천)"),
             ft.dropdown.Option("30", "⚡ 30초 (초압축)"),
-            ft.dropdown.Option("40", "🎯 40초 (추천)"),
+            ft.dropdown.Option("40", "🎯 40초 (표준)"),
             ft.dropdown.Option("55", "📺 55초 (설명형)"),
         ],
         text_size=13,
@@ -867,7 +878,7 @@ def build_shorts_studio_tab(
         rec_pace = str(res.get("recommended_pace") or "standard")
         theme_dropdown.value = rec_theme if rec_theme in _valid_theme_keys else "action"
         pace_dropdown.value = rec_pace if rec_pace in _valid_pace_keys else "standard"
-        voice_dropdown.value = res.get("recommended_voice", "gemini_bright_f")
+        voice_dropdown.value = res.get("recommended_voice", "gemini_story")
 
         if clean == "라이온 티칭" or theme_dropdown.value == "series":
             if not (series_field.value or "").strip():
@@ -1757,6 +1768,7 @@ def build_shorts_studio_tab(
                         allow_ai_illustration=bool(cb_ai_illust.value),
                         target_duration_sec=float(get_auto_shorts_target_duration() or 40),
                         speech_rate=float(speech_rate_dd.value or DEFAULT_SPEECH_RATE),
+                        max_parts=get_blog_shorts_max_parts(),
                     )
                     sbs = list(res.get("storyboards") or [])
                     if not sbs:
@@ -3357,13 +3369,14 @@ def build_shorts_studio_tab(
 
     band_dur_dd = ft.Dropdown(
         label="밴드 자동 숏츠 길이",
-        width=185,
+        width=210,
         dense=True,
         text_size=12,
-        value=str(band_dur_now) if str(band_dur_now) in ("30", "40", "55") else "40",
+        value=_snap_auto_dur_option(band_dur_now),
         options=[
+            ft.dropdown.Option("25", "🔥 25초 (20~28초 · 추천)"),
             ft.dropdown.Option("30", "⚡ 30초 (초압축)"),
-            ft.dropdown.Option("40", "🎯 40초 (추천)"),
+            ft.dropdown.Option("40", "🎯 40초 (표준)"),
             ft.dropdown.Option("55", "📺 55초 (설명형)"),
         ],
         on_change=_on_band_dur_cfg_change,
@@ -3372,13 +3385,14 @@ def build_shorts_studio_tab(
 
     auto_dur_dd = ft.Dropdown(
         label="블로그 자동 숏츠 길이",
-        width=195,
+        width=210,
         dense=True,
         text_size=12,
-        value=str(auto_dur_now) if str(auto_dur_now) in ("30", "40", "55") else "40",
+        value=_snap_auto_dur_option(auto_dur_now),
         options=[
+            ft.dropdown.Option("25", "🔥 25초 (20~28초 · 추천)"),
             ft.dropdown.Option("30", "⚡ 30초 (초압축)"),
-            ft.dropdown.Option("40", "🎯 40초 (추천)"),
+            ft.dropdown.Option("40", "🎯 40초 (표준)"),
             ft.dropdown.Option("55", "📺 55초 (설명형)"),
         ],
         on_change=_on_blog_auto_dur_change,
@@ -3386,7 +3400,7 @@ def build_shorts_studio_tab(
     _blog_auto_dur_sync_targets.append(auto_dur_dd)
 
     auto_speech_rate_dd = ft.Dropdown(
-        label="성우 말속도 (기본 1.2배)",
+        label="성우 말속도 (기본 1.4배)",
         width=195,
         dense=True,
         text_size=12,
@@ -5877,7 +5891,7 @@ def build_shorts_studio_tab(
                                 ft.Text("📝 블로그 자동 숏츠", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.INDIGO_900),
                                 auto_dur_dd,
                                 auto_speech_rate_dd,
-                                ft.Text("(도장 AI 숏츠 탭과 연동 · 30초 설정 시 AI가 핵심만 함축)", size=11, color=ft.Colors.BLUE_GREY_600),
+                                ft.Text("(도장 AI 숏츠 탭과 연동 · 25~30초 설정 시 AI가 핵심만 함축)", size=11, color=ft.Colors.BLUE_GREY_600),
                             ],
                         ),
                         ft.Row(

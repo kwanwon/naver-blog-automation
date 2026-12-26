@@ -15,7 +15,7 @@ import tempfile
 import unicodedata
 from typing import Callable, List, Optional, Tuple
 
-from modules.sns.bgm_generator import build_scene_score_sfx_track
+from modules.sns.bgm_generator import build_scene_score_sfx_track, build_transition_sfx_track
 from modules.sns.card_renderer import (
     TOP_TICKER_HEIGHT,
     TOP_TICKER_Y,
@@ -93,6 +93,237 @@ def _eval_piecewise_linear(points: List[Tuple[float, float]], t_sec: float, defa
             frac = max(0.0, min(1.0, (t_sec - t0) / dt))
             return float(v0 + (v1 - v0) * frac)
     return float(cleaned[-1][1])
+
+
+def _auto_track_landscape_video(
+    video_path: str,
+    start_sec: float,
+    duration: float,
+) -> Tuple[List[List[float]], float, float]:
+    """Track athletes or primary moving subject inside a landscape video for 9:16 full-bleed cropping."""
+    if not video_path or not os.path.isfile(video_path) or duration <= 0.1:
+        return [], 0.50, 0.50
+
+    # Pass 1: Reuse sparring Blue/Red athlete tracker from reel_editor (zero modification to reel_editor.py)
+    try:
+        from modules.sns.reel_editor import compute_dynamic_athlete_track
+
+        res = compute_dynamic_athlete_track(video_path, start_sec, duration)
+        pts = list(res.get("track_points") or []) if isinstance(res, dict) else []
+        active_mot = float(res.get("active_motion") or 0.0) if isinstance(res, dict) else 0.0
+        if len(pts) >= 2 and (any(abs(float(p[1]) - 0.50) > 0.03 for p in pts if len(p) >= 2) or active_mot > 0.5):
+            fx = max(0.10, min(0.90, float(res.get("focus_x") or 0.50)))
+            fy = max(0.15, min(0.85, float(res.get("focus_y") or 0.54)))
+            return pts, fx, fy
+    except Exception:
+        pass
+
+    # Pass 2: General landscape motion + Sobel saliency centroid tracker (~4 fps)
+    try:
+        import cv2
+        import numpy as np
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            return [], 0.50, 0.50
+        try:
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            if fps < 1.0 or fps > 240.0:
+                fps = 30.0
+            st_frame = max(0, int(round(max(0.0, float(start_sec)) * fps)))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, st_frame)
+            step_frames = max(1, int(round(fps * 0.25)))
+            end_offset = max(step_frames, int(round(float(duration) * fps)))
+
+            tw, th = 320, 180
+            xs = np.linspace(0.0, 1.0, tw, dtype=np.float32)
+            prev_gray = None
+            raw_pts: List[Tuple[float, float]] = []
+            f_idx = 0
+            while f_idx <= end_offset:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                if f_idx % step_frames == 0:
+                    t_rel = round(f_idx / fps, 3)
+                    small = cv2.resize(frame, (tw, th))
+                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+                    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+                    edges = np.hypot(gx, gy)
+                    e_max = float(np.max(edges)) if edges.size else 0.0
+                    edges_n = edges / max(1e-4, e_max)
+
+                    if prev_gray is not None:
+                        diff = cv2.absdiff(gray, prev_gray)
+                        mot_n = (diff > 18).astype(np.float32)
+                        energy = 0.70 * mot_n + 0.30 * edges_n
+                    else:
+                        energy = edges_n
+                    prev_gray = gray
+
+                    y0, y1 = int(th * 0.10), int(th * 0.90)
+                    prof = np.mean(energy[y0:y1, :], axis=0)
+                    w_sum = float(np.sum(prof))
+                    cx = float(np.sum(prof * xs) / w_sum) if w_sum > 1e-4 else 0.50
+                    raw_pts.append((t_rel, max(0.16, min(0.84, cx))))
+                f_idx += 1
+        finally:
+            cap.release()
+
+        if len(raw_pts) < 2:
+            if raw_pts:
+                c0 = raw_pts[0][1]
+                return [[0.0, round(c0, 4), 0.50]], round(c0, 4), 0.50
+            return [], 0.50, 0.50
+
+        # 3-point moving average + velocity clamp (max |dx/dt| <= 0.28/s)
+        cxs = [p[1] for p in raw_pts]
+        smooth_cxs: List[float] = []
+        for i in range(len(cxs)):
+            lo = max(0, i - 1)
+            hi = min(len(cxs), i + 2)
+            smooth_cxs.append(sum(cxs[lo:hi]) / float(hi - lo))
+        clamped: List[List[float]] = [[raw_pts[0][0], round(smooth_cxs[0], 4), 0.50]]
+        for i in range(1, len(raw_pts)):
+            t_cur = raw_pts[i][0]
+            t_prev, prev_cx, _ = clamped[-1]
+            dt = max(0.05, t_cur - t_prev)
+            max_step = 0.28 * dt
+            cx_cur = max(prev_cx - max_step, min(prev_cx + max_step, smooth_cxs[i]))
+            cx_cur = max(0.16, min(0.84, cx_cur))
+            clamped.append([t_cur, round(cx_cur, 4), 0.50])
+
+        span_x = max(p[1] for p in clamped) - min(p[1] for p in clamped)
+        if span_x < 0.06:
+            mid = sum(p[1] for p in clamped) / float(len(clamped))
+            x_a = max(0.18, min(0.82, mid - 0.07))
+            x_b = max(0.18, min(0.82, mid + 0.07))
+            clamped = [
+                [0.0, round(x_a, 4), 0.50],
+                [round(max(0.5, float(duration)), 3), round(x_b, 4), 0.50],
+            ]
+        fx_out = round(sum(p[1] for p in clamped) / float(len(clamped)), 4)
+        return clamped, fx_out, 0.50
+    except Exception:
+        return [], 0.50, 0.50
+
+
+def _analyze_landscape_photo_camera_path(
+    image_path: str,
+    target_ar: float = 1080.0 / 1920.0,
+) -> dict:
+    """Plan a smooth horizontal camera pan across wide illustrations/photos instead of dead center-cropping."""
+    fallback = {"use_wide_pan": False, "x_start": 0.5, "x_end": 0.5, "focus_x": 0.5, "aspect": 0.5625}
+    if not image_path or not os.path.isfile(image_path):
+        return fallback
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image as _PilImg, ImageOps as _PilOps
+
+        with _PilImg.open(image_path) as raw:
+            im = _PilOps.exif_transpose(raw).convert("RGB")
+        src_w, src_h = im.size
+        aspect = src_w / float(max(1, src_h))
+        if aspect <= 0.90:
+            return {"use_wide_pan": False, "x_start": 0.5, "x_end": 0.5, "focus_x": 0.5, "aspect": aspect}
+
+        tw = 320
+        th = max(64, int(round(tw / max(0.2, aspect))))
+        rgb = np.array(im.resize((tw, th), _PilImg.Resampling.BILINEAR), dtype=np.float32)
+
+        # Outer 6px border median color cleanly separates characters in white/cream illustrations
+        border_px = np.concatenate(
+            [
+                rgb[:6, :, :].reshape(-1, 3),
+                rgb[-6:, :, :].reshape(-1, 3),
+                rgb[:, :6, :].reshape(-1, 3),
+                rgb[:, -6:, :].reshape(-1, 3),
+            ],
+            axis=0,
+        )
+        bg_col = np.median(border_px, axis=0)
+        bg_diff = np.mean(np.abs(rgb - bg_col), axis=2)
+        bg_diff_n = bg_diff / max(1.0, float(np.max(bg_diff)))
+
+        u8_rgb = rgb.astype(np.uint8)
+        gray = cv2.cvtColor(u8_rgb, cv2.COLOR_RGB2GRAY)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        sobel = np.hypot(gx, gy)
+        sobel_n = sobel / max(1.0, float(np.max(sobel)))
+
+        hsv = cv2.cvtColor(u8_rgb, cv2.COLOR_RGB2HSV)
+        sat_n = hsv[:, :, 1].astype(np.float32) / 255.0
+
+        sal = 0.50 * bg_diff_n + 0.35 * sobel_n + 0.15 * sat_n
+        # Zero out top/bottom 6% strips and bottom-right corner watermark region
+        sal[: max(1, int(th * 0.06)), :] = 0.0
+        sal[min(th - 1, int(th * 0.94)) :, :] = 0.0
+        sal[int(th * 0.84) :, int(tw * 0.76) :] = 0.0
+
+        # Boost detected faces strongly so kids'/coaches' faces always command camera focus
+        try:
+            cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+            if os.path.isfile(cascade_path):
+                fc = cv2.CascadeClassifier(cascade_path)
+                faces = fc.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=4, minSize=(18, 18))
+                if len(faces) > 0:
+                    yy, xx = np.mgrid[0:th, 0:tw]
+                    for fx, fy, fw, fh in faces[:8]:
+                        cx_f = fx + fw * 0.5
+                        cy_f = fy + fh * 0.5
+                        sx = max(8.0, fw * 0.65)
+                        sy = max(8.0, fh * 0.65)
+                        gauss = np.exp(-0.5 * (((xx - cx_f) / sx) ** 2 + ((yy - cy_f) / sy) ** 2))
+                        sal += (2.5 * gauss).astype(np.float32)
+        except Exception:
+            pass
+
+        prof = np.mean(sal, axis=0).astype(np.float32)
+        kernel = np.ones(15, dtype=np.float32) / 15.0
+        prof = np.convolve(prof, kernel, mode="same")
+        total_e = float(np.sum(prof))
+        if total_e <= 1e-5:
+            return {"use_wide_pan": True, "x_start": 0.35, "x_end": 0.65, "focus_x": 0.5, "aspect": aspect}
+
+        cdf = np.cumsum(prof) / total_e
+        p15 = float(np.searchsorted(cdf, 0.15)) / float(tw)
+        p50 = float(np.searchsorted(cdf, 0.50)) / float(tw)
+        p85 = float(np.searchsorted(cdf, 0.85)) / float(tw)
+
+        left_e = float(np.sum(prof[:145])) / total_e
+        right_e = float(np.sum(prof[175:])) / total_e
+        lp = (float(np.argmax(prof[:145])) / float(tw)) if left_e >= 0.26 else None
+        rp = (float(175 + np.argmax(prof[175:])) / float(tw)) if right_e >= 0.26 else None
+
+        win_w_norm = min(1.0, float(target_ar) / max(0.2, aspect))
+        min_cx = win_w_norm * 0.5
+        max_cx = 1.0 - min_cx
+        _clamp_cx = lambda v: max(min_cx, min(max_cx, float(v)))
+
+        if (p85 - p15) >= 0.40 or (lp is not None and rp is not None and (rp - lp) >= 0.36):
+            x_start = _clamp_cx(lp if lp is not None else p15 + 0.08)
+            x_end = _clamp_cx(rp if rp is not None else p85 - 0.08)
+            if x_end < x_start:
+                x_start, x_end = x_end, x_start
+            focus_x = x_start
+        else:
+            cx = _clamp_cx(p50)
+            x_start = _clamp_cx(cx - 0.07)
+            x_end = _clamp_cx(cx + 0.07)
+            focus_x = cx
+
+        return {
+            "use_wide_pan": (max_cx - min_cx) >= 0.04,
+            "x_start": round(x_start, 4),
+            "x_end": round(x_end, 4),
+            "focus_x": round(focus_x, 4),
+            "aspect": aspect,
+        }
+    except Exception:
+        return fallback
 
 ProgressCallback = Optional[Callable[[int, int, str], None]]
 
@@ -545,6 +776,7 @@ class ShortsMaker:
                 show_top_ticker=cfg.show_top_ticker,
                 replay_badge=str(getattr(scene, "replay_badge", "") or ""),
                 coach_note=str(getattr(scene, "coach_note", "") or ""),
+                show_key_point_banner=bool(getattr(cfg, "show_key_point_banner", True)),
             )
             ov_path = os.path.join(work_dir, f"scene_{idx:02d}_ov_{seg_i:02d}.png")
             overlay_img.save(ov_path, format="PNG")
@@ -879,6 +1111,8 @@ class ShortsMaker:
             ):
                 return has_voice
 
+        use_wide_pan_cam = False
+        wide_pan_meta: dict = {}
         if str(getattr(scene, "caption_mode", "") or "") == "snapshot":
             from PIL import Image as _PilImage, ImageOps as _PilImageOps
 
@@ -889,15 +1123,49 @@ class ShortsMaker:
             sw += sw % 2
             sh += sh % 2
             canvas_img = snap_rgb.resize((sw, sh), _PilImage.Resampling.LANCZOS)
+            canvas_path = os.path.join(work_dir, f"scene_{idx:02d}_canvas.png")
+            canvas_img.save(canvas_path, format="PNG")
         else:
-            canvas_img = prepare_photo_canvas(
-                scene.media_path,
-                width=cfg.width,
-                height=cfg.height,
-                scale_factor=1.12,
+            use_full_bleed = (
+                bool(getattr(cfg, "full_bleed", False))
+                and storyboard.theme != "news"
+                and not is_visual_card_path(scene.media_path)
+                and not self._is_text_evidence_scene(scene)
             )
-        canvas_path = os.path.join(work_dir, f"scene_{idx:02d}_canvas.png")
-        canvas_img.save(canvas_path, format="PNG")
+            if use_full_bleed and scene.motion != "none":
+                cam = _analyze_landscape_photo_camera_path(
+                    scene.media_path,
+                    target_ar=cfg.width / float(max(1, cfg.height)),
+                )
+                if cam.get("use_wide_pan"):
+                    from PIL import Image as _PilImage, ImageOps as _PilImageOps
+
+                    with _PilImage.open(scene.media_path) as _w_raw:
+                        w_rgb = _PilImageOps.exif_transpose(_w_raw).convert("RGB")
+                    asp = float(cam["aspect"])
+                    ch = int(round(cfg.height * 1.06))
+                    ch -= ch % 2
+                    cw = max(cfg.width + 4, int(round(ch * asp)))
+                    cw -= cw % 2
+                    if cw > 4096:
+                        cw = 4096
+                        ch = max(cfg.height, int(round(cw / max(0.2, asp))))
+                        ch -= ch % 2
+                    canvas_img = w_rgb.resize((cw, ch), _PilImage.Resampling.LANCZOS)
+                    canvas_path = os.path.join(work_dir, f"scene_{idx:02d}_canvas_wide.png")
+                    canvas_img.save(canvas_path, format="PNG")
+                    use_wide_pan_cam = True
+                    wide_pan_meta = {"cw": cw, "ch": ch, "x_start": cam["x_start"], "x_end": cam["x_end"]}
+            if not use_wide_pan_cam:
+                canvas_img = prepare_photo_canvas(
+                    scene.media_path,
+                    width=cfg.width,
+                    height=cfg.height,
+                    scale_factor=1.12,
+                    fill_fullscreen=use_full_bleed,
+                )
+                canvas_path = os.path.join(work_dir, f"scene_{idx:02d}_canvas.png")
+                canvas_img.save(canvas_path, format="PNG")
 
         overlay_paths, time_windows = self._render_scene_overlays(
             scene,
@@ -938,7 +1206,32 @@ class ShortsMaker:
             audio_filter = ""
             audio_map = "2:a"
 
-        if use_split_cut:
+        if use_wide_pan_cam:
+            cw = int(wide_pan_meta["cw"])
+            ch = int(wide_pan_meta["ch"])
+            target_ar = cfg.width / float(max(1, cfg.height))
+            crop_h = min(ch, cfg.height)
+            crop_h -= crop_h % 2
+            crop_w = min(cw, int(round(crop_h * target_ar)))
+            crop_w -= crop_w % 2
+            max_x = max(0, cw - crop_w)
+            y_px = max(0, min(ch - crop_h, int(round((ch - crop_h) * 0.36))))
+            x0 = max(0.0, min(float(max_x), float(wide_pan_meta["x_start"]) * cw - crop_w * 0.5))
+            x1 = max(0.0, min(float(max_x), float(wide_pan_meta["x_end"]) * cw - crop_w * 0.5))
+            hold = min(0.28, clip_dur * 0.10)
+            move_d = max(0.35, clip_dur - 2.0 * hold)
+            u_expr = f"min(1,max(0,(t-{hold:.3f})/{move_d:.3f}))"
+            s_expr = f"({u_expr}*{u_expr}*(3-2*{u_expr}))"
+            x_expr = f"{x0:.1f}+({x1 - x0:.1f})*{s_expr}"
+            print(
+                f"[Step 2] [ShortsMaker] 장면 {idx + 1} 와이드 카메라 팬 적용 "
+                f"(x={wide_pan_meta['x_start']:.2f}→{wide_pan_meta['x_end']:.2f}, 캔버스 {cw}x{ch})"
+            )
+            bg_chain = (
+                f"[0:v]fps={cfg.fps},crop={crop_w}:{crop_h}:'{x_expr}':{y_px},"
+                f"scale={cfg.width}:{cfg.height}:flags=lanczos,setsar=1,format=rgba[bg];"
+            )
+        elif use_split_cut:
             zp_args = self._continuous_reversal_zoompan_expr(scene.motion, frames)
             bg_chain = (
                 f"[0:v]zoompan={zp_args}:d={frames}:s={cfg.width}x{cfg.height}:fps={cfg.fps},"
@@ -972,10 +1265,10 @@ class ShortsMaker:
             f"{audio_filter}"
         )
 
-        # Do NOT pass -loop 1 to input 0; zoompan generates all frames from the single still frame.
+        # Use -loop 1 for wide panning crop; zoompan generates all frames from a single still.
+        in0_args = ["-loop", "1", "-t", f"{clip_dur:.3f}", "-i", canvas_path] if use_wide_pan_cam else ["-i", canvas_path]
         base_cmd = [
-            "-i",
-            canvas_path,
+            *in0_args,
             *overlay_inputs,
             *audio_input,
             *sticker_inputs,
@@ -1370,6 +1663,49 @@ class ShortsMaker:
                     f"crop={cfg.width}:{cfg.height},boxblur=24:4,eq=brightness=-0.16[bg2];"
                     f"[fg_raw]scale={int(cfg.width * 0.98)}:{int(cfg.height * 0.56)}:force_original_aspect_ratio=decrease[fg2];"
                     f"[bg2][fg2]overlay=(W-w)/2:(H-h)/2{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
+                )
+        elif bool(getattr(cfg, "full_bleed", False)) and storyboard.theme != "news":
+            if src_w >= 120 and src_h >= 120:
+                target_ar = cfg.width / float(max(1, cfg.height))
+                crop_h = max(64, int(src_h) - (int(src_h) % 2))
+                crop_w = max(64, min(src_w, int(round(crop_h * target_ar)))) & ~1
+                crop_h = max(64, min(src_h, int(round(crop_w / target_ar)))) & ~1
+                max_x = max(0, src_w - crop_w)
+                max_y = max(0, src_h - crop_h)
+                tp_raw = list(getattr(scene, "track_points", None) or [])
+                if len(tp_raw) >= 2:
+                    tp_auto = tp_raw
+                    fx_auto = v_fx
+                    fy_auto = v_fy
+                else:
+                    tp_auto, fx_auto, fy_auto = _auto_track_landscape_video(scene.media_path, start_sec, src_span)
+                def_x = max(0.0, min(float(max_x), fx_auto * src_w - crop_w * 0.5))
+                def_y = max(0.0, min(float(max_y), fy_auto * src_h - crop_h * 0.5))
+                if len(tp_auto) >= 2:
+                    x_pts: List[Tuple[float, float]] = []
+                    for pt in tp_auto:
+                        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                            t_r = max(0.0, float(pt[0]))
+                            cx_px = max(0.0, min(float(max_x), float(pt[1]) * src_w - crop_w * 0.5))
+                            x_pts.append((t_r, cx_px))
+                    x_expr = _build_piecewise_linear_expr(x_pts, def_x) if len(x_pts) >= 2 else str(int(round(def_x)))
+                else:
+                    x_expr = str(int(round(def_x)))
+                y_expr = str(int(round(def_y)))
+                print(
+                    f"[Step 2] [ShortsMaker] 장면 {idx + 1} 가로 영상 자동 피사체 추적 "
+                    f"(포커스 x={fx_auto:.2f}, 키프레임 {len(tp_auto)}개)"
+                )
+                base_v = (
+                    f"[0:v]{gif_pre}crop={crop_w}:{crop_h}:'{x_expr}':'{y_expr}',"
+                    f"scale={cfg.width}:{cfg.height}:flags=lanczos,"
+                    f"unsharp=5:5:0.40:3:3:0.0{time_expr}{tpad_expr},"
+                    f"fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
+                )
+            else:
+                base_v = (
+                    f"[0:v]{gif_pre}scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase,"
+                    f"crop={cfg.width}:{cfg.height}{time_expr}{tpad_expr},fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
                 )
         else:
             base_v = (
@@ -2031,6 +2367,25 @@ class ShortsMaker:
                     print(f"[Step 2] [ShortsMaker] 릴스 썸네일 줌 크롭 건너뜀: {zoom_th_err}")
 
             t_texts = build_thumbnail_series_texts(storyboard, first_caption=first_scene.caption or "")
+            use_fb_thumb = bool(getattr(storyboard.render, "full_bleed", False)) and storyboard.theme != "news"
+            thumb_x_bias = 0.5
+            if use_fb_thumb:
+                try:
+                    if first_scene.media_type == "video":
+                        _, fx_th, _ = _auto_track_landscape_video(
+                            first_scene.media_path,
+                            first_scene.start_sec,
+                            min(2.0, float(first_scene.duration or 2.0)),
+                        )
+                        thumb_x_bias = fx_th
+                    elif first_scene.media_type == "image" and not is_visual_card_path(first_scene.media_path):
+                        cam_th = _analyze_landscape_photo_camera_path(
+                            thumb_src,
+                            target_ar=storyboard.render.width / float(max(1, storyboard.render.height)),
+                        )
+                        thumb_x_bias = float(cam_th.get("focus_x") or 0.5)
+                except Exception:
+                    thumb_x_bias = 0.5
 
             thumb_img = render_thumbnail_card(
                 image_path=thumb_src,
@@ -2045,6 +2400,9 @@ class ShortsMaker:
                 series_name=storyboard.series_name,
                 episode_number=storyboard.episode_number,
                 total_episodes=storyboard.total_episodes,
+                show_top_ticker=bool(getattr(storyboard.render, "show_top_ticker", True)),
+                fill_fullscreen=use_fb_thumb,
+                x_bias=thumb_x_bias,
             )
             thumb_path = f"{os.path.splitext(abs_out)[0]}_thumb.jpg"
             thumb_img.save(thumb_path, format="JPEG", quality=92)
@@ -2112,6 +2470,8 @@ class ShortsMaker:
             assembled_path = os.path.join(work_dir, "assembled.mp4")
             cfg = storyboard.render
 
+            clip_durs: List[float] = []
+            used_xfade = False
             if len(clip_paths) == 1:
                 shutil.copy2(clip_paths[0], assembled_path)
             else:
@@ -2122,11 +2482,60 @@ class ShortsMaker:
                         self._concat_clips_xfade(
                             clip_paths, clip_durs, cfg, assembled_path, theme=storyboard.theme
                         )
+                        used_xfade = True
                     except Exception as xfade_err:
                         print(f"[Step 2] [ShortsMaker] xfade 실패, concat 폴백 전환: {xfade_err}")
                         self._concat_clips_demuxer(clip_paths, cfg, work_dir, assembled_path)
                 else:
                     self._concat_clips_demuxer(clip_paths, cfg, work_dir, assembled_path)
+
+            if bool(getattr(cfg, "transition_sfx", False)) and storyboard.theme != "news":
+                try:
+                    cue_times: List[float] = []
+                    if len(clip_durs) > 1:
+                        running = clip_durs[0]
+                        for d_val in clip_durs[1:]:
+                            offset = max(0.1, running - (cfg.transition_sec if used_xfade else 0.0))
+                            cue_times.append(offset)
+                            running = offset + d_val
+                    total_sfx_dur = max(1.0, self._probe_clip_duration(assembled_path))
+                    sfx_path = os.path.join(work_dir, "transition_sfx.wav")
+                    build_transition_sfx_track(sfx_path, total_sfx_dur, cue_times)
+                    if os.path.isfile(sfx_path) and os.path.getsize(sfx_path) > 100:
+                        sfx_out = os.path.join(work_dir, "assembled_sfx.mp4")
+                        sfx_cmd = [
+                            self.ffmpeg,
+                            "-y",
+                            "-i",
+                            assembled_path,
+                            "-i",
+                            sfx_path,
+                            "-filter_complex",
+                            "[0:a][1:a]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false[aout]",
+                            "-map",
+                            "0:v",
+                            "-map",
+                            "[aout]",
+                            "-c:v",
+                            "copy",
+                            "-c:a",
+                            "aac",
+                            "-ar",
+                            "48000",
+                            "-ac",
+                            "2",
+                            "-b:a",
+                            cfg.audio_bitrate,
+                            "-movflags",
+                            "+faststart",
+                            sfx_out,
+                        ]
+                        proc_sfx = run_subprocess_safe(sfx_cmd, capture_output=True, text=True, timeout=120)
+                        if proc_sfx.returncode == 0 and os.path.isfile(sfx_out) and os.path.getsize(sfx_out) > 1024:
+                            shutil.move(sfx_out, assembled_path)
+                            print(f"[Step 2] [ShortsMaker] 전환·후킹 효과음 믹싱 완료 (큐 {len(cue_times)}개)")
+                except Exception as sfx_err:
+                    print(f"[Step 2] [ShortsMaker] 전환 효과음 믹싱 건너뜀: {sfx_err}")
 
             if cfg.show_top_ticker:
                 try:
