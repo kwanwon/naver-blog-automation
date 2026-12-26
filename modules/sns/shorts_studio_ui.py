@@ -3400,7 +3400,7 @@ def build_shorts_studio_tab(
     _blog_auto_dur_sync_targets.append(auto_dur_dd)
 
     auto_speech_rate_dd = ft.Dropdown(
-        label="성우 말속도 (기본 1.4배)",
+        label="성우 말속도 (기본 1.3배)",
         width=195,
         dense=True,
         text_size=12,

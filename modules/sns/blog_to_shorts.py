@@ -390,6 +390,33 @@ def _pick_varied_blog_ending_cta(
     return _trim_balanced_text(pool[seed % len(pool)], 30)
 
 
+_ABRUPT_END_QUESTION_RE = re.compile(
+    r"(?:언제\s*느끼시나요|어떻게\s*느끼시나요|무엇인가요|어떠신가요|어떨까요)\s*\??$"
+)
+
+
+def _polish_final_scene_ending(last_narration: str, ending_cta: str = "") -> str:
+    """Ensure the closing narration ends with a clean declarative takeaway instead of a dangling/duplicate question."""
+    text = re.sub(r"\s+", " ", str(last_narration or "")).strip()
+    if not text:
+        return ""
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    if len(sents) < 2:
+        return text
+    tail = sents[-1]
+    if not tail.endswith("?"):
+        return text
+    tail_toks = set(re.findall(r"[가-힣]{2,}", tail))
+    cta_toks = set(re.findall(r"[가-힣]{2,}", str(ending_cta or "")))
+    overlap = 0.0
+    if tail_toks and cta_toks:
+        overlap = len(tail_toks & cta_toks) / float(min(len(tail_toks), len(cta_toks)))
+    if overlap >= 0.55 or _ABRUPT_END_QUESTION_RE.search(tail):
+        sents[-1] = "오늘 핵심 기준을 기억하고 아이 속도에 맞춰 차근차근 실천해 보세요."
+        return " ".join(sents)
+    return text
+
+
 def _call_gemini_blog_parts(
     title: str,
     body: str,
@@ -398,7 +425,7 @@ def _call_gemini_blog_parts(
     dojang_name: str,
     target_duration_sec: float = 40.0,
     recent_ctas: Optional[Sequence[str]] = None,
-    speech_rate: float = 1.4,
+    speech_rate: float = 1.3,
 ) -> Optional[List[Dict[str, Any]]]:
     gemini_key, openai_key = _resolve_api_keys()
     if not gemini_key and not openai_key:
@@ -431,7 +458,7 @@ def _call_gemini_blog_parts(
   · 3컷(index 2 · ⭐핵심 기준 인포카드): 부모가 아이 성장·발달을 바라볼 때 꼭 알아둘 핵심 기준 3가지(key_points)를 화면에 띄우며 해설
   · 4컷(index 3): 흔히 놓치는 오해 vs 아이 성장을 연구하는 지도자가 현장에서 보는 진짜 발달 포인트 (단순 체력 소모와 진짜 발달 자극의 차이)
   · 5컷(index 4 · ⭐심화 비교 또는 성장 요약 카드): 단기 체력 소모 vs 장기 성장 발달 변화(compare_table) 또는 지도자가 강조하는 발달 3원칙(key_points) 시각화 — **억지 '집에서 1분 홈 루틴'(step_guide)이나 겉핥기 동작 따라하기 카드 금지!**
-  · 6컷(index 5): 1·2부를 관통하는 아이의 성장을 함께 고민하는 지도자의 진정성 있는 마무리 + 학부모 경험·생각을 묻는 자연스러운 댓글 질문 (상업 광고·전화번호·가짜 꿀팁 유도 절대 금지)"""
+  · 6컷(index 5): 1·2부를 관통하는 아이의 성장을 함께 고민하는 지도자의 진정성 있는 **완결된 평서형 요약 마무리(`~해 보세요.` / `~기억해 두세요.`)** — 대본 끝을 `~언제 느끼시나요?` 같은 질문으로 뚝 끊거나 `ending_cta`와 똑같이 중복하지 말고, 질문·저장은 하단 `ending_cta`에만 짧게 배치하세요 (상업 광고·전화번호·가짜 꿀팁 유도 절대 금지)"""
     elif n_parts == 1:
         structure_guide = f"""[1편 완결 약 {t_int}초 구성 ({scenes_per_part}장면 · {lo_sec}~{hi_sec}초)]
 - 1컷(index 0): 학부모가 바로 멈춰 설 아이 성장·발달 핵심 질문/통찰 훅
@@ -439,7 +466,7 @@ def _call_gemini_blog_parts(
 - 3컷(index 2 · ⭐비교/요약 카드): 핵심 비교표(compare_table) 또는 핵심 포인트(key_points) 카드와 함께 해설
 - 4컷(index 3): 해당 종목·수련이 아이 성장과 일상에 주는 실질적 발달 변화
 - 5컷(index 4 · ⭐핵심 관점 카드): 부모가 알아둘 아이 성장·발달 핵심 관점 3가지(key_points) — 억지 '집에서 1분 루틴' 금지
-- 6컷(index 5): 지도자의 진정성 있는 핵심 요약 + 학부모 경험·질문을 부르는 댓글 유도"""
+- 6컷(index 5): 지도자의 진정성 있는 **완결된 평서형 핵심 요약 마무리(`~해 보세요.` / `~기억해 두세요.`)** — 대본 끝을 어색한 질문으로 뚝 끊지 말고, 짧은 저장/질문 유도는 하단 `ending_cta`에만 따로 넣으세요"""
     else:
         structure_guide = f"""[{n_parts}부작 심층 시리즈 구성 (각 {scenes_per_part}장면 · {lo_sec}~{hi_sec}초)]
 - 블로그 제목의 핵심 주제를 1부(아이 성장·발달의 중요성과 핵심 원리) → 중간 부(종목·수련이 두뇌·신체 발달에 주는 심층 효과) → 마지막 부(일상·학습·정서 변화와 부모·지도자의 성장 관점) 순서로 군더더기 없이 분배하세요.
@@ -490,7 +517,7 @@ def _call_gemini_blog_parts(
    - 카드 안의 모든 텍스트는 큰 글씨로 시원하게 읽히도록 **각 항목 14~22자 이내**로 핵심 정보만 간결하고 굵직하게 쓰세요.
 7. ending_cta & 마지막 컷 마무리 규칙 (매 영상 완전히 다르게!):
    - 마지막 부가 아닌 편(1부 등)의 ending_cta는 반드시 **이번 블로그 제목('{title}')의 실제 다음 부 핵심 주제**만 예고하세요(글과 무관한 '아이 집중력' 같은 단어 복붙 절대 금지, 반드시 '{n_parts if n_parts == 2 else 2}부' 등 다음 회차 번호 포함).
-   - 마지막 부(또는 단편)의 ending_cta와 마지막 컷 내레이션 끝맺음은 이번 글의 구체적 주제어를 담아 매번 완전히 새로운 질문·공감 문장으로 쓰세요. '우리 아이 성장 고민, 댓글로 나눠주세요' 같은 상투적 복붙 문구 절대 금지!{recent_cta_note}
+   - 마지막 부(또는 단편)의 **마지막 컷(index 5) 내레이션**은 반드시 결론이 닫히는 따뜻한 평서형(`~해 보세요.`, `~기억해 두세요.`)으로 끝맺고, `ending_cta`와 똑같은 질문을 반복하거나 어색한 질문(`~언제 느끼시나요?`, `~어떠신가요?`)으로 뚝 끊지 마세요. 하단 `ending_cta`에는 14~22자 이내의 별도 저장/질문 문구만 넣으세요. '우리 아이 성장 고민, 댓글로 나눠주세요' 같은 상투적 복붙 문구 절대 금지!{recent_cta_note}
 8. title 끝에는 반드시 '#Shorts'를 붙이세요.
 9. 2부작 이상 시리즈일 때는 1부와 2부 썸네일이 한눈에 이어지는 시리즈로 보이도록 **반드시 이번 블로그 제목의 핵심 주제로만** 공통 짧은 시리즈 제목 `"series_short_title"`(8~14자)을 모든 편에 동일하게 넣고(다른 주제 예시 복사 절대 금지!), 2부 이상의 hook_text/thumbnail_title에도 시리즈 연관성과 '2부'가 자연스럽게 드러나게 쓰세요.
 
@@ -1116,6 +1143,7 @@ def plan_blog_to_shorts(
             cleaned_last_n = _REPEATED_NARR_CTA_RE.sub("", last_n).strip()
             if cleaned_last_n and cleaned_last_n != last_n:
                 scenes[-1].narration = _normalize_narration_sentence(cleaned_last_n)
+            scenes[-1].narration = _polish_final_scene_ending(scenes[-1].narration, varied_ending_cta)
 
         effective_series_name = canonical_series_name if n_parts > 1 else ""
         sb = ShortsStoryboard(

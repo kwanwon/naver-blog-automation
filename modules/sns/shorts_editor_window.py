@@ -1039,6 +1039,10 @@ def build_shorts_editor_view(
         text_size=12,
         options=bgm_options,
     )
+    full_bleed_sw = ft.Switch(
+        label="📱 전체화면 9:16 신버전 (전광판·포인트바 제거 + 스마트 추적 + 전환효과음)",
+        value=True,
+    )
     outro_sw = ft.Switch(label="마지막 도장 아웃트로 붙이기", value=False)
     dynamic_cut_sw = ft.Switch(label="🎞️ 긴 사진 자연스러운 왕복 무빙 (줌인→아웃·좌→우)", value=True)
     ticker_sw = ft.Switch(label="🎞️ 상단 흐르는 띠(전광판)", value=True)
@@ -1223,6 +1227,12 @@ def build_shorts_editor_view(
             if voice_dd.value:
                 sb.voice_style = str(voice_dd.value)
             sb.outro.enabled = bool(outro_sw.value)
+            fb_on = bool(full_bleed_sw.value)
+            sb.render.full_bleed = fb_on
+            sb.render.show_key_point_banner = (not fb_on)
+            sb.render.transition_sfx = fb_on
+            if fb_on:
+                sb.render.bgm_ducking = True
             sb.render.show_top_ticker = bool(ticker_sw.value)
             sb.render.top_ticker_text = (ticker_field.value or "").strip()
             try:
@@ -1355,6 +1365,8 @@ def build_shorts_editor_view(
                 series_name=sb.series_name,
                 episode_number=sb.episode_number,
                 total_episodes=sb.total_episodes,
+                show_top_ticker=bool(getattr(sb.render, "show_top_ticker", True)),
+                fill_fullscreen=bool(getattr(sb.render, "full_bleed", False) and sb.theme != "news"),
             )
             b64 = _pil_to_base64_jpeg(card_img, max_size=(432, 768), quality=85)
             preview_frame.content = ft.Image(
@@ -2073,6 +2085,8 @@ def build_shorts_editor_view(
                 ticker_row.visible = True
                 switches_row.visible = True
                 outro_sw.visible = False
+                full_bleed_sw.visible = False
+                full_bleed_sw.value = False
                 dynamic_cut_sw.visible = True
                 btn_auto_blur.visible = True
                 btn_add_media.text = "➕ 뉴스 자료 추가"
@@ -2117,6 +2131,8 @@ def build_shorts_editor_view(
                 ticker_row.visible = True
                 switches_row.visible = True
                 outro_sw.visible = True
+                full_bleed_sw.visible = True
+                full_bleed_sw.value = bool(getattr(sb.render, "full_bleed", False))
                 dynamic_cut_sw.visible = True
                 news_fact_banner.visible = False
                 btn_auto_blur.visible = True
@@ -2978,7 +2994,28 @@ def build_shorts_editor_view(
 
         threading.Thread(target=_bg_rebuild, daemon=True).start()
 
+    def _on_full_bleed_change(_e=None) -> None:
+        if state.get("loading_ui"):
+            return
+        if bool(full_bleed_sw.value):
+            ticker_sw.value = False
+        _sync_fields_to_sb()
+        _current_item()["dirty_since_render"] = True
+        _refresh_cover_preview(sync=False)
+        status_text.value = (
+            "📱 전체화면 9:16 신버전 적용 ([🎬 영상 렌더링]을 누르면 새 영상에 반영됩니다)"
+            if bool(full_bleed_sw.value)
+            else "🖼️ 기존 박스형 화면 선택 ([🎬 영상 렌더링]을 누르면 새 영상에 반영됩니다)"
+        )
+        status_text.color = ft.Colors.TEAL_800
+        _safe_page_update(page)
+
     theme_dd.on_change = _on_theme_change
+    voice_dd.on_change = _on_pacing_option_change
+    bgm_dd.on_change = _on_pacing_option_change
+    outro_sw.on_change = _on_pacing_option_change
+    full_bleed_sw.on_change = _on_full_bleed_change
+    ticker_sw.on_change = lambda e: (_on_pacing_option_change(e), _refresh_cover_preview(sync=False))
     reel_preset_dd.on_change = _on_pacing_option_change
     color_grade_dd.on_change = _on_pacing_option_change
     target_dur_dd.on_change = _on_target_dur_change
@@ -3078,7 +3115,7 @@ def build_shorts_editor_view(
 
     pacing_compress_row = ft.Row([target_dur_dd, speed_dd, btn_compress], spacing=8, wrap=True)
     ticker_row = ft.Row([ticker_sw, ticker_field], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)
-    switches_row = ft.Row([outro_sw, dynamic_cut_sw], spacing=14, wrap=True)
+    switches_row = ft.Row([full_bleed_sw, outro_sw, dynamic_cut_sw], spacing=14, wrap=True)
     btn_auto_blur = ft.OutlinedButton(
         text="🛡️ 초상권 자동 모자이크",
         on_click=_on_auto_privacy_blur_click,

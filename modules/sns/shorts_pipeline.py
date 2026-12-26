@@ -267,10 +267,23 @@ def build_storyboard(
         bgm_volume=0.26,
         scenes=scenes,
         outro=outro_cfg,
-        render=RenderConfig(
-            target_duration_sec=round(eff_target_dur, 1) if eff_target_dur > 0.0 else 0.0,
-            speech_speed=eff_speed_preset,
-            speech_rate=eff_speech_rate,
+        render=(
+            RenderConfig(
+                show_top_ticker=False,
+                show_key_point_banner=False,
+                full_bleed=True,
+                transition_sfx=True,
+                bgm_ducking=True,
+                target_duration_sec=round(eff_target_dur, 1) if eff_target_dur > 0.0 else 0.0,
+                speech_speed=eff_speed_preset,
+                speech_rate=eff_speech_rate,
+            )
+            if theme not in ("news", "reel")
+            else RenderConfig(
+                target_duration_sec=round(eff_target_dur, 1) if eff_target_dur > 0.0 else 0.0,
+                speech_speed=eff_speed_preset,
+                speech_rate=eff_speech_rate,
+            )
         ),
     )
 

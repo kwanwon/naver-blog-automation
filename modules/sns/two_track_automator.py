@@ -142,7 +142,7 @@ def save_auto_shorts_target_duration(
 
 
 def get_shorts_speech_rate(settings_path: Optional[str] = None) -> float:
-    """Return configured default AI narration speech rate multiplier (default 1.4x)."""
+    """Return configured default AI narration speech rate multiplier (default 1.3x)."""
     data = load_sns_automation_settings(settings_path=settings_path)
     if not data or "shorts_speech_rate" not in data:
         return DEFAULT_SPEECH_RATE

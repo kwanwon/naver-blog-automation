@@ -10081,7 +10081,7 @@ class TestShortsEngine(unittest.TestCase):
         from modules.sns.models import SPEECH_RATE_OPTIONS
         from modules.sns.shorts_pipeline import _effective_chars_per_sec
         self.assertEqual(VALID_SPEECH_SPEEDS, ("slow", "normal", "fast"))
-        self.assertEqual(DEFAULT_SPEECH_RATE, 1.4)
+        self.assertEqual(DEFAULT_SPEECH_RATE, 1.3)
         opt_keys = {k for k, _ in SPEECH_RATE_OPTIONS}
         self.assertIn("1.4", opt_keys)
         self.assertIn("1.5", opt_keys)
@@ -10098,17 +10098,19 @@ class TestShortsEngine(unittest.TestCase):
         self.assertEqual(speech_rate_to_speed_preset(1.2), "normal")
         self.assertEqual(speech_rate_to_speed_preset(1.3), "fast")
 
-        # 2) Settings persistence (default 1.4x, non-clobbering)
+        # 2) Settings persistence (default 1.3x, non-clobbering)
         s_path = os.path.join(self.tmp_dir, "sr_settings.json")
         save_auto_shorts_target_duration(30, settings_path=s_path)
-        self.assertEqual(get_shorts_speech_rate(settings_path=s_path), 1.4)
+        self.assertEqual(get_shorts_speech_rate(settings_path=s_path), 1.3)
+        self.assertEqual(save_shorts_speech_rate(1.2, settings_path=s_path), 1.2)
+        self.assertEqual(get_shorts_speech_rate(settings_path=s_path), 1.2)
         self.assertEqual(save_shorts_speech_rate(1.3, settings_path=s_path), 1.3)
         self.assertEqual(get_shorts_speech_rate(settings_path=s_path), 1.3)
         self.assertEqual(get_auto_shorts_target_duration(settings_path=s_path), 30)
 
-        # 3) VOICE_PROFILES Gemini defaults at 1.40x & effective rate resolution
+        # 3) VOICE_PROFILES Gemini defaults at 1.30x & effective rate resolution
         for gk in ("gemini_bright_f", "gemini_news", "gemini_story"):
-            self.assertEqual(VOICE_PROFILES[gk]["tempo"], 1.40)
+            self.assertEqual(VOICE_PROFILES[gk]["tempo"], 1.30)
         self.assertEqual(resolve_effective_speech_rate("normal", 0.0, default_rate=1.2), 1.2)
         self.assertEqual(resolve_effective_speech_rate("fast", 0.0, default_rate=1.2), 1.3)
         self.assertEqual(resolve_effective_speech_rate("slow", 0.0, default_rate=1.2), 1.05)
@@ -10255,6 +10257,54 @@ class TestShortsEngine(unittest.TestCase):
         self.assertIn("25", _dds.get("블로그 자동 숏츠 길이", set()))
         self.assertIn("1.4", _dds.get("성우 말속도", set()))
         self.assertIn("1.5", _dds.get("성우 말속도", set()))
+
+        # 9) Final scene ending polish, build_storyboard full_bleed default & editor full_bleed_sw
+        from modules.sns.blog_to_shorts import _polish_final_scene_ending
+        polished_end = _polish_final_scene_ending(
+            "아이마다 운동 강도와 회복 속도는 달라요. 우리 아이 체력은 계단에서 언제 느끼시나요?",
+            "계단에서 아이 체력, 언제 느끼시나요?",
+        )
+        self.assertFalse(polished_end.endswith("?"))
+        self.assertIn("실천해 보세요", polished_end)
+
+        sb_kids_fb = build_storyboard(media_paths=[img], theme="kids", use_ai=False, use_vision=False, bgm_path="none")
+        sb_news_fb = build_storyboard(media_paths=[img], theme="news", use_ai=False, use_vision=False, bgm_path="none")
+        self.assertTrue(sb_kids_fb.render.full_bleed)
+        self.assertFalse(sb_kids_fb.render.show_top_ticker)
+        self.assertFalse(sb_kids_fb.render.show_key_point_banner)
+        self.assertTrue(sb_kids_fb.render.transition_sfx)
+        self.assertFalse(sb_news_fb.render.full_bleed)
+
+        legacy_sb = ShortsStoryboard(
+            theme="action",
+            scenes=[SceneItem(media_path=img, caption="기존", narration="기존 대본입니다.", order=0)],
+            render=RenderConfig(full_bleed=False, show_top_ticker=True, show_key_point_banner=True, transition_sfx=False),
+        )
+        q_fb = os.path.join(self.tmp_dir, "fb_sw_queue.json")
+        leg_entry = enqueue_shorts_draft(legacy_sb, source_type="blog", queue_path=q_fb)
+        ed_fb = build_shorts_editor_view(mock_page, draft_id=leg_entry["draft_id"], queue_path=q_fb)
+        fb_ctrls: dict[str, object] = {}
+
+        def _walk_fb(ctrl):
+            if getattr(ctrl, "label", "") and "전체화면 9:16 신버전" in str(getattr(ctrl, "label", "")):
+                fb_ctrls["full_bleed_sw"] = ctrl
+            if getattr(ctrl, "text", None) == "💾 초안 저장":
+                fb_ctrls["btn_save"] = ctrl
+            if getattr(ctrl, "content", None) is not None:
+                _walk_fb(ctrl.content)
+            for ch in (getattr(ctrl, "controls", None) or []):
+                _walk_fb(ch)
+
+        _walk_fb(ed_fb)
+        self.assertIn("full_bleed_sw", fb_ctrls)
+        fb_ctrls["full_bleed_sw"].value = True
+        fb_ctrls["full_bleed_sw"].on_change(None)
+        fb_ctrls["btn_save"].on_click(None)
+        saved_fb = next(d for d in load_draft_queue(queue_path=q_fb) if d["draft_id"] == leg_entry["draft_id"])
+        self.assertTrue(saved_fb["storyboard"]["render"]["full_bleed"])
+        self.assertFalse(saved_fb["storyboard"]["render"]["show_top_ticker"])
+        self.assertFalse(saved_fb["storyboard"]["render"]["show_key_point_banner"])
+        self.assertTrue(saved_fb["storyboard"]["render"]["transition_sfx"])
 
     def test_sparring_strike_first_court_crop_opp_guard_and_microscope_rejection(self) -> None:
         import json as _json

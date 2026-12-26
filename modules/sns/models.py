@@ -20,7 +20,7 @@ VALID_MOTIONS = (
     "none",
 )
 VALID_SPEECH_SPEEDS = ("slow", "normal", "fast")
-DEFAULT_SPEECH_RATE = 1.4
+DEFAULT_SPEECH_RATE = 1.3
 MIN_SPEECH_RATE = 0.85
 MAX_SPEECH_RATE = 1.50
 SPEECH_RATE_OPTIONS: Tuple[Tuple[str, str], ...] = (
@@ -28,8 +28,8 @@ SPEECH_RATE_OPTIONS: Tuple[Tuple[str, str], ...] = (
     ("1.0", "🗣️ 1.0배 (원속도)"),
     ("1.1", "🙂 1.1배 (약간 빠르게)"),
     ("1.2", "⚡ 1.2배 (빠르게)"),
-    ("1.3", "🚀 1.3배 (더 빠르게)"),
-    ("1.4", "🔥 1.4배 (기본 추천)"),
+    ("1.3", "🚀 1.3배 (기본 추천)"),
+    ("1.4", "🔥 1.4배 (박진감)"),
     ("1.5", "⚡ 1.5배 (초고속)"),
 )
 
