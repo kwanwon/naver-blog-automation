@@ -1191,10 +1191,15 @@ def build_shorts_editor_view(
         bgm_val = str(bgm_dd.value or "auto")
         if bgm_val == "none":
             sb.bgm_path = ""
+            sb.bgm_volume = 0.0
         elif bgm_val == "auto":
             sb.bgm_path = "auto"
+            if float(sb.bgm_volume or 0.0) <= 0.0:
+                sb.bgm_volume = 0.30
         else:
             sb.bgm_path = bgm_val
+            if float(sb.bgm_volume or 0.0) <= 0.0:
+                sb.bgm_volume = 0.30
 
         if mode == "reel":
             sb.theme = "reel"
@@ -2876,7 +2881,7 @@ def build_shorts_editor_view(
                     memo=memo_val,
                     preset=preset_val,
                     target_duration_sec=28.0,
-                    bgm_path=str(sb.bgm_path or "auto") or "auto",
+                    bgm_path=str(sb.bgm_path or "").strip(),
                     use_ai=True,
                     use_vision=True,
                     max_parts=parts_val,

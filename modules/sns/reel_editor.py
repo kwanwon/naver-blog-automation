@@ -2554,6 +2554,50 @@ def _refine_and_verify_match_highlights(
                     item["needs_strict_throw_check"] = True
                 sf_actions.append(item)
 
+        # Pass B: Long referee-review / stop-play delay corroboration (up to 22s for +2pt, 14s for +1pt).
+        # Handles matches where athletes kneel while the referee consults judges before updating the scoreboard.
+        for j_idx_b, j_b in enumerate(hero_score_jumps):
+            if j_idx_b in claimed_jump_indices:
+                continue
+            j_prev_b = float(j_b["prev_t"])
+            j_raw_t_b = float(j_b["jump_t"])
+            j_pts_b = int(j_b["points"])
+            eff_jt_b = min(j_raw_t_b, ceremony_end_bound - 0.1) if j_raw_t_b >= ceremony_end_bound + 0.2 else j_raw_t_b
+            max_lb_b = 22.0 if j_pts_b >= 2 else 14.0
+            low_bound_b = max(w_st, eff_jt_b - max_lb_b)
+            if j_idx_b > 0:
+                prev_j_jump_t = float(hero_score_jumps[j_idx_b - 1]["jump_t"])
+                low_bound_b = max(low_bound_b, prev_j_jump_t - 0.5)
+            for opp_lo_b, opp_hi_b in opponent_score_windows:
+                if opp_lo_b < eff_jt_b:
+                    low_bound_b = max(low_bound_b, float(opp_hi_b) - 0.5)
+            long_cands: List[Tuple[int, float, Dict[str, Any]]] = []
+            for a_b in sf_actions:
+                if a_b.get("sb_jump_idx") is not None:
+                    continue
+                imp_b = float(a_b.get("impact_sec") or a_b.get("start_sec") or 0.0)
+                if _in_opp_window(imp_b):
+                    continue
+                if low_bound_b <= imp_b <= (eff_jt_b - 0.1):
+                    tag_b = str(a_b.get("action_tag") or "").lower()
+                    pts_b = int(a_b.get("points") or (2 if tag_b in ("head_kick", "throw_score", "crouch_spin_kick") else 1))
+                    is_2pt_cls_b = (pts_b >= 2 or tag_b in ("head_kick", "throw_score", "crouch_spin_kick"))
+                    if j_pts_b >= 2 and (not is_2pt_cls_b) and imp_b < (j_prev_b - 6.0):
+                        # Never let an old +1pt body kick >6s earlier swallow a later +2pt official jump!
+                        continue
+                    cls_mismatch_b = 0 if (j_pts_b < 2 or is_2pt_cls_b) else 1
+                    long_cands.append((cls_mismatch_b, -imp_b, a_b))
+            if long_cands:
+                long_cands.sort(key=lambda t: (t[0], t[1]))
+                win_a = long_cands[0][2]
+                win_a["sb_corroborated_pts"] = j_pts_b
+                win_a["sb_jump_idx"] = j_idx_b
+                win_a["sb_prev_t"] = j_prev_b
+                win_a["sb_jump_t"] = j_raw_t_b
+                win_a["sb_score_before"] = str(j_b.get("score_before") or "")
+                win_a["sb_score_after"] = str(j_b.get("score_after") or "")
+                claimed_jump_indices.add(j_idx_b)
+
         # Hybrid Recall Safety Net (0 extra API cost): inject any uncovered hero scoreboard jump
         # into the Strike-First candidate pool so the zoomed microscope visually verifies EVERY hero scoring moment
         # (including consecutive +1 -> +2 winning bursts like 5:7->6:7->8:7!).
@@ -2568,17 +2612,6 @@ def _refine_and_verify_match_highlights(
                 continue
             eff_jump_t = min(jump_t, ceremony_end_bound - 0.35) if jump_t >= ceremony_end_bound + 0.2 else jump_t
             if j_idx in claimed_jump_indices:
-                already_covered = True
-            else:
-                already_covered = any(
-                    a.get("sb_jump_idx") in (None, j_idx)
-                    and (j_pts < 2 or int(a.get("points") or 1) >= 2 or str(a.get("action_tag") or "").lower() != "body_kick")
-                    and str(a.get("action_tag") or "").lower() != "throw_score"
-                    and (prev_t - 3.2) <= float(a.get("impact_sec") or a.get("start_sec") or 0.0) <= (eff_jump_t - 0.25)
-                    and (eff_jump_t - float(a.get("impact_sec") or a.get("start_sec") or 0.0)) <= 5.5
-                    for a in sf_actions
-                )
-            if already_covered and raw_delta < 3:
                 continue
             # For multi-point burst jumps, wide occlusion gaps, or post-buzzer zoom confirmations, anchor around prev_t where the actual strike occurs
             if jump_t >= ceremony_end_bound + 0.2:
@@ -2696,6 +2729,7 @@ def _refine_and_verify_match_highlights(
                     )
                     if last_hero_prev + 2.2 > cer_guard_sf and cer_ceil > cer_guard_sf:
                         cer_guard_sf = min(cer_ceil, last_hero_prev + 2.2)
+            micro_rejected_sf: Dict[int, Dict[str, Any]] = {}
             act_upgraded_sf = _inspect_scoring_impacts_with_vision(
                 video_path=video_path,
                 action_cuts=sf_actions[:10],
@@ -2707,19 +2741,30 @@ def _refine_and_verify_match_highlights(
                 cer_guard=cer_guard_sf,
                 use_ai=use_ai,
                 use_vision=use_vision,
+                rejected_meta_out=micro_rejected_sf,
             )
+            rej_dead_indices_sf = {
+                ri for ri, rmeta in micro_rejected_sf.items()
+                if rmeta.get("is_foul") or rmeta.get("is_dead_air_or_opp") or rmeta.get("is_sb_recall")
+            }
             if not act_upgraded_sf and sf_actions:
                 fb_sb = [
-                    x for x in sf_actions
-                    if int(x.get("sb_corroborated_pts") or 0) > 0
+                    x for idx_x, x in enumerate(sf_actions)
+                    if idx_x not in rej_dead_indices_sf
+                    and int(x.get("sb_corroborated_pts") or 0) > 0
                     and not _in_opp_window(float(x.get("impact_sec") or x.get("start_sec") or 0.0))
                 ]
                 fb_kicks = [
-                    x for x in sf_actions
-                    if str(x.get("action_tag") or "").lower() != "throw_score"
+                    x for idx_x, x in enumerate(sf_actions)
+                    if idx_x not in rej_dead_indices_sf
+                    and str(x.get("action_tag") or "").lower() != "throw_score"
                     and not x.get("sb_recall_candidate")
                 ]
-                fb_pool = fb_sb if fb_sb else (fb_kicks if fb_kicks else list(sf_actions))
+                fb_non_dead = [
+                    x for idx_x, x in enumerate(sf_actions)
+                    if idx_x not in rej_dead_indices_sf
+                ]
+                fb_pool = fb_sb if fb_sb else (fb_kicks if fb_kicks else (fb_non_dead if fb_non_dead else list(sf_actions)))
                 fb_pool.sort(
                     key=lambda x: (
                         -(1 if x.get("sb_corroborated_pts") else 0),
@@ -2736,11 +2781,12 @@ def _refine_and_verify_match_highlights(
                 )
             elif len(act_upgraded_sf) <= 2 and len(hero_score_jumps) >= 3:
                 # Scoreboard proved >=3 distinct hero scoring moments, yet microscope kept <=2 (risk of 12-14s stub):
-                # safely top up from non-overlapping scoreboard-corroborated candidates so full match story isn't truncated!
+                # safely top up from non-overlapping scoreboard-corroborated candidates that were NOT rejected as foul/dead-air/sb_recall!
                 existing_ts = [float(x.get("impact_sec") or x.get("start_sec") or 0.0) for x in act_upgraded_sf]
                 sb_extras = [
-                    x for x in sf_actions
-                    if int(x.get("sb_corroborated_pts") or 0) > 0
+                    x for idx_x, x in enumerate(sf_actions)
+                    if idx_x not in rej_dead_indices_sf
+                    and int(x.get("sb_corroborated_pts") or 0) > 0
                     and not _in_opp_window(float(x.get("impact_sec") or x.get("start_sec") or 0.0))
                     and not any(abs(float(x.get("impact_sec") or x.get("start_sec") or 0.0) - et) < 2.2 for et in existing_ts)
                 ]
@@ -3697,6 +3743,7 @@ def _inspect_scoring_impacts_with_vision(
     cer_guard: Optional[float] = None,
     use_ai: bool = True,
     use_vision: bool = True,
+    rejected_meta_out: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """High-FPS zoomed impact microscope: enforce official Hapkido scoring/warning rules & locate exact hit coords."""
     cuts_in = [dict(c) for c in (action_cuts or [])]
@@ -4095,6 +4142,13 @@ def _inspect_scoring_impacts_with_vision(
             sb_pts = int(base_cut.get("sb_confirmed_hero_pts") or 0)
             is_foul = bool(rc.get("is_warning_foul", False))
             if is_foul and sb_pts <= 0:
+                if rejected_meta_out is not None:
+                    rejected_meta_out[idx_c] = {
+                        "is_foul": True,
+                        "is_dead_air_or_opp": False,
+                        "is_sb_recall": bool(base_cut.get("sb_recall_candidate")),
+                        "reason": str(rc.get("foul_reason") or "foul"),
+                    }
                 print(f"[Step 2] [ReelEditor] C{idx_c + 1} 경고/반칙 제외: {rc.get('foul_reason') or 'foul'}")
                 continue
             is_valid_hero = bool(rc.get("is_valid_hero_action", True))
@@ -4107,15 +4161,29 @@ def _inspect_scoring_impacts_with_vision(
                 "idle", "pause", "paused", "waiting", "standing still", "no exchange", "no contact",
                 "no action", "walking", "break", "bowing", "opponent only", "opponent is the only",
                 "opponent attack", "opponent's attack", "opponent scored", "opponent kick",
+                "not visible", "no attack", "no throw", "no kick", "no strike", "no scoring",
+                "already over", "already ended", "getting up", "kneeling", "standing", "referee",
+                "after the action",
                 "대기", "휴식", "정지", "중단", "접촉 없", "교전 없", "공방 없", "상대만", "상대 공격", "상대 득점",
+                "보이지 않", "확인되지 않", "확인 불가", "공격 없", "동작이 없", "무릎", "일어나",
+                "심판", "끝난", "종료", "이미 끝", "지나",
             )
             is_strict_idle_or_opp = any(kw in rej_low for kw in _strict_idle_or_opp_kw)
+            _active_clash_occlusion_kw = (
+                "tangle", "clinch", "fall", "occlud", "obstruct", "blur", "overlap", "edge",
+                "가림", "가려", "엉킴", "엉켜", "겹침", "흐림", "가장자리",
+            )
+            sb_recall_occlusion_ok = (
+                (not bool(base_cut.get("sb_recall_candidate")))
+                or any(kw in rej_low for kw in _active_clash_occlusion_kw)
+            )
             rescue_official_2pt = (
                 bool(base_cut.get("strike_first"))
                 and corr_pts_cur >= 2
                 and sb_pts <= 0
                 and (not is_foul)
                 and (not is_strict_idle_or_opp)
+                and sb_recall_occlusion_ok
             )
             if (not is_valid_hero or (bool(base_cut.get("strike_first")) and not is_corroborated and not clean_contact_ok)) and sb_pts <= 0:
                 if rescue_official_2pt:
@@ -4124,6 +4192,13 @@ def _inspect_scoring_impacts_with_vision(
                         f"({base_cut.get('sb_score_before','')}->{base_cut.get('sb_score_after','')}, 사유={rej_rsn or '부분가림/엉킴'})"
                     )
                 else:
+                    if rejected_meta_out is not None:
+                        rejected_meta_out[idx_c] = {
+                            "is_foul": False,
+                            "is_dead_air_or_opp": bool(is_strict_idle_or_opp or (not is_valid_hero)),
+                            "is_sb_recall": bool(base_cut.get("sb_recall_candidate")),
+                            "reason": rej_rsn,
+                        }
                     rej_sfx = f": {rej_rsn}" if rej_rsn else ""
                     print(f"[Step 2] [ReelEditor] C{idx_c + 1} 비유효/상대공격/가림 제외{rej_sfx} (상태: 제외)")
                     continue
@@ -4224,6 +4299,13 @@ def _inspect_scoring_impacts_with_vision(
                     "hit_zone": fb_zone_2,
                 })
             elif not dedup_strikes and bool(base_cut.get("strike_first")) and sb_pts <= 0:
+                if rejected_meta_out is not None:
+                    rejected_meta_out[idx_c] = {
+                        "is_foul": False,
+                        "is_dead_air_or_opp": True,
+                        "is_sb_recall": bool(base_cut.get("sb_recall_candidate")),
+                        "reason": str(rc.get("reject_reason") or "no_strikes"),
+                    }
                 print(f"[Step 2] [ReelEditor] C{idx_c + 1} 유효 타격 미확인 제외 (상태: 제외)")
                 continue
 
@@ -5195,10 +5277,7 @@ def direct_reel_video_with_gemini(
                     )
                 sb_jumps_hint = list((pre_sb_data or {}).get("hero_score_jumps") or [])
                 eff_sf_mode = str(strike_first_model_mode or "auto").strip().lower()
-                use_lite_first = (
-                    eff_sf_mode == "lite"
-                    or (eff_sf_mode == "auto" and len(sb_jumps_hint) >= 3)
-                )
+                use_lite_first = (eff_sf_mode == "lite")
                 hero_desc = "BLUE (파란 호구·헤드기어)" if norm_focus == "blue" else "RED (빨간 호구·헤드기어)"
                 opp_side = "red" if norm_focus == "blue" else "blue"
                 opp_desc = "RED (빨간 호구·헤드기어)" if norm_focus == "blue" else "BLUE (파란 호구·헤드기어)"
@@ -5273,12 +5352,12 @@ def direct_reel_video_with_gemini(
                     chunk_sb_notes = [
                         f"{float(j['prev_t']):.1f}..{float(j['jump_t']):.1f}s({j.get('score_before','')}->{j.get('score_after','')} +{int(j.get('points') or 1)}pt)"
                         for j in sb_jumps_hint
-                        if (cst - 2.5) <= float(j.get("prev_t") or 0.0) <= (cen + 3.5)
-                        or (cst - 1.0) <= float(j.get("jump_t") or 0.0) <= (cen + 4.5)
+                        if (cst - 2.5) <= float(j.get("prev_t") or 0.0) <= (cen + 18.0)
+                        or (cst - 1.0) <= float(j.get("jump_t") or 0.0) <= (cen + 20.0)
                     ]
                     sb_hint_line = (
-                        "AUXILIARY SCOREBOARD HINT (scoreboard often lags 0.5-3.5s AFTER physical contact, or occasionally updates fast — verify actual contact on screen!): "
-                        f"HERO score rose around: {', '.join(chunk_sb_notes)}. Inspect carefully right around/before each jump AND also capture any clean unscored strikes across the clip!\n"
+                        "AUXILIARY SCOREBOARD HINT (scoreboard updates can lag 0.5s to 18s AFTER the real physical strike/throw, especially after +2pt head kicks/throws when the referee pauses play and checks with judges while athletes kneel): "
+                        f"HERO score rose around: {', '.join(chunk_sb_notes)}. ALWAYS report the exact yellow timestamp of the ACTUAL PHYSICAL KICK OR THROW — NEVER report kneeling pauses, post-whistle walking, referee arm-raises, or scoreboard updates!\n"
                         if chunk_sb_notes
                         else ""
                     )
@@ -8090,6 +8169,23 @@ def build_field_reel_storyboard(
                         sc.duration = round(float(sc.duration) - cut_t, 2)
                         excess -= cut_t
 
+    is_sparring_reel = bool(is_tournament_blur or norm_focus_ath in ("blue", "red"))
+    raw_bgm_arg = str(bgm_path if bgm_path is not None else "auto").strip()
+    raw_bgm_low = raw_bgm_arg.lower()
+    if raw_bgm_low in ("", "none", "off"):
+        resolved_bgm_path = ""
+        resolved_bgm_volume = 0.0
+    elif raw_bgm_low == "auto":
+        if is_sparring_reel:
+            resolved_bgm_path = ""
+            resolved_bgm_volume = 0.0
+        else:
+            resolved_bgm_path = "auto"
+            resolved_bgm_volume = float(spec["bgm_volume"])
+    else:
+        resolved_bgm_path = raw_bgm_arg
+        resolved_bgm_volume = float(spec["bgm_volume"])
+
     outro_cfg = load_default_outro_config()
     outro_cfg.enabled = False
     render_cfg = RenderConfig(
@@ -8101,7 +8197,7 @@ def build_field_reel_storyboard(
         dynamic_cut_split=False,
         reel_preset=resolved_preset,
         color_grade=str(spec["color_grade"]),
-        bgm_ducking=True,
+        bgm_ducking=bool(resolved_bgm_path),
         blur_referee_faces=is_tournament_blur,
     )
 
@@ -8132,8 +8228,8 @@ def build_field_reel_storyboard(
         description=str(copy_info["caption"]),
         hashtags=list(copy_info["hashtags"]),
         mood=str(spec["mood"]),
-        bgm_path=str(bgm_path or "auto").strip() or "auto",
-        bgm_volume=float(spec["bgm_volume"]),
+        bgm_path=resolved_bgm_path,
+        bgm_volume=resolved_bgm_volume,
         scenes=scenes,
         outro=outro_cfg,
         render=render_cfg,

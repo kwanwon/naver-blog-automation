@@ -581,6 +581,10 @@ def maybe_process_reel_drive_folder(
                 f_is_portrait = False
             raw_title = str(parsed_meta.get("title_hint") or parsed_meta.get("raw_hint") or "").strip()
             setup_title = raw_title or f"새 현장 릴스 ({os.path.splitext(os.path.basename(ready_paths[0]))[0]})"
+            is_sparring_setup = (
+                parsed_meta.get("preset") == "action_match"
+                or str(parsed_meta.get("focus_athlete") or "").strip().lower() in ("blue", "red")
+            )
             setup_sb = ShortsStoryboard(
                 mode="semi",
                 theme="reel",
@@ -590,8 +594,8 @@ def maybe_process_reel_drive_folder(
                 description="",
                 hashtags=["합기도", "라이온합기도", "현장릴스"],
                 mood="epic" if parsed_meta.get("preset") == "action_match" else "energetic",
-                bgm_path="auto",
-                bgm_volume=0.34,
+                bgm_path="" if is_sparring_setup else "auto",
+                bgm_volume=0.0 if is_sparring_setup else 0.34,
                 scenes=[
                     SceneItem(
                         media_path=first_vid,
@@ -615,7 +619,7 @@ def maybe_process_reel_drive_folder(
                     dynamic_cut_split=False,
                     reel_preset=str(parsed_meta.get("preset") or "auto"),
                     color_grade="cinema_punch",
-                    bgm_ducking=True,
+                    bgm_ducking=not is_sparring_setup,
                     blur_referee_faces=(parsed_meta.get("preset") == "action_match"),
                 ),
             )
@@ -672,7 +676,7 @@ def maybe_process_reel_drive_folder(
             memo=inferred_memo,
             preset=eff_preset,
             target_duration_sec=28.0,
-            bgm_path="auto",
+            bgm_path="" if (eff_preset == "action_match" or eff_focus in ("blue", "red")) else "auto",
             use_ai=use_ai,
             use_vision=use_vision,
             max_parts=eff_max_parts,

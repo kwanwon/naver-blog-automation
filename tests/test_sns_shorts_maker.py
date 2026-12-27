@@ -11163,17 +11163,28 @@ class TestShortsEngine(unittest.TestCase):
         }
         with (
             patch("modules.sns.reel_editor._resolve_api_keys", return_value=("fake-gem", "")),
-            patch("modules.sns.reel_editor.requests.post", return_value=fake_gem_resp) as mock_post_lite,
+            patch("modules.sns.reel_editor.requests.post", return_value=fake_gem_resp) as mock_post_auto_many,
         ):
-            nv_auto_lite = direct_reel_video_with_gemini(
+            nv_auto_high_many = direct_reel_video_with_gemini(
                 vid_p, memo="홍 이예린", use_ai=True, focus_athlete="red",
                 scoreboard_hint=sb_many, strike_first_model_mode="auto",
             )
-        self.assertIsNotNone(nv_auto_lite)
-        self.assertIn(Config.get_model("video"), mock_post_lite.call_args.args[0])
+        self.assertIsNotNone(nv_auto_high_many)
+        self.assertIn(Config.get_model("high_fallback"), mock_post_auto_many.call_args.args[0])
         # Hero throw at 14.3s must NOT be clamped by noisy blue tag at 15.1s (<= 14.3+1.8s)
-        self.assertIsNone(nv_auto_lite["highlights"][0]["hard_end_sec"])
-        self.assertGreaterEqual(nv_auto_lite["highlights"][0]["end_sec"], 15.8)
+        self.assertIsNone(nv_auto_high_many["highlights"][0]["hard_end_sec"])
+        self.assertGreaterEqual(nv_auto_high_many["highlights"][0]["end_sec"], 15.8)
+
+        with (
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("fake-gem", "")),
+            patch("modules.sns.reel_editor.requests.post", return_value=fake_gem_resp) as mock_post_lite,
+        ):
+            nv_explicit_lite = direct_reel_video_with_gemini(
+                vid_p, memo="홍 강제 라이트", use_ai=True, focus_athlete="red",
+                scoreboard_hint=sb_many, strike_first_model_mode="lite",
+            )
+        self.assertIsNotNone(nv_explicit_lite)
+        self.assertIn(Config.get_model("video"), mock_post_lite.call_args.args[0])
 
         with (
             patch("modules.sns.reel_editor._resolve_api_keys", return_value=("fake-gem", "")),
@@ -11260,6 +11271,199 @@ class TestShortsEngine(unittest.TestCase):
         self.assertEqual(c_fin.get("primary_strike_type"), "throw_score")
         self.assertLessEqual(float(c_fin["start_sec"]), 46.0)
         self.assertGreaterEqual(float(c_fin["end_sec"]), 49.8)
+
+    def test_sparring_long_referee_delay_corroboration_and_dead_air_rejection_guard(self) -> None:
+        import json as _json
+        import cv2
+        import numpy as np
+        from unittest.mock import patch
+        from modules.sns.reel_editor import _refine_and_verify_match_highlights
+
+        w_l, h_l = 640, 360
+        vid_p = os.path.join(self.tmp_dir, "long_delay_232s.mp4")
+        vw = cv2.VideoWriter(vid_p, cv2.VideoWriter_fourcc(*"mp4v"), 2.0, (w_l, h_l))
+        dummy_fr = np.full((h_l, w_l, 3), (75, 115, 175), dtype=np.uint8)
+        for _ in range(232 * 2):
+            vw.write(dummy_fr)
+        vw.release()
+
+        # Pass B links 71.61s head_kick to 76..78s (+2pt, 6.4s lag) and 143.38s throw_score to 157..160s (+2pt, 16.6s lag),
+        # while refusing to link an old strike at 120.0s across an intervening opponent_score_windows (123.5..129.5s).
+        sb_match7 = {
+            "hero_score_jumps": [
+                {"prev_t": 76.0, "jump_t": 78.0, "points": 2, "raw_delta": 2, "score_before": "0:1", "score_after": "2:1"},
+                {"prev_t": 157.0, "jump_t": 160.0, "points": 2, "raw_delta": 2, "score_before": "2:2", "score_after": "4:2"},
+                {"prev_t": 218.0, "jump_t": 221.0, "points": 1, "raw_delta": 1, "score_before": "4:4", "score_after": "5:4"},
+            ],
+            "opponent_score_windows": [[42.5, 47.5], [123.5, 129.5], [184.5, 190.5]],
+            "final_score": (5, 4),
+            "hero_won": True,
+            "final_scoreboard_clip": None,
+        }
+        raw_cands = [
+            {
+                "start_sec": 70.61, "end_sec": 72.61, "impact_sec": 71.61, "action_tag": "head_kick",
+                "points": 2, "impact_score": 10, "scorer": "red", "strike_first": True,
+            },
+            {
+                "start_sec": 119.2, "end_sec": 120.8, "impact_sec": 120.0, "action_tag": "body_kick",
+                "points": 1, "impact_score": 7, "scorer": "red", "strike_first": True,
+            },
+            {
+                "start_sec": 142.3, "end_sec": 144.4, "impact_sec": 143.38, "action_tag": "throw_score",
+                "points": 2, "impact_score": 10, "scorer": "red", "strike_first": True,
+            },
+            {
+                "start_sec": 216.37, "end_sec": 217.49, "impact_sec": 216.82, "action_tag": "body_kick",
+                "points": 1, "impact_score": 8, "scorer": "red", "strike_first": True,
+            },
+        ]
+        micro_resp = _json.dumps({
+            "cuts": [
+                {
+                    "cut": 1, "is_valid_hero_action": True, "clean_contact_confirmed": True,
+                    "is_warning_foul": False, "has_pre_opponent_attack": False, "has_post_opponent_counter": False,
+                    "strikes": [{"impact_sec": 71.61, "strike_type": "head_kick", "points": 2, "hit_zone": "head"}],
+                    "clip_start_sec": 70.5, "clip_end_sec": 73.1, "caption_ko": "홍 상단 발차기 2점!",
+                },
+                {
+                    "cut": 2, "is_valid_hero_action": False, "clean_contact_confirmed": False,
+                    "is_warning_foul": False, "reject_reason": "홍 선수의 공격 또는 넘기기 시작 장면이 보이지 않음",
+                    "strikes": [], "clip_start_sec": 119.2, "clip_end_sec": 120.8, "caption_ko": "",
+                },
+                {
+                    "cut": 3, "is_valid_hero_action": True, "clean_contact_confirmed": True,
+                    "is_warning_foul": False, "has_pre_opponent_attack": False, "has_post_opponent_counter": False,
+                    "strikes": [{"impact_sec": 143.38, "strike_type": "throw_score", "points": 2, "hit_zone": "throw"}],
+                    "clip_start_sec": 142.3, "clip_end_sec": 145.1, "caption_ko": "홍 완벽한 넘기기!",
+                },
+                {
+                    "cut": 4, "is_valid_hero_action": True, "clean_contact_confirmed": True,
+                    "is_warning_foul": False, "has_pre_opponent_attack": False, "has_post_opponent_counter": False,
+                    "strikes": [{"impact_sec": 216.82, "strike_type": "body_kick", "points": 1, "hit_zone": "body"}],
+                    "clip_start_sec": 215.9, "clip_end_sec": 218.2, "caption_ko": "홍 몸통 차기!",
+                },
+            ]
+        }, ensure_ascii=False)
+        with (
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("", "oai_test")),
+            patch("config.config.Config.call_openai_chat_rest", return_value=micro_resp),
+        ):
+            verified = _refine_and_verify_match_highlights(
+                vid_p, raw_highlights=raw_cands, total_dur=232.0, focus_athlete="red",
+                use_ai=True, use_vision=True, athlete_name="이예린", pre_sb_scan=sb_match7,
+            )
+        # Zero dead-air sb_recall_candidate cuts injected (all 3 jumps claimed by Pass A/B!)
+        self.assertEqual(len(verified), 3)
+        self.assertFalse(any(c.get("sb_recall_candidate") for c in verified))
+        self.assertEqual([int(c.get("sb_corroborated_pts") or 0) for c in verified], [2, 2, 1])
+
+        # Verify dead-air sb_recall_candidate rejection is NEVER rescued by rescue_official_2pt NOR re-injected by 과소통과 보강
+        dead_air_micro = _json.dumps({
+            "cuts": [
+                {
+                    "cut": 1, "is_valid_hero_action": False, "clean_contact_confirmed": False,
+                    "is_warning_foul": False, "reject_reason": "홍 선수의 공격 또는 넘기기 시작 장면이 보이지 않음",
+                    "strikes": [], "clip_start_sec": 74.0, "clip_end_sec": 77.0, "caption_ko": "",
+                },
+                {
+                    "cut": 2, "is_valid_hero_action": False, "clean_contact_confirmed": False,
+                    "is_warning_foul": False, "reject_reason": "선수들이 대기 중이며 공격 장면이 보이지 않음",
+                    "strikes": [], "clip_start_sec": 154.0, "clip_end_sec": 157.0, "caption_ko": "",
+                },
+                {
+                    "cut": 3, "is_valid_hero_action": True, "clean_contact_confirmed": True,
+                    "is_warning_foul": False, "has_pre_opponent_attack": False, "has_post_opponent_counter": False,
+                    "strikes": [{"impact_sec": 216.82, "strike_type": "body_kick", "points": 1, "hit_zone": "body"}],
+                    "clip_start_sec": 215.9, "clip_end_sec": 218.2, "caption_ko": "홍 몸통 차기!",
+                },
+            ]
+        }, ensure_ascii=False)
+        with (
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("", "oai_test")),
+            patch("config.config.Config.call_openai_chat_rest", return_value=dead_air_micro),
+        ):
+            ver_no_dead = _refine_and_verify_match_highlights(
+                vid_p, raw_highlights=[raw_cands[-1]], total_dur=232.0, focus_athlete="red",
+                use_ai=True, use_vision=True, athlete_name="이예린", pre_sb_scan=sb_match7,
+            )
+        self.assertEqual(len(ver_no_dead), 1)
+        self.assertAlmostEqual(float(ver_no_dead[0]["impact_sec"]), 216.82, delta=0.2)
+
+    def test_sparring_reel_no_default_bgm_and_non_sparring_preserved(self) -> None:
+        from unittest.mock import patch
+        from modules.sns.media_utils import find_ffmpeg, probe_media, run_subprocess_safe
+        from modules.sns.reel_editor import build_field_reel_storyboard
+        from modules.sns.shorts_maker import ShortsMaker
+
+        # Build short synthetic video with an audio track
+        vid_p = os.path.join(self.tmp_dir, "sparring_bgm_check.mp4")
+        ffmpeg = find_ffmpeg()
+        cmd = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=640x360:d=4:r=15",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-shortest", vid_p,
+        ]
+        proc = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-200:])
+
+        # 1) Sparring reel with default bgm_path="auto" -> NO BGM, original audio only
+        sb_spar = build_field_reel_storyboard(
+            media_paths=[vid_p],
+            memo="홍 이예린 대련 경기",
+            preset="auto",
+            target_duration_sec=15.0,
+            bgm_path="auto",
+            focus_athlete="red",
+            use_ai=False,
+            use_vision=False,
+        )
+        self.assertEqual(sb_spar.bgm_path, "")
+        self.assertEqual(sb_spar.bgm_volume, 0.0)
+        self.assertFalse(sb_spar.render.bgm_ducking)
+
+        # Render sparring reel: must invoke _finalize_no_bgm, never _mix_bgm
+        out_spar = os.path.join(self.tmp_dir, "sparring_no_bgm_out.mp4")
+        maker = ShortsMaker()
+        with (
+            patch.object(maker, "_mix_bgm") as mock_mix,
+            patch.object(maker, "_finalize_no_bgm", wraps=maker._finalize_no_bgm) as mock_nobgm,
+        ):
+            maker.render(sb_spar, out_spar)
+            mock_mix.assert_not_called()
+            mock_nobgm.assert_called_once()
+        self.assertTrue(os.path.isfile(out_spar))
+        self.assertTrue(probe_media(out_spar)["has_audio"])
+
+        # 2) Non-sparring reel with bgm_path="auto" preserves BGM
+        sb_kids = build_field_reel_storyboard(
+            media_paths=[vid_p],
+            memo="어린이 놀이 수업",
+            preset="kids_play",
+            target_duration_sec=15.0,
+            bgm_path="auto",
+            use_ai=False,
+            use_vision=False,
+        )
+        self.assertEqual(sb_kids.bgm_path, "auto")
+        self.assertGreater(sb_kids.bgm_volume, 0.0)
+        self.assertTrue(sb_kids.render.bgm_ducking)
+
+        # 3) Explicit empty/none on non-sparring stays muted (never reverted to "auto")
+        sb_kids_mute = build_field_reel_storyboard(
+            media_paths=[vid_p],
+            memo="어린이 놀이 수업",
+            preset="kids_play",
+            target_duration_sec=15.0,
+            bgm_path="none",
+            use_ai=False,
+            use_vision=False,
+        )
+        self.assertEqual(sb_kids_mute.bgm_path, "")
+        self.assertEqual(sb_kids_mute.bgm_volume, 0.0)
+        self.assertFalse(sb_kids_mute.render.bgm_ducking)
 
     def test_ending_no_truncation_part2_bridge_subscribe_badge_and_hold(self) -> None:
         import json as _json
