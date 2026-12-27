@@ -141,6 +141,7 @@ from modules.sns.two_track_automator import (
     get_studio_ui_defaults,
     load_sns_automation_settings,
     save_auto_shorts_target_duration,
+    save_blog_shorts_max_parts,
     save_band_digest_settings,
     save_band_shorts_target_duration,
     save_shorts_speech_rate,
@@ -673,6 +674,38 @@ def build_shorts_studio_tab(
         on_change=_on_blog_auto_dur_change,
     )
     _blog_auto_dur_sync_targets.append(blog_auto_dur_dd)
+
+    _blog_max_parts_sync_targets: List[ft.Dropdown] = []
+
+    def _on_blog_max_parts_change(e=None) -> None:
+        raw_val = getattr(getattr(e, "control", None), "value", None)
+        try:
+            chosen_parts = int(raw_val or get_blog_shorts_max_parts() or 1)
+        except (TypeError, ValueError):
+            chosen_parts = 1
+        saved_parts = save_blog_shorts_max_parts(chosen_parts)
+        saved_str = str(saved_parts)
+        for dd in _blog_max_parts_sync_targets:
+            dd.value = saved_str
+        _safe_update()
+        _notify(
+            f"📝 블로그 숏츠 편수: {'1편 완결' if saved_parts == 1 else '2부작 (1·2부 분할)'}로 저장 완료",
+            ft.Colors.TEAL_700,
+        )
+
+    _init_blog_parts = str(get_blog_shorts_max_parts())
+    blog_parts_dd = ft.Dropdown(
+        label="블로그 숏츠 편수",
+        value=_init_blog_parts,
+        width=195,
+        options=[
+            ft.dropdown.Option("1", "⚡ 1편 완결 (추천)"),
+            ft.dropdown.Option("2", "📚 2부작 (1·2부 분할)"),
+        ],
+        text_size=13,
+        on_change=_on_blog_max_parts_change,
+    )
+    _blog_max_parts_sync_targets.append(blog_parts_dd)
     voice_dropdown = ft.Dropdown(
         label="AI 성우 목소리 (기본 유료 초실사 · 무료 0원 선택 가능)",
         value=default_voice,
@@ -1741,9 +1774,21 @@ def build_shorts_studio_tab(
             value=bool(budget_st["enabled"]),
             on_change=lambda ev: set_ai_illustration_enabled(bool(ev.control.value)),
         )
+        dlg_parts_dd = ft.Dropdown(
+            label="생성 편수",
+            value=str(get_blog_shorts_max_parts()),
+            width=230,
+            dense=True,
+            text_size=12,
+            options=[
+                ft.dropdown.Option("1", "⚡ 1편 완결 (추천)"),
+                ft.dropdown.Option("2", "📚 2부작 (1·2부 분할)"),
+            ],
+            on_change=_on_blog_max_parts_change,
+        )
         cb_queue_draft = ft.Checkbox(label="생성 후 대기함에도 함께 저장", value=True)
         dlg_msg = ft.Text(
-            "본문 분량과 도장 사진을 매칭해 약 40초 내외(자동화 기본 길이 설정 반영) 1~2부 + 인포그래픽 카드를 자동 작성합니다.",
+            "본문 분량과 도장 사진을 매칭해 약 40초 내외(자동화 기본 길이·편수 설정 반영) 1편 완결 또는 1·2부작 + 인포그래픽 카드를 자동 작성합니다.",
             size=11,
             color=ft.Colors.BLUE_GREY_600,
         )
@@ -1768,7 +1813,7 @@ def build_shorts_studio_tab(
                         allow_ai_illustration=bool(cb_ai_illust.value),
                         target_duration_sec=float(get_auto_shorts_target_duration() or 40),
                         speech_rate=float(speech_rate_dd.value or DEFAULT_SPEECH_RATE),
-                        max_parts=get_blog_shorts_max_parts(),
+                        max_parts=int(dlg_parts_dd.value or get_blog_shorts_max_parts()),
                     )
                     sbs = list(res.get("storyboards") or [])
                     if not sbs:
@@ -1829,7 +1874,7 @@ def build_shorts_studio_tab(
                 content=ft.Column(
                     tight=True,
                     spacing=8,
-                    controls=[b_title, b_body, cb_ai_illust, cb_queue_draft, dlg_msg],
+                    controls=[b_title, b_body, dlg_parts_dd, cb_ai_illust, cb_queue_draft, dlg_msg],
                 ),
             ),
             actions=[
@@ -3398,6 +3443,20 @@ def build_shorts_studio_tab(
         on_change=_on_blog_auto_dur_change,
     )
     _blog_auto_dur_sync_targets.append(auto_dur_dd)
+
+    auto_blog_parts_dd = ft.Dropdown(
+        label="블로그 숏츠 편수",
+        width=195,
+        dense=True,
+        text_size=12,
+        value=str(get_blog_shorts_max_parts()),
+        options=[
+            ft.dropdown.Option("1", "⚡ 1편 완결 (추천)"),
+            ft.dropdown.Option("2", "📚 2부작 (1·2부 분할)"),
+        ],
+        on_change=_on_blog_max_parts_change,
+    )
+    _blog_max_parts_sync_targets.append(auto_blog_parts_dd)
 
     auto_speech_rate_dd = ft.Dropdown(
         label="성우 말속도 (기본 1.3배)",
@@ -5497,7 +5556,7 @@ def build_shorts_studio_tab(
                         ft.Row(
                             spacing=10,
                             wrap=True,
-                            controls=[theme_dropdown, pace_dropdown, blog_auto_dur_dd, voice_dropdown, speech_rate_dd, series_field, ep_badge_text],
+                            controls=[theme_dropdown, pace_dropdown, blog_auto_dur_dd, blog_parts_dd, voice_dropdown, speech_rate_dd, series_field, ep_badge_text],
                         ),
                         ft.Row(
                             spacing=8,
@@ -5890,6 +5949,7 @@ def build_shorts_studio_tab(
                             controls=[
                                 ft.Text("📝 블로그 자동 숏츠", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.INDIGO_900),
                                 auto_dur_dd,
+                                auto_blog_parts_dd,
                                 auto_speech_rate_dd,
                                 ft.Text("(도장 AI 숏츠 탭과 연동 · 25~30초 설정 시 AI가 핵심만 함축)", size=11, color=ft.Colors.BLUE_GREY_600),
                             ],

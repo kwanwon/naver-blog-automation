@@ -274,6 +274,7 @@ def build_storyboard(
                 full_bleed=True,
                 transition_sfx=True,
                 bgm_ducking=True,
+                append_subscribe_cta=True,
                 target_duration_sec=round(eff_target_dur, 1) if eff_target_dur > 0.0 else 0.0,
                 speech_speed=eff_speed_preset,
                 speech_rate=eff_speech_rate,
@@ -423,6 +424,69 @@ def _cta_to_spoken_teaser(cta: str, next_ep: int, target_sec: float = 40.0) -> s
     return re.sub(r"\s+", " ", spoken).strip()
 
 
+_DANGLING_END_QUESTION_RE = re.compile(
+    r"(?:언제\s*느끼시나요|어떻게\s*느끼시나요|어떤\s*순간에\s*느끼셨나요|느끼셨나요|"
+    r"보셨나요|무엇이었나요|무엇인가요|어떠신가요|어떨까요|궁금하신가요|"
+    r"알고\s*계신가요|체크해\s*보셨나요)\s*\??$"
+)
+_CLOSING_PREDICATE_RE = re.compile(
+    r"(?:보세요|바랍니다|드립니다|두세요|주세요|챙기세요|기억하세요|"
+    r"정리했습니다|알려드립니다|살펴봅니다|확인합니다|부탁드려요)[.!]?$"
+)
+
+
+def build_subscribe_cta_narration(storyboard: ShortsStoryboard) -> str:
+    """Return a warm, natural, value-driven subscribe/like closing line appended after the main script."""
+    ep_num = int(getattr(storyboard, "episode_number", 0) or 0)
+    total_eps = int(getattr(storyboard, "total_episodes", 0) or 0)
+    has_next_part = total_eps > 1 and 0 < ep_num < total_eps
+    next_ep = ep_num + 1
+    if has_next_part:
+        pool = (
+            f"{next_ep}부 영상과 앞으로 올라올 유익한 운동·건강 정보를 계속 받아보시려면, 구독과 좋아요 꼭 눌러주세요.",
+            f"다음 {next_ep}부와 실생활에 도움 되는 운동·성장 정보를 계속 받아보시려면, 구독과 좋아요 눌러주세요.",
+            f"{next_ep}부 내용부터 유익한 건강·운동 정보까지 놓치지 않고 계속 받아보시려면, 구독과 좋아요 꼭 눌러주세요.",
+        )
+    else:
+        pool = (
+            "앞으로도 유익한 운동과 건강 정보를 계속 받아보시려면, 구독과 좋아요 꼭 눌러주세요.",
+            "다음에 올라올 유익한 운동·건강 정보도 놓치지 않으시려면, 구독과 좋아요 꼭 눌러주세요.",
+            "실생활에 도움 되는 성장과 건강 정보, 계속 받아보시려면 구독과 좋아요 눌러주세요.",
+        )
+    seed_src = f"{getattr(storyboard, 'title', '')}:{getattr(storyboard, 'series_name', '')}:{ep_num}"
+    seed = sum(ord(ch) for ch in seed_src)
+    return pool[seed % len(pool)]
+
+
+def polish_final_scene_narration(last_narration: str, ending_cta: str = "") -> str:
+    """Ensure the closing narration ends with a complete declarative takeaway instead of a dangling/chopped stub."""
+    text = re.sub(r"\s+", " ", str(last_narration or "")).strip()
+    if not text:
+        return ""
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    if len(sents) >= 2:
+        tail = sents[-1]
+        if tail.endswith("?"):
+            tail_toks = set(re.findall(r"[가-힣]{2,}", tail))
+            cta_toks = set(re.findall(r"[가-힣]{2,}", str(ending_cta or "")))
+            overlap = 0.0
+            if tail_toks and cta_toks:
+                overlap = len(tail_toks & cta_toks) / float(min(len(tail_toks), len(cta_toks)))
+            if overlap >= 0.55 or _DANGLING_END_QUESTION_RE.search(tail):
+                sents[-1] = "오늘 핵심 기준을 기억하고 아이 속도에 맞춰 차근차근 실천해 보세요."
+                return " ".join(sents)
+        return text
+
+    # Single-sentence ending guards (dangling question or chopped short stub)
+    if text.endswith("?") and _DANGLING_END_QUESTION_RE.search(text):
+        return f"{text} 오늘 핵심을 기억하고 꾸준히 실천해 보세요."
+    compact_len = len(re.sub(r"\s+", "", text))
+    if compact_len < 24 and not _CLOSING_PREDICATE_RE.search(text):
+        lead = text if text.endswith((".", "!", "?")) else f"{text}."
+        return f"{lead} 오늘 핵심을 기억하고 꾸준히 실천해 보세요."
+    return text if text.endswith((".", "!", "?")) else f"{text}."
+
+
 def ensure_ending_continuity(
     narration: str,
     storyboard: ShortsStoryboard,
@@ -433,22 +497,25 @@ def ensure_ending_continuity(
     cleaned = re.sub(r"\s+", " ", str(narration or "").replace("*", "")).strip()
     ep_num = int(getattr(storyboard, "episode_number", 0) or 0)
     total_eps = int(getattr(storyboard, "total_episodes", 0) or 0)
+    theme_key = str(getattr(storyboard, "theme", "") or "").strip().lower()
 
     if not (total_eps > 1 and 0 < ep_num < total_eps):
         if cleaned and not cleaned.endswith((".", "!", "?")):
             cleaned += "."
+        if cleaned and theme_key not in ("news", "reel"):
+            cleaned = polish_final_scene_narration(cleaned, str(getattr(storyboard, "ending_cta", "") or ""))
         return cleaned
 
     next_ep = ep_num + 1
     bridge_re = rf"(?:{next_ep}\s*(?:부|편|화)|다음\s*(?:편|영상|부)|이어지는\s*(?:편|영상|{next_ep}\s*(?:부|편)))"
-    if cleaned and re.search(bridge_re, cleaned):
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()] if cleaned else []
+    if sents and re.search(bridge_re, sents[-1]):
         return cleaned if cleaned.endswith((".", "!", "?")) else f"{cleaned}."
 
     teaser = _cta_to_spoken_teaser(str(getattr(storyboard, "ending_cta", "") or ""), next_ep, target_sec=target_sec)
     if not cleaned:
         return teaser
 
-    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
     if len(sents) >= 2 and sents[0].endswith("?"):
         return f"{sents[0]} {teaser}"
     if sents and len(sents[0]) + 1 + len(teaser) <= max(54, int(max_chars)):
@@ -456,6 +523,8 @@ def ensure_ending_continuity(
         return f"{lead} {teaser}"
     if sents and sents[0].endswith("?"):
         return f"{sents[0]} {teaser}"
+    if sents and re.search(bridge_re, cleaned):
+        return f"{cleaned if cleaned.endswith(('.', '!', '?')) else cleaned + '.'} {teaser}"
     return teaser
 
 
@@ -638,22 +707,30 @@ def _ai_compress_scenes(
     prompt_per = max(20, int(round(per_scene_budget * 0.94)))
     hard_per = max(prompt_per + 6, int(round(per_scene_budget * 1.15)))
 
+    is_news_theme = str(getattr(storyboard, "theme", "action") or "action").strip().lower() == "news"
     if is_mid_series:
         series_rule_block = (
             f"[시리즈 및 마지막 장면 필수 규칙 — 절대 생략 금지]\n"
             f"- 이 영상은 총 {total_eps}부작({series_name or '시리즈'}) 중 **{ep_num}/{total_eps}부**입니다.\n"
             f"- 다음 편 예고(ending_cta): \"{ending_cta or f'{next_ep}부에서 핵심 실전 루틴 공개!'}\"\n"
-            f"- **마지막 장면(index {last_idx})의 narration은 반드시 다음 {next_ep}부로 자연스럽게 이어지는 예고로 마무리하세요!**\n"
+            f"- **마지막 장면(index {last_idx})은 길이가 짧더라도 절대 {next_ep}부 안내 문장을 빼거나 자르지 말고, 핵심 요약 + '이어지는 {next_ep}부에서 ~ 알려드립니다'로 완결하세요.**\n"
             f"  예: \"그럼 실제 호흡은 어떻게 잡아야 할까요? 이어지는 {next_ep}부에서 호흡법과 눈 피로 푸는 루틴까지 바로 알려드립니다.\"\n"
             f"- 절대 \"호흡법과 눈 피로 회복법입니다.\"처럼 다음 편 언급 없이 뚝 끊기게 끝내지 마세요!\n"
             f"- 단, \"~하는 {ep_num}부였습니다\", \"이상 {ep_num}부였습니다\" 같은 딱딱한 발표투는 금지합니다."
         )
-    else:
+    elif is_news_theme:
         ep_desc = f"총 {total_eps}부작 중 마지막 {ep_num}부" if total_eps > 1 else "단편 완결"
         series_rule_block = (
             f"[마지막 장면 마무리 규칙]\n"
             f"- 이 영상은 **{ep_desc}**입니다. 마무리 CTA: \"{ending_cta or '궁금한 점은 댓글로 남겨주세요!'}\"\n"
             f"- **마지막 장면(index {last_idx})은 전체 내용을 깔끔하게 정리하고 시청자 공감·댓글 유도(CTA)로 자연스럽게 완결하세요.** 명사형으로 뚝 끊기게 끝내지 마세요."
+        )
+    else:
+        ep_desc = f"총 {total_eps}부작 중 마지막 {ep_num}부" if total_eps > 1 else "단편 완결"
+        series_rule_block = (
+            f"[마지막 장면 마무리 규칙]\n"
+            f"- 이 영상은 **{ep_desc}**입니다. 마무리 CTA: \"{ending_cta or '오늘 핵심 포인트, 저장해 두세요!'}\"\n"
+            f"- **마지막 장면(index {last_idx})은 본문 핵심을 따뜻하게 정리하는 완결된 평서형 마무리('~실천해 보세요.' / '~기억해 두세요.')에만 집중하세요. 구독·좋아요 멘트는 렌더링 마지막에 별도 추가되므로 대본에 억지로 넣지 말고, 어색한 질문('~보셨나요?', '~무엇이었나요?')으로 뚝 끊기게 끝내지 마세요.**"
         )
 
     items_json = [
@@ -664,7 +741,6 @@ def _ai_compress_scenes(
         }
         for idx, sc in enumerate(ordered)
     ]
-    is_news_theme = str(getattr(storyboard, "theme", "action") or "action").strip().lower() == "news"
     tone_rule = (
         "2. **객관 보도 화법 유지 (뉴스 테마)**: 공영방송 탐사보도 아나운서·기자 화법으로 객관적이고 절제된 문체를 유지하세요. "
         "도장 관장님·학부모 인사말이나 과장된 추임새는 절대 넣지 말고, 사실과 근거 위주로 간결하게 압축하세요.\n"
@@ -830,6 +906,14 @@ def compress_storyboard_to_target_duration(
     if eff_sr > 0.0:
         storyboard.render.speech_rate = eff_sr
 
+    ep_num_cmp = int(getattr(storyboard, "episode_number", 0) or 0)
+    total_eps_cmp = int(getattr(storyboard, "total_episodes", 0) or 0)
+    is_mid_series_cmp = total_eps_cmp > 1 and 0 < ep_num_cmp < total_eps_cmp
+    bridge_re_cmp = (
+        rf"(?:{ep_num_cmp + 1}\s*(?:부|편|화)|다음\s*(?:편|영상|부)|이어지는\s*(?:편|영상|{ep_num_cmp + 1}\s*(?:부|편)))"
+        if is_mid_series_cmp
+        else ""
+    )
     img_cycle = 0
     prev_img_motion = ""
     for idx, sc in enumerate(ordered):
@@ -842,26 +926,49 @@ def compress_storyboard_to_target_duration(
             )
             new_cap = str(row.get("caption") or "").strip()
             if new_nar:
-                cap_mult = 1.48 if is_last else 1.38
+                cap_mult = 1.65 if is_last else 1.38
+                hard_mult = 1.95 if is_last else 1.75
                 ns_len = len(re.sub(r"\s+", "", new_nar))
                 if ns_len > int(non_space_per_scene * cap_mult):
                     ai_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", new_nar) if s.strip()]
                     if len(ai_sents) >= 2:
-                        kept_sents = ""
-                        for s_item in ai_sents:
-                            cand_s = f"{kept_sents} {s_item}".strip() if kept_sents else s_item
-                            if len(re.sub(r"\s+", "", cand_s)) <= int(non_space_per_scene * cap_mult):
-                                kept_sents = cand_s
+                        if is_last:
+                            pair_cand = f"{ai_sents[0]} {ai_sents[-1]}".strip()
+                            if len(re.sub(r"\s+", "", pair_cand)) <= int(non_space_per_scene * hard_mult):
+                                new_nar = pair_cand
+                            elif is_mid_series_cmp and bridge_re_cmp:
+                                bridge_sents = [s for s in ai_sents if re.search(bridge_re_cmp, s)]
+                                if bridge_sents:
+                                    b_last = bridge_sents[-1]
+                                    lead_b = f"{ai_sents[0]} {b_last}".strip() if ai_sents[0] != b_last else b_last
+                                    if len(re.sub(r"\s+", "", lead_b)) <= int(non_space_per_scene * hard_mult):
+                                        new_nar = lead_b
+                                    else:
+                                        new_nar = b_last
+                                else:
+                                    new_nar = ai_sents[-1]
+                            elif _DANGLING_END_QUESTION_RE.search(ai_sents[-1]):
+                                new_nar = ai_sents[0]
                             else:
-                                break
-                        new_nar = kept_sents or ai_sents[0]
-                    if len(re.sub(r"\s+", "", new_nar)) > int(non_space_per_scene * 1.75):
-                        new_nar = _offline_tighten_text(new_nar, int(with_space_per_scene * (1.35 if is_last else 1.25)))
+                                new_nar = ai_sents[-1]
+                        else:
+                            kept_sents = ""
+                            for s_item in ai_sents:
+                                cand_s = f"{kept_sents} {s_item}".strip() if kept_sents else s_item
+                                if len(re.sub(r"\s+", "", cand_s)) <= int(non_space_per_scene * cap_mult):
+                                    kept_sents = cand_s
+                                else:
+                                    break
+                            new_nar = kept_sents or ai_sents[0]
+                    if len(re.sub(r"\s+", "", new_nar)) > int(non_space_per_scene * hard_mult):
+                        new_nar = _offline_tighten_text(new_nar, int(with_space_per_scene * (1.45 if is_last else 1.25)))
                 new_nar = new_nar.rstrip(" ,;:·")
                 sc.narration = new_nar if new_nar.endswith((".", "!", "?")) else f"{new_nar}."
             elif sc.narration:
                 cleaned_nar = clean_mismatched_duration_phrases(sc.narration, t_sec)
-                sc.narration = _offline_tighten_text(cleaned_nar, with_space_per_scene)
+                sc.narration = _offline_tighten_text(
+                    cleaned_nar, int(with_space_per_scene * (1.45 if is_last else 1.0))
+                )
             if new_cap:
                 sc.caption = _clean_short_caption(new_cap, max_chars=14)
             elif sc.caption:
@@ -869,7 +976,24 @@ def compress_storyboard_to_target_duration(
         else:
             if sc.narration:
                 cleaned_nar = clean_mismatched_duration_phrases(sc.narration, t_sec)
-                out_nar = _offline_tighten_text(cleaned_nar, with_space_per_scene)
+                target_budget = int(with_space_per_scene * (1.45 if is_last else 1.0))
+                if is_last:
+                    off_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned_nar) if s.strip()]
+                    if len(off_sents) >= 2 and len(cleaned_nar) > target_budget:
+                        pair_off = f"{off_sents[0]} {off_sents[-1]}".strip()
+                        if len(pair_off) <= int(target_budget * 1.15):
+                            out_nar = pair_off
+                        elif is_mid_series_cmp and bridge_re_cmp:
+                            b_off = [s for s in off_sents if re.search(bridge_re_cmp, s)]
+                            out_nar = b_off[-1] if b_off else _offline_tighten_text(off_sents[-1], target_budget)
+                        elif _DANGLING_END_QUESTION_RE.search(off_sents[-1]):
+                            out_nar = _offline_tighten_text(off_sents[0], target_budget)
+                        else:
+                            out_nar = _offline_tighten_text(off_sents[-1], target_budget)
+                    else:
+                        out_nar = _offline_tighten_text(cleaned_nar, target_budget)
+                else:
+                    out_nar = _offline_tighten_text(cleaned_nar, target_budget)
                 sc.narration = out_nar
             if sc.caption:
                 sc.caption = _clean_short_caption(sc.caption, max_chars=14)

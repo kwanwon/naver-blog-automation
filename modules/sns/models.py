@@ -343,6 +343,7 @@ class RenderConfig:
     color_grade: str = ""
     bgm_ducking: bool = False
     blur_referee_faces: bool = False
+    append_subscribe_cta: bool = False
 
     def __post_init__(self) -> None:
         self.width = max(360, _safe_int(self.width, 1080))
@@ -378,6 +379,7 @@ class RenderConfig:
         self.color_grade = cg if cg in VALID_COLOR_GRADES else ""
         self.bgm_ducking = bool(self.bgm_ducking)
         self.blur_referee_faces = bool(self.blur_referee_faces)
+        self.append_subscribe_cta = bool(self.append_subscribe_cta)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -409,6 +411,7 @@ class RenderConfig:
             color_grade=_safe_str(data.get("color_grade"), ""),
             bgm_ducking=bool(data.get("bgm_ducking", False)),
             blur_referee_faces=bool(data.get("blur_referee_faces", False)),
+            append_subscribe_cta=bool(data.get("append_subscribe_cta", False)),
         )
 
 

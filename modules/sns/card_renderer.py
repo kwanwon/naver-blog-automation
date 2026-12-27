@@ -1555,26 +1555,105 @@ def render_caption_overlay(
                         line_gap=18,
                     )
 
-    # 4. Comment-inducing CTA pill on the final scene (below subtitle card)
+    # 4. Comment-inducing CTA pill + subscribe/like badge on the final scene (below subtitle card)
     cta_clean = _clean_render_text(ending_cta).replace("*", "")
-    strip_y = min(1576, max(1552, cap_bottom_y + 18))
-    if is_last_scene and cta_clean:
-        cta_font = _fit_single_line_font(
-            draw, cta_clean, max_width=820, start_size=34, min_size=22, font_path=font_path
+    has_next_part = total_episodes > 1 and 0 < episode_number < total_episodes
+    next_ep_num = episode_number + 1
+    if is_last_scene and norm_theme not in ("news", "reel"):
+        if has_next_part and not re.search(rf"(?:{next_ep_num}\s*(?:부|편)|다음)", cta_clean):
+            cta_clean = (
+                f"이어지는 {next_ep_num}부에서 계속 확인하세요!"
+                if not cta_clean
+                else f"{next_ep_num}부 예고 · {cta_clean}"
+            )
+        strip_y = min(1564, max(1542, cap_bottom_y + 14))
+        cta_bottom = strip_y
+        if cta_clean:
+            cta_font = _fit_single_line_font(
+                draw, cta_clean, max_width=820, start_size=34, min_size=22, font_path=font_path
+            )
+            cta_bottom = _draw_pill_badge(
+                draw,
+                cta_clean,
+                cta_font,
+                center_x=safe_center_x,
+                y=strip_y,
+                bg_fill=(250, 204, 21, 242),
+                text_fill=(15, 23, 42, 255),
+                outline_fill=(255, 255, 255, 220),
+                pad_x=28,
+                pad_y=12,
+                radius=999,
+            )
+        sub_text = (
+            f"구독 · 좋아요 누르고 {next_ep_num}부와 유익한 정보 계속 받아보세요"
+            if has_next_part
+            else "구독 · 좋아요 누르고 유익한 운동·건강 정보 계속 받아보세요"
         )
-        _draw_pill_badge(
-            draw,
-            cta_clean,
-            cta_font,
-            center_x=safe_center_x,
-            y=strip_y,
-            bg_fill=(250, 204, 21, 242),
-            text_fill=(15, 23, 42, 255),
-            outline_fill=(255, 255, 255, 220),
-            pad_x=28,
-            pad_y=14,
-            radius=999,
+        sub_y = (cta_bottom + 10) if cta_clean else strip_y
+        if height >= 1600:
+            sub_y = min(height - 235, sub_y)
+        icon_w = 38
+        icon_h = 26
+        icon_gap = 12
+        pad_x = 24
+        pad_y = 11
+        max_pill_w = min(860, width - 120)
+        max_txt_w = max(120, max_pill_w - pad_x * 2 - icon_w - icon_gap)
+        sub_font = _fit_single_line_font(
+            draw, sub_text, max_width=max_txt_w, start_size=26, min_size=18, font_path=font_path
         )
+        sub_draw_txt = _ellipsize_to_width(draw, sub_text, sub_font, max_txt_w)
+        sbb = draw.textbbox((0, 0), sub_draw_txt, font=sub_font)
+        stw = sbb[2] - sbb[0]
+        sth = sbb[3] - sbb[1]
+        pw = min(max_pill_w, pad_x * 2 + icon_w + icon_gap + stw)
+        ph = max(sth, icon_h) + pad_y * 2
+        px0 = int(round(safe_center_x - pw / 2.0))
+        py0 = sub_y
+        draw.rounded_rectangle(
+            [(px0, py0), (px0 + pw, py0 + ph)],
+            radius=ph // 2,
+            fill=(15, 23, 42, 238),
+            outline=(239, 68, 68, 248),
+            width=2,
+        )
+        # Crisp red rounded YouTube play icon badge
+        ix0 = px0 + pad_x
+        iy0 = py0 + (ph - icon_h) // 2
+        draw.rounded_rectangle(
+            [(ix0, iy0), (ix0 + icon_w, iy0 + icon_h)],
+            radius=7,
+            fill=(220, 38, 38, 255),
+        )
+        tcx = ix0 + icon_w // 2
+        tcy = iy0 + icon_h // 2
+        draw.polygon(
+            [(tcx - 5, tcy - 7), (tcx - 5, tcy + 7), (tcx + 7, tcy)],
+            fill=(255, 255, 255, 255),
+        )
+        tx = ix0 + icon_w + icon_gap - sbb[0]
+        ty = py0 + (ph - sth) // 2 - sbb[1]
+        draw.text((tx, ty), sub_draw_txt, font=sub_font, fill=(255, 255, 255, 255))
+    else:
+        strip_y = min(1576, max(1552, cap_bottom_y + 18))
+        if is_last_scene and cta_clean:
+            cta_font = _fit_single_line_font(
+                draw, cta_clean, max_width=820, start_size=34, min_size=22, font_path=font_path
+            )
+            _draw_pill_badge(
+                draw,
+                cta_clean,
+                cta_font,
+                center_x=safe_center_x,
+                y=strip_y,
+                bg_fill=(250, 204, 21, 242),
+                text_fill=(15, 23, 42, 255),
+                outline_fill=(255, 255, 255, 220),
+                pad_x=28,
+                pad_y=14,
+                radius=999,
+            )
 
     # 4. Subtle source attribution for news theme
     if norm_theme == "news" and source_note:

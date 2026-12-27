@@ -799,12 +799,15 @@ def synthesize_storyboard_voices(
     storyboard: ShortsStoryboard,
     work_dir: str,
     allow_silent_fallback: bool = False,
+    extra_tail_scene: Optional[Any] = None,
 ) -> bool:
     """Generate per-scene TTS voiceovers with single-voice lock, Pass-2 recovery, and mute/half-mute protection."""
     if storyboard.voice_style == "none":
         return False
 
     ordered = storyboard.ordered_scenes()
+    if extra_tail_scene is not None:
+        ordered = [*ordered, extra_tail_scene]
     total_scenes = len(ordered)
     t_sec = float(getattr(storyboard.render, "transition_sec", 0.22) or 0.0)
     speech_speed = str(getattr(storyboard.render, "speech_speed", "normal") or "normal").strip().lower()

@@ -10255,8 +10255,17 @@ class TestShortsEngine(unittest.TestCase):
                 _walk_ui(ch)
         _walk_ui(_st_root)
         self.assertIn("25", _dds.get("블로그 자동 숏츠 길이", set()))
+        self.assertEqual(_dds.get("블로그 숏츠 편수", set()), {"1", "2"})
         self.assertIn("1.4", _dds.get("성우 말속도", set()))
         self.assertIn("1.5", _dds.get("성우 말속도", set()))
+
+        from modules.sns.two_track_automator import get_blog_shorts_max_parts, save_blog_shorts_max_parts
+        parts_cfg = os.path.join(self.tmp_dir, "blog_parts_settings.json")
+        self.assertEqual(get_blog_shorts_max_parts(settings_path=parts_cfg), 1)
+        self.assertEqual(save_blog_shorts_max_parts(2, settings_path=parts_cfg), 2)
+        self.assertEqual(get_blog_shorts_max_parts(settings_path=parts_cfg), 2)
+        self.assertEqual(save_blog_shorts_max_parts(1, settings_path=parts_cfg), 1)
+        self.assertEqual(get_blog_shorts_max_parts(settings_path=parts_cfg), 1)
 
         # 9) Final scene ending polish, build_storyboard full_bleed default & editor full_bleed_sw
         from modules.sns.blog_to_shorts import _polish_final_scene_ending
@@ -11251,6 +11260,228 @@ class TestShortsEngine(unittest.TestCase):
         self.assertEqual(c_fin.get("primary_strike_type"), "throw_score")
         self.assertLessEqual(float(c_fin["start_sec"]), 46.0)
         self.assertGreaterEqual(float(c_fin["end_sec"]), 49.8)
+
+    def test_ending_no_truncation_part2_bridge_subscribe_badge_and_hold(self) -> None:
+        import json as _json
+        import math
+        import struct
+        import wave
+        from unittest.mock import patch
+        from modules.sns.shorts_pipeline import (
+            compress_storyboard_to_target_duration,
+            polish_final_scene_narration,
+        )
+
+        img_p = _create_synthetic_image(os.path.join(self.tmp_dir, "end_img.jpg"), (540, 960), (35, 70, 120))
+
+        # 1) Polish handles dangling single-sentence questions & short chopped stubs
+        p_q = polish_final_scene_narration("대련 뒤 아이의 달라진 모습, 보셨나요?", "댓글로 남겨주세요")
+        self.assertFalse(p_q.endswith("?"))
+        self.assertIn("실천해 보세요", p_q)
+        p_stub = polish_final_scene_narration("회복 속도와 운동은 사람마다 달라요.", "저장해 두세요")
+        self.assertIn("실천해 보세요", p_stub)
+        self.assertGreaterEqual(len(p_stub), 30)
+
+        # 2) 25s AI compression preserves closing sentence on standalone/2부 (never drops to 16-char stub)
+        sb_25 = ShortsStoryboard(
+            title="재활운동 가이드 #Shorts",
+            theme="kids",
+            voice_style="gemini_story",
+            episode_number=0,
+            total_episodes=0,
+            ending_cta="회복 신호, 저장해 두세요!",
+            scenes=[
+                SceneItem(
+                    media_path=img_p,
+                    media_type="image",
+                    duration=4.2,
+                    caption=f"컷 {i + 1}",
+                    narration="아픈 곳만 오래 쉬면 오히려 회복이 늦어질 수 있습니다.",
+                    order=i,
+                )
+                for i in range(6)
+            ],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(target_duration_sec=25.0, speech_rate=1.3),
+        )
+        fake_scenes = [
+            {
+                "index": i,
+                "caption": f"핵심 *컷 {i + 1}*",
+                "narration": (
+                    "회복 속도와 운동은 사람마다 달라요. 오늘 핵심을 기억하고 무리 없이 꾸준히 실천해 보세요. 도움이 되셨다면 구독과 좋아요 부탁드립니다."
+                    if i == 5
+                    else f"장면 {i + 1}에서는 몸의 신호에 맞춰 강도를 조절합니다."
+                ),
+            }
+            for i in range(6)
+        ]
+        with (
+            patch("modules.sns.shorts_pipeline._resolve_api_keys", return_value=("", "oai_test")),
+            patch(
+                "config.config.Config.call_openai_chat_rest",
+                return_value=_json.dumps({"scenes": fake_scenes}, ensure_ascii=False),
+            ),
+        ):
+            compress_storyboard_to_target_duration(sb_25, target_sec=25.0, speech_rate=1.3, use_ai=True)
+        last_n_25 = sb_25.scenes[-1].narration
+        self.assertTrue("구독" in last_n_25 or "실천해 보세요" in last_n_25)
+        self.assertGreaterEqual(len(last_n_25.replace(" ", "")), 20)
+        self.assertFalse(last_n_25.endswith("?"))
+
+        # 3) 25s compression on 1/2부 preserves explicit 2부 spoken bridge even when AI drops it
+        sb_p1 = ShortsStoryboard(
+            title="기초체력 1부 #Shorts",
+            theme="series",
+            voice_style="gemini_story",
+            series_name="기초체력",
+            episode_number=1,
+            total_episodes=2,
+            ending_cta="2부에서 강도와 회복을 살펴봅니다",
+            scenes=[SceneItem(media_path=img_p, media_type="image", duration=4.2, caption=f"컷{i}", narration="기초체력이 중요합니다.", order=i) for i in range(6)],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(target_duration_sec=25.0, speech_rate=1.3),
+        )
+        fake_p1_scenes = [
+            {
+                "index": i,
+                "caption": f"핵심 *컷 {i + 1}*",
+                "narration": "무리하지 말고 꾸준히 움직이세요." if i == 5 else f"장면 {i + 1} 핵심 설명입니다.",
+            }
+            for i in range(6)
+        ]
+        with (
+            patch("modules.sns.shorts_pipeline._resolve_api_keys", return_value=("", "oai_test")),
+            patch(
+                "config.config.Config.call_openai_chat_rest",
+                return_value=_json.dumps({"scenes": fake_p1_scenes}, ensure_ascii=False),
+            ),
+        ):
+            compress_storyboard_to_target_duration(sb_p1, target_sec=25.0, speech_rate=1.3, use_ai=True)
+        self.assertIn("2부", sb_p1.scenes[-1].narration)
+
+        # 4) Overlay renders subscribe/like sub-pill on kids/series ONLY (NOT on news/reel)
+        def _count_band_alpha(img_rgba, y0, y1):
+            crop = img_rgba.crop((150, y0, 930, y1))
+            alpha_vals = list(crop.getchannel("A").getdata())
+            return sum(1 for a in alpha_vals if a > 200)
+
+        ov_kids = render_caption_overlay(
+            width=1080, height=1920, caption="핵심 정리입니다.", hook_text="테스트 훅",
+            scene_index=5, total_scenes=6, theme="kids", ending_cta="저장해 두세요!",
+            is_last_scene=True, is_narration_sub=True, show_top_ticker=False, show_key_point_banner=False,
+        )
+        ov_series = render_caption_overlay(
+            width=1080, height=1920, caption="이어지는 2부에서 계속!", hook_text="테스트 훅",
+            scene_index=5, total_scenes=6, theme="series", episode_number=1, total_episodes=2,
+            ending_cta="2부에서 강도와 회복을 살펴봅니다", is_last_scene=True, is_narration_sub=True,
+            show_top_ticker=False, show_key_point_banner=False,
+        )
+        ov_news = render_caption_overlay(
+            width=1080, height=1920, caption="보도 요약", hook_text="속보",
+            scene_index=5, total_scenes=6, theme="news", ending_cta="어떻게 보시나요?", is_last_scene=True,
+        )
+        ov_reel = render_caption_overlay(
+            width=1080, height=1920, caption="하이라이트", hook_text="경기",
+            scene_index=5, total_scenes=6, theme="reel", ending_cta="멋진 경기!", is_last_scene=True,
+        )
+        self.assertGreater(_count_band_alpha(ov_kids, 1610, 1700), 15000)
+        self.assertGreater(_count_band_alpha(ov_series, 1610, 1700), 15000)
+        # news only has the thin bottom border of the single CTA pill (no sub-pill); reel has none
+        self.assertLess(_count_band_alpha(ov_news, 1610, 1700), 2000)
+        self.assertEqual(_count_band_alpha(ov_reel, 1610, 1700), 0)
+
+        # 5) Final scene audio hold >= 0.85s when outro is disabled for non-news/non-reel
+        def _mk_wav(path, dur_s):
+            sr = 24000
+            n = int(sr * dur_s)
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(struct.pack(f"<{n}h", *[int(8000 * math.sin(2 * math.pi * 440 * k / sr)) for k in range(n)]))
+            return path
+
+        v1 = _mk_wav(os.path.join(self.tmp_dir, "eh1.wav"), 1.6)
+        v2 = _mk_wav(os.path.join(self.tmp_dir, "eh2.wav"), 1.8)
+        sb_hold = ShortsStoryboard(
+            title="마무리 여백 테스트 #Shorts",
+            theme="kids",
+            voice_style="none",
+            scenes=[
+                SceneItem(media_path=img_p, media_type="image", duration=1.8, voice_path=v1, caption="컷1", narration="첫 장면입니다.", order=0),
+                SceneItem(media_path=img_p, media_type="image", duration=1.8, voice_path=v2, caption="컷2", narration="마무리 장면입니다.", order=1),
+            ],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(width=540, height=960, fps=24, transition_sec=0.22, target_duration_sec=25.0, full_bleed=True, show_top_ticker=False, show_key_point_banner=False),
+        )
+        out_hold = os.path.join(self.tmp_dir, "ending_hold_test.mp4")
+        ShortsMaker().render(sb_hold, out_hold)
+        tot_dur = float(_ffprobe_streams(out_hold)["format"]["duration"])
+        # Expected >= scene0 (1.6 + 0.05 + 0.38 = 2.03) + scene1 (1.8 + 0.34 + 0.85 = 2.99) - 0.22 = 4.80s
+        self.assertGreaterEqual(tot_dur, 4.68)
+
+        # 6) Post-script append_subscribe_cta flag defaults, value-driven copy & non-mutating render append
+        from modules.sns.blog_to_shorts import plan_blog_to_shorts
+        from modules.sns.shorts_pipeline import build_subscribe_cta_narration
+
+        sb_kids_def = build_storyboard(media_paths=[img_p], theme="kids", use_ai=False, use_vision=False, bgm_path="none")
+        sb_news_def = build_storyboard(media_paths=[img_p], theme="news", use_ai=False, use_vision=False, bgm_path="none")
+        sb_reel_def = build_storyboard(media_paths=[img_p], theme="reel", use_ai=False, use_vision=False, bgm_path="none")
+        self.assertTrue(sb_kids_def.render.append_subscribe_cta)
+        self.assertFalse(sb_news_def.render.append_subscribe_cta)
+        self.assertFalse(sb_reel_def.render.append_subscribe_cta)
+        blog_plan = plan_blog_to_shorts("기초체력 가이드", "꾸준한 운동과 충분한 휴식이 중요합니다.", media_paths=[img_p], use_ai=False)
+        self.assertTrue(blog_plan["storyboards"][0].render.append_subscribe_cta)
+
+        copy_p1 = build_subscribe_cta_narration(sb_p1)
+        copy_p2 = build_subscribe_cta_narration(ShortsStoryboard(title="기초체력 2부", episode_number=2, total_episodes=2))
+        self.assertIn("2부", copy_p1)
+        self.assertIn("구독과 좋아요", copy_p1)
+        self.assertTrue("계속 받아보시려면" in copy_p1 or "놓치지 않고" in copy_p1)
+        self.assertIn("구독과 좋아요", copy_p2)
+        self.assertNotIn("2부", copy_p2)
+        self.assertTrue("계속 받아보시려면" in copy_p2 or "놓치지 않으시려면" in copy_p2)
+
+        # Render with append_subscribe_cta=True synthesizes len(scenes)+1 voices without mutating sb.scenes
+        synth_calls: list[tuple[str, str]] = []
+
+        def _fake_sub_synth(text, out_mp3, voice_style="gemini_story", **kwargs):
+            synth_calls.append((text, voice_style))
+            _mk_wav(out_mp3, 1.4 if "구독" not in text else 1.8)
+            return out_mp3, (1.4 if "구독" not in text else 1.8)
+
+        sb_app = ShortsStoryboard(
+            title="테스트 시리즈 1부 #Shorts",
+            theme="series",
+            voice_style="gemini_story",
+            series_name="테스트 시리즈",
+            episode_number=1,
+            total_episodes=2,
+            ending_cta="2부에서 강도와 회복을 살펴봅니다",
+            scenes=[
+                SceneItem(media_path=img_p, media_type="image", duration=2.0, caption="컷1", narration="첫 번째 내용입니다.", order=0),
+                SceneItem(media_path=img_p, media_type="image", duration=2.0, caption="컷2", narration="이어지는 2부에서 계속 알려드립니다.", order=1),
+            ],
+            outro=OutroConfig(enabled=False),
+            render=RenderConfig(width=540, height=960, fps=24, transition_sec=0.22, target_duration_sec=25.0, full_bleed=True, show_top_ticker=False, show_key_point_banner=False, append_subscribe_cta=True),
+        )
+        out_app = os.path.join(self.tmp_dir, "append_sub_test.mp4")
+        with patch("modules.sns.tts_narrator.synthesize_text", side_effect=_fake_sub_synth):
+            ShortsMaker().render(sb_app, out_app)
+        self.assertEqual(len(sb_app.scenes), 2)
+        self.assertEqual(len(synth_calls), 3)
+        self.assertIn("구독", synth_calls[-1][0])
+        self.assertIn("2부", synth_calls[-1][0])
+        self.assertEqual(len({v for _, v in synth_calls}), 1)
+
+        # Skip duplicate closing clip when last scene already speaks 구독 & 좋아요
+        synth_calls.clear()
+        sb_dup = ShortsStoryboard.from_dict(sb_app.to_dict())
+        sb_dup.scenes[-1].narration = "도움이 되셨다면 구독과 좋아요 부탁드립니다."
+        with patch("modules.sns.tts_narrator.synthesize_text", side_effect=_fake_sub_synth):
+            ShortsMaker().render(sb_dup, os.path.join(self.tmp_dir, "append_sub_dup.mp4"))
+        self.assertEqual(len(synth_calls), 2)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from modules.sns.shorts_pipeline import (
     compress_storyboard_to_target_duration,
     ensure_ending_continuity,
     estimate_storyboard_duration,
+    polish_final_scene_narration,
     render_storyboard,
 )
 from modules.sns.sns_copywriter import _resolve_api_keys, _strip_json_fences, get_gemini_model
@@ -390,31 +391,9 @@ def _pick_varied_blog_ending_cta(
     return _trim_balanced_text(pool[seed % len(pool)], 30)
 
 
-_ABRUPT_END_QUESTION_RE = re.compile(
-    r"(?:언제\s*느끼시나요|어떻게\s*느끼시나요|무엇인가요|어떠신가요|어떨까요)\s*\??$"
-)
-
-
 def _polish_final_scene_ending(last_narration: str, ending_cta: str = "") -> str:
-    """Ensure the closing narration ends with a clean declarative takeaway instead of a dangling/duplicate question."""
-    text = re.sub(r"\s+", " ", str(last_narration or "")).strip()
-    if not text:
-        return ""
-    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
-    if len(sents) < 2:
-        return text
-    tail = sents[-1]
-    if not tail.endswith("?"):
-        return text
-    tail_toks = set(re.findall(r"[가-힣]{2,}", tail))
-    cta_toks = set(re.findall(r"[가-힣]{2,}", str(ending_cta or "")))
-    overlap = 0.0
-    if tail_toks and cta_toks:
-        overlap = len(tail_toks & cta_toks) / float(min(len(tail_toks), len(cta_toks)))
-    if overlap >= 0.55 or _ABRUPT_END_QUESTION_RE.search(tail):
-        sents[-1] = "오늘 핵심 기준을 기억하고 아이 속도에 맞춰 차근차근 실천해 보세요."
-        return " ".join(sents)
-    return text
+    """Ensure the closing narration ends with a clean declarative takeaway instead of a dangling/chopped stub."""
+    return polish_final_scene_narration(last_narration, ending_cta)
 
 
 def _call_gemini_blog_parts(
@@ -451,14 +430,14 @@ def _call_gemini_blog_parts(
   · 3컷(index 2 · ⭐비교표 인포카드): 단편·수동 자극 vs 종목·수련이 주는 복합 발달 자극 비교표(compare_table)로 핵심 차이를 명쾌하게 해설
   · 4컷(index 3): 해당 종목·수련이 어떤 메커니즘으로 아이 성장·두뇌를 돕는지 원리 중심 설명 (단순 체육관 동작 자랑 금지)
   · 5컷(index 4): 이 원리가 쌓일 때 실제 아이에게 나타나는 핵심 발달 변화 (반응·집중·자세·자신감 등)
-  · 6컷(index 5): 1부 핵심 공감을 담백하게 짚고, 반드시 '이어지는 2부에서는 ~ 더 깊이 풀어드릴게요' / '다음 2부에서 ~ 자세히 살펴봅니다'처럼 2부 **심화 주제**를 명시해 자연스럽게 넘어가기 (2부 언급 없이 뚝 끊기게 끝내기 금지, '1부였습니다' 같은 딱딱한 발표투 금지)
+  · 6컷(index 5): 1부 핵심을 1짧은 구절로 정리하고, 반드시 **공백 포함 26~42자 안팎**으로 `'이어지는 2부에서 ~ 자세히 알려드립니다.'`처럼 2부 **심화 주제 안내**를 절대 자르지 않고 완결하기 ('1부였습니다' 같은 딱딱한 발표투 금지. 구독·좋아요 안내 멘트는 영상 맨 끝에 별도로 자동 추가되므로 6컷 본문 대본 시간에 넣지 마세요.)
 - 2부 (1부의 심화 — 성장·발달 메커니즘 심층 해설 & 지도자의 관점):
   · 1컷(index 0): 1부 핵심 원리를 1문장으로 잇고, 한 단계 더 깊은 심화 질문으로 여는 오프닝 훅
   · 2컷(index 1): 1부에서 다 못 다룬 두뇌·지능·정서·신체 발달의 심층 연결고리(예: 즉각 판단→충동 조절→학습 집중력·회복탄력성 등)를 학부모가 무릎 탁 칠 수준으로 깊이 해설
   · 3컷(index 2 · ⭐핵심 기준 인포카드): 부모가 아이 성장·발달을 바라볼 때 꼭 알아둘 핵심 기준 3가지(key_points)를 화면에 띄우며 해설
   · 4컷(index 3): 흔히 놓치는 오해 vs 아이 성장을 연구하는 지도자가 현장에서 보는 진짜 발달 포인트 (단순 체력 소모와 진짜 발달 자극의 차이)
   · 5컷(index 4 · ⭐심화 비교 또는 성장 요약 카드): 단기 체력 소모 vs 장기 성장 발달 변화(compare_table) 또는 지도자가 강조하는 발달 3원칙(key_points) 시각화 — **억지 '집에서 1분 홈 루틴'(step_guide)이나 겉핥기 동작 따라하기 카드 금지!**
-  · 6컷(index 5): 1·2부를 관통하는 아이의 성장을 함께 고민하는 지도자의 진정성 있는 **완결된 평서형 요약 마무리(`~해 보세요.` / `~기억해 두세요.`)** — 대본 끝을 `~언제 느끼시나요?` 같은 질문으로 뚝 끊거나 `ending_cta`와 똑같이 중복하지 말고, 질문·저장은 하단 `ending_cta`에만 짧게 배치하세요 (상업 광고·전화번호·가짜 꿀팁 유도 절대 금지)"""
+  · 6컷(index 5): 1·2부를 관통하는 아이의 성장을 함께 고민하는 지도자의 **완결된 평서형 요약 마무리(`~해 보세요.` / `~기억해 두세요.`, 공백 포함 26~44자 안팎)** — 구독·좋아요 안내 멘트는 영상 맨 끝에 별도로 자동 추가되므로 6컷 본문 대본 시간에 넣지 말고, 질문형(`~보셨나요?`, `~무엇이었나요?`, `~느끼시나요?`)으로 뚝 끊거나 `ending_cta`와 중복하지 마세요 (상업 광고·전화번호·가짜 꿀팁 유도 절대 금지)"""
     elif n_parts == 1:
         structure_guide = f"""[1편 완결 약 {t_int}초 구성 ({scenes_per_part}장면 · {lo_sec}~{hi_sec}초)]
 - 1컷(index 0): 학부모가 바로 멈춰 설 아이 성장·발달 핵심 질문/통찰 훅
@@ -466,7 +445,7 @@ def _call_gemini_blog_parts(
 - 3컷(index 2 · ⭐비교/요약 카드): 핵심 비교표(compare_table) 또는 핵심 포인트(key_points) 카드와 함께 해설
 - 4컷(index 3): 해당 종목·수련이 아이 성장과 일상에 주는 실질적 발달 변화
 - 5컷(index 4 · ⭐핵심 관점 카드): 부모가 알아둘 아이 성장·발달 핵심 관점 3가지(key_points) — 억지 '집에서 1분 루틴' 금지
-- 6컷(index 5): 지도자의 진정성 있는 **완결된 평서형 핵심 요약 마무리(`~해 보세요.` / `~기억해 두세요.`)** — 대본 끝을 어색한 질문으로 뚝 끊지 말고, 짧은 저장/질문 유도는 하단 `ending_cta`에만 따로 넣으세요"""
+- 6컷(index 5): 지도자의 진정성 있는 **완결된 평서형 핵심 요약 마무리(`~해 보세요.` / `~기억해 두세요.`, 공백 포함 26~44자 안팎)** — 구독·좋아요 안내 멘트는 영상 맨 끝에 별도로 자동 추가되므로 6컷 본문 대본 시간에 넣지 말고, 질문형(`~보셨나요?`, `~무엇이었나요?`, `~느끼시나요?`)으로 뚝 끊지 마세요"""
     else:
         structure_guide = f"""[{n_parts}부작 심층 시리즈 구성 (각 {scenes_per_part}장면 · {lo_sec}~{hi_sec}초)]
 - 블로그 제목의 핵심 주제를 1부(아이 성장·발달의 중요성과 핵심 원리) → 중간 부(종목·수련이 두뇌·신체 발달에 주는 심층 효과) → 마지막 부(일상·학습·정서 변화와 부모·지도자의 성장 관점) 순서로 군더더기 없이 분배하세요.
@@ -1173,6 +1152,7 @@ def plan_blog_to_shorts(
                 full_bleed=True,
                 transition_sfx=True,
                 bgm_ducking=True,
+                append_subscribe_cta=True,
                 target_duration_sec=round(eff_target, 1),
                 speech_speed=eff_speed_preset,
                 speech_rate=eff_speech_rate,
@@ -1197,7 +1177,13 @@ def plan_blog_to_shorts(
                 target_sec=eff_target,
             )
         elif sb.scenes and n_parts == 1:
-            sb.scenes[-1].narration = re.sub(r"이어지는\s*2부에서[^.!?]*[.!?]?", "", sb.scenes[-1].narration).strip() or sb.scenes[-1].narration
+            cleaned_single_end = (
+                re.sub(r"이어지는\s*2부에서[^.!?]*[.!?]?", "", sb.scenes[-1].narration).strip()
+                or sb.scenes[-1].narration
+            )
+            sb.scenes[-1].narration = _polish_final_scene_ending(cleaned_single_end, sb.ending_cta)
+        elif sb.scenes and part_num == n_parts:
+            sb.scenes[-1].narration = _polish_final_scene_ending(sb.scenes[-1].narration, sb.ending_cta)
         storyboards.append(sb)
 
     return {

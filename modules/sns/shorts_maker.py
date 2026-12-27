@@ -458,6 +458,12 @@ class ShortsMaker:
                         if tight_pad
                         else compute_scene_voice_padding(idx, len(copied), cfg.transition_sec)
                     )
+                    if (
+                        idx == len(copied) - 1
+                        and not storyboard.outro.enabled
+                        and storyboard.theme not in ("news", "reel")
+                    ):
+                        tail_pad = round(max(tail_pad, 0.85), 3)
                     min_floor = max(min_floor, round(vdur + lead_pad + tail_pad, 2))
             if is_rev:
                 scene.duration = round(max(min_floor, min(scene.duration, scene.duration * ratio)), 2)
@@ -728,6 +734,7 @@ class ShortsMaker:
         work_dir: str,
         voice_lead_sec: float = 0.0,
         voice_tail_sec: float = 0.0,
+        is_subscribe_closing: bool = False,
     ) -> Tuple[List[str], List[Tuple[float, float]]]:
         """Render one transparent PNG overlay per timed subtitle segment in the scene."""
         cfg = storyboard.render
@@ -753,6 +760,10 @@ class ShortsMaker:
         overlay_paths: List[str] = []
         time_windows: List[Tuple[float, float]] = []
         last_seg = len(timeline) - 1
+        if is_subscribe_closing:
+            cta_start_seg = 0
+        else:
+            cta_start_seg = max(0, len(timeline) - 2) if storyboard.theme != "reel" else last_seg
         for seg_i, (t0, t1, cap_text, is_narr) in enumerate(timeline):
             overlay_img = render_caption_overlay(
                 width=cfg.width,
@@ -767,7 +778,7 @@ class ShortsMaker:
                 episode_number=storyboard.episode_number,
                 ending_cta=storyboard.ending_cta,
                 source_note=storyboard.source_note,
-                is_last_scene=(idx == total_scenes - 1 and seg_i == last_seg),
+                is_last_scene=(idx == total_scenes - 1 and seg_i >= cta_start_seg),
                 is_text_card=is_text_card,
                 total_episodes=storyboard.total_episodes,
                 show_progress_bar=cfg.show_progress_bar,
@@ -1066,6 +1077,7 @@ class ShortsMaker:
         storyboard: ShortsStoryboard,
         work_dir: str,
         out_path: str,
+        is_subscribe_closing: bool = False,
     ) -> bool:
         cfg = storyboard.render
         dur = scene.duration
@@ -1082,6 +1094,12 @@ class ShortsMaker:
                 else compute_scene_voice_padding(idx, total_scenes, cfg.transition_sec)
             )
             min_tail = round(max(tail_pad, cfg.transition_sec + 0.16), 3)
+            if (
+                idx == total_scenes - 1
+                and not storyboard.outro.enabled
+                and storyboard.theme not in ("news", "reel")
+            ):
+                min_tail = round(max(min_tail, 0.85), 3)
             tail_pad = min_tail
             actual_voice_dur = probe_audio_duration(scene.voice_path)
             if actual_voice_dur > 0.2:
@@ -1176,6 +1194,7 @@ class ShortsMaker:
             work_dir,
             voice_lead_sec=lead_pad,
             voice_tail_sec=tail_pad,
+            is_subscribe_closing=is_subscribe_closing,
         )
         overlay_inputs, overlay_chain = self._build_overlay_input_and_filter(
             overlay_paths, time_windows, clip_dur, cfg.fps, work_dir, idx
@@ -1356,6 +1375,12 @@ class ShortsMaker:
                 else compute_scene_voice_padding(idx, total_scenes, cfg.transition_sec)
             )
             tail_pad = round(max(tail_pad, cfg.transition_sec + 0.16), 3)
+            if (
+                idx == total_scenes - 1
+                and not storyboard.outro.enabled
+                and storyboard.theme not in ("news", "reel")
+            ):
+                tail_pad = round(max(tail_pad, 0.85), 3)
             actual_voice_dur = probe_audio_duration(scene.voice_path)
             if actual_voice_dur > 0.2:
                 dur = max(dur, round(actual_voice_dur + lead_pad + tail_pad, 3))
@@ -2409,6 +2434,46 @@ class ShortsMaker:
         except Exception as ex:
             print(f"[Step 3] [ShortsMaker] 썸네일 저장 건너뜀: {ex}")
 
+    def _pick_subscribe_cta_backdrop(
+        self,
+        ordered_scenes: List[SceneItem],
+        work_dir: str,
+    ) -> Tuple[str, str]:
+        """Choose a clean non-card photo (or final video frame) as backdrop for the appended subscribe/like clip."""
+        last_sc = ordered_scenes[-1]
+        if last_sc.media_type == "image" and not is_visual_card_path(last_sc.media_path) and os.path.isfile(last_sc.media_path):
+            return last_sc.media_path, ("zoom_in" if last_sc.motion == "zoom_out" else "zoom_out")
+        for sc in reversed(ordered_scenes):
+            if sc.media_type == "image" and not is_visual_card_path(sc.media_path) and os.path.isfile(sc.media_path):
+                return sc.media_path, "zoom_out"
+        if last_sc.media_type == "video" and os.path.isfile(last_sc.media_path):
+            frame_png = os.path.join(work_dir, "sub_cta_bg.png")
+            try:
+                run_subprocess_safe(
+                    [
+                        self.ffmpeg,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-sseof",
+                        "-0.25",
+                        "-i",
+                        last_sc.media_path,
+                        "-frames:v",
+                        "1",
+                        frame_png,
+                    ],
+                    capture_output=True,
+                    text=False,
+                    timeout=10,
+                )
+                if os.path.isfile(frame_png) and os.path.getsize(frame_png) > 512:
+                    return frame_png, "zoom_out"
+            except Exception:
+                pass
+        return last_sc.media_path, "none"
+
     def render(
         self,
         storyboard: ShortsStoryboard,
@@ -2428,33 +2493,74 @@ class ShortsMaker:
         print(f"[Step 1] [ShortsMaker] 9:16 숏츠 렌더링 시작 (장면 {len(ordered_scenes)}개, 테마 {storyboard.theme}) (상태: 시도)")
 
         work_dir = tempfile.mkdtemp(prefix="lion_shorts_")
+        sub_scene: Optional[SceneItem] = None
         try:
+            last_narr_raw = str(ordered_scenes[-1].narration or "")
+            already_has_sub = ("구독" in last_narr_raw and "좋아요" in last_narr_raw)
+            should_append_sub = (
+                bool(getattr(storyboard.render, "append_subscribe_cta", False))
+                and storyboard.theme not in ("news", "reel")
+                and storyboard.voice_style != "none"
+                and not already_has_sub
+            )
+            if should_append_sub:
+                from modules.sns.shorts_pipeline import build_subscribe_cta_narration
+
+                bg_path, bg_motion = self._pick_subscribe_cta_backdrop(ordered_scenes, work_dir)
+                sub_scene = SceneItem(
+                    media_path=bg_path,
+                    media_type="image",
+                    duration=3.8,
+                    caption="구독 · 좋아요",
+                    narration=build_subscribe_cta_narration(storyboard),
+                    motion=bg_motion,
+                    keep_original_audio=False,
+                    order=len(ordered_scenes),
+                )
+
             has_any_voice_audio = False
             if storyboard.voice_style != "none":
                 self._emit_progress(on_progress, 1, len(ordered_scenes) + 2, "AI 성우 음성 생성 중...")
-                has_any_voice_audio = synthesize_storyboard_voices(storyboard, work_dir)
+                if sub_scene is not None:
+                    has_any_voice_audio = synthesize_storyboard_voices(
+                        storyboard, work_dir, extra_tail_scene=sub_scene
+                    )
+                else:
+                    has_any_voice_audio = synthesize_storyboard_voices(storyboard, work_dir)
 
+            # Normalize durations ONLY across the main content scenes so the appended CTA never steals content time
             norm_scenes, outro_dur = self._normalize_durations(ordered_scenes, storyboard)
-            total_steps = len(norm_scenes) + (1 if storyboard.outro.enabled else 0) + 1
+            has_appended_sub = bool(
+                sub_scene is not None and sub_scene.voice_path and os.path.isfile(sub_scene.voice_path)
+            )
+            render_scenes: List[SceneItem] = [*norm_scenes, sub_scene] if has_appended_sub else list(norm_scenes)
+            total_steps = len(render_scenes) + (1 if storyboard.outro.enabled else 0) + 1
             clip_paths: List[str] = []
 
-            for idx, scene in enumerate(norm_scenes):
+            for idx, scene in enumerate(render_scenes):
                 step_num = idx + 1
+                is_sub_closing = has_appended_sub and (idx == len(render_scenes) - 1)
                 self._emit_progress(
                     on_progress,
                     step_num,
                     total_steps,
-                    f"장면 {step_num}/{len(norm_scenes)} 렌더링 중...",
+                    "구독·좋아요 마무리 생성 중..." if is_sub_closing else f"장면 {step_num}/{len(norm_scenes)} 렌더링 중...",
                 )
                 clip_out = os.path.join(work_dir, f"clip_{idx:02d}.mp4")
                 if scene.media_type == "video":
                     used_audio = self._render_video_scene(
-                        scene, idx, len(norm_scenes), storyboard, work_dir, clip_out
+                        scene, idx, len(render_scenes), storyboard, work_dir, clip_out
                     )
                     has_any_voice_audio = has_any_voice_audio or used_audio
                 else:
                     used_tts = self._render_photo_scene(
-                        scene, idx, len(norm_scenes), storyboard, work_dir, clip_out
+                        scene,
+                        idx,
+                        len(render_scenes),
+                        storyboard,
+                        work_dir,
+                        clip_out,
+                        is_subscribe_closing=is_sub_closing,
                     )
                     has_any_voice_audio = has_any_voice_audio or used_tts
                 clip_paths.append(clip_out)

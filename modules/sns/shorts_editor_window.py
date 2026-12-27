@@ -1233,6 +1233,7 @@ def build_shorts_editor_view(
             sb.render.transition_sfx = fb_on
             if fb_on:
                 sb.render.bgm_ducking = True
+            sb.render.append_subscribe_cta = True
             sb.render.show_top_ticker = bool(ticker_sw.value)
             sb.render.top_ticker_text = (ticker_field.value or "").strip()
             try:
