@@ -1321,6 +1321,7 @@ class ShortsMaker:
         storyboard: ShortsStoryboard,
         work_dir: str,
         out_path: str,
+        is_subscribe_closing: bool = False,
     ) -> bool:
         cfg = storyboard.render
         info = probe_media(scene.media_path)
@@ -1439,6 +1440,7 @@ class ShortsMaker:
             work_dir,
             voice_lead_sec=lead_pad,
             voice_tail_sec=tail_pad,
+            is_subscribe_closing=is_subscribe_closing,
         )
         overlay_inputs, overlay_chain = self._build_overlay_input_and_filter(
             overlay_paths, time_windows, dur, cfg.fps, work_dir, idx
@@ -1531,7 +1533,19 @@ class ShortsMaker:
         imp_py = float(getattr(scene, "impact_point_y", 0.0) or 0.0)
 
         gif_pre = "format=rgba," if is_gif else ""
-        if is_portrait:
+        if is_subscribe_closing and src_w >= 120 and src_h >= 120 and (src_w / float(max(1, src_h))) > 0.85:
+            fg_w = int(round(cfg.width * 0.92)) & ~1
+            fg_h = int(round(cfg.height * 0.56)) & ~1
+            y_shift = int(round(cfg.height * 0.055))
+            base_v = (
+                f"[0:v]{gif_pre}split[bg_raw][fg_raw];"
+                f"[bg_raw]scale={cfg.width}:{cfg.height}:force_original_aspect_ratio=increase,"
+                f"crop={cfg.width}:{cfg.height},boxblur=28:4[bg2];"
+                f"[fg_raw]scale={fg_w}:{fg_h}:force_original_aspect_ratio=decrease:flags=lanczos[fg2];"
+                f"[bg2][fg2]overlay=(W-w)/2:(H-h)/2-{y_shift}{time_expr}{tpad_expr},"
+                f"fps={cfg.fps},setsar=1{grade_expr},format=rgba[bg]"
+            )
+        elif is_portrait:
             use_impact_punch_p = (not is_reverse) and impact_z0 >= 1.0 and v_zoom >= impact_z0 + 0.10
             if use_impact_punch_p:
                 eff_zp = max(1.0, min(2.20, v_zoom))
@@ -2506,17 +2520,40 @@ class ShortsMaker:
             if should_append_sub:
                 from modules.sns.shorts_pipeline import build_subscribe_cta_narration
 
-                bg_path, bg_motion = self._pick_subscribe_cta_backdrop(ordered_scenes, work_dir)
-                sub_scene = SceneItem(
-                    media_path=bg_path,
-                    media_type="image",
-                    duration=3.8,
-                    caption="구독 · 좋아요",
-                    narration=build_subscribe_cta_narration(storyboard),
-                    motion=bg_motion,
-                    keep_original_audio=False,
-                    order=len(ordered_scenes),
-                )
+                sub_vid = ""
+                try:
+                    from modules.sns.topic_matcher import pick_subscribe_closing_clip, record_used_media
+
+                    sub_vid = pick_subscribe_closing_clip()
+                    if sub_vid and os.path.isfile(sub_vid):
+                        record_used_media([sub_vid])
+                except Exception:
+                    sub_vid = ""
+
+                if sub_vid and os.path.isfile(sub_vid):
+                    sub_scene = SceneItem(
+                        media_path=sub_vid,
+                        media_type="video",
+                        start_sec=0.0,
+                        duration=3.8,
+                        caption="구독 · 좋아요",
+                        narration=build_subscribe_cta_narration(storyboard),
+                        motion="none",
+                        keep_original_audio=False,
+                        order=len(ordered_scenes),
+                    )
+                else:
+                    bg_path, bg_motion = self._pick_subscribe_cta_backdrop(ordered_scenes, work_dir)
+                    sub_scene = SceneItem(
+                        media_path=bg_path,
+                        media_type="image",
+                        duration=3.8,
+                        caption="구독 · 좋아요",
+                        narration=build_subscribe_cta_narration(storyboard),
+                        motion=bg_motion,
+                        keep_original_audio=False,
+                        order=len(ordered_scenes),
+                    )
 
             has_any_voice_audio = False
             if storyboard.voice_style != "none":
@@ -2549,7 +2586,13 @@ class ShortsMaker:
                 clip_out = os.path.join(work_dir, f"clip_{idx:02d}.mp4")
                 if scene.media_type == "video":
                     used_audio = self._render_video_scene(
-                        scene, idx, len(render_scenes), storyboard, work_dir, clip_out
+                        scene,
+                        idx,
+                        len(render_scenes),
+                        storyboard,
+                        work_dir,
+                        clip_out,
+                        is_subscribe_closing=is_sub_closing,
                     )
                     has_any_voice_audio = has_any_voice_audio or used_audio
                 else:

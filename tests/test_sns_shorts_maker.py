@@ -11687,6 +11687,137 @@ class TestShortsEngine(unittest.TestCase):
             ShortsMaker().render(sb_dup, os.path.join(self.tmp_dir, "append_sub_dup.mp4"))
         self.assertEqual(len(synth_calls), 2)
 
+    def test_dojo_news_zero_cost_anchor_opening_and_baby_lion_subscribe_ending(self) -> None:
+        import math
+        import struct
+        import wave
+        from unittest.mock import patch
+        from modules.sns.media_utils import find_ffmpeg, run_subprocess_safe
+        from modules.sns.news_researcher import DOJO_NEWS_PRESET_QUERIES, plan_dojo_news_shorts
+        from modules.sns.shorts_editor_window import is_news_editor_item
+        from modules.sns.topic_matcher import (
+            pick_anchor_opening_clip,
+            pick_dojo_motion_clips,
+            pick_subscribe_closing_clip,
+            record_used_media,
+        )
+
+        # 1) 7:3 Yangyang + child growth preset queries exist
+        joined_q = " ".join(DOJO_NEWS_PRESET_QUERIES)
+        for must_kw in ("양양군 체육회", "양양초", "조산초", "키성장", "줄넘기", "자전거"):
+            self.assertIn(must_kw, joined_q)
+
+        # 2) Isolated motion clips folder with anchor, baby-lion (720x720 square), and general dojo clip
+        motion_dir = os.path.join(self.tmp_dir, "sns_motion_clips")
+        os.makedirs(motion_dir, exist_ok=True)
+        ffmpeg_bin = find_ffmpeg()
+
+        def _make_clip(name: str, size: str, color: str, dur_s: float = 3.6) -> str:
+            out_p = os.path.join(motion_dir, name)
+            run_subprocess_safe(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"testsrc=s={size}:r=24:d={dur_s:.2f}",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    out_p,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return out_p
+
+        anchor_p = _make_clip("도복 사자앵커.mp4", "540x720", "0x5588cc", 4.0)
+        baby1_p = _make_clip("아기사자하트.mp4", "720x720", "0xeeaa44", 3.6)
+        baby2_p = _make_clip("아기사자앞차기.mp4", "720x720", "0xdd7744", 3.6)
+        gen_p = _make_clip("라이온건물오르기.mp4", "540x720", "0x337744", 3.6)
+        hist_file = os.path.join(self.tmp_dir, "media_history.json")
+
+        with (
+            patch("modules.sns.topic_matcher.get_motion_clips_dir", return_value=motion_dir),
+            patch("modules.sns.topic_matcher._get_media_history_path", return_value=hist_file),
+        ):
+            self.assertEqual(os.path.basename(pick_anchor_opening_clip()), "도복 사자앵커.mp4")
+            b_first = pick_subscribe_closing_clip()
+            self.assertIn(os.path.basename(b_first), ("아기사자하트.mp4", "아기사자앞차기.mp4"))
+            record_used_media([b_first])
+            b_second = pick_subscribe_closing_clip()
+            self.assertNotEqual(b_first, b_second)
+            self.assertIn(os.path.basename(b_second), ("아기사자하트.mp4", "아기사자앞차기.mp4"))
+
+            # General dojo mid-cut picker prefers general clip over role-reserved anchor/baby-lion
+            picked_mid = pick_dojo_motion_clips(topic="양양 합기도 기초체력", max_clips=1, dedicated_only=True)
+            self.assertEqual(len(picked_mid), 1)
+            self.assertEqual(os.path.basename(picked_mid[0]), os.path.basename(gen_p))
+
+            # 3) plan_dojo_news_shorts(use_ai=False) makes ZERO LLM calls and sets anchor opening + 0-won cards
+            with (
+                patch("config.config.Config.call_gemini_rest", side_effect=AssertionError("Must not call Gemini")),
+                patch("config.config.Config.call_openai_chat_rest", side_effect=AssertionError("Must not call OpenAI")),
+            ):
+                sb_dojo = plan_dojo_news_shorts(
+                    memo="- [강원일보] 양양군 체육회 유소년 스포츠 교실 운영: 초등학생 기초체력과 바른 자세 프로그램 안내\n- 줄넘기와 합기도 안전 수칙 확인",
+                    series_name="라이온 성장 뉴스",
+                    voice_style="female_bright",
+                    bgm_path="none",
+                    use_ai=False,
+                    use_anchor_opening=True,
+                )
+            self.assertEqual(sb_dojo.theme, "kids")
+            self.assertEqual(sb_dojo.voice_style, "female_bright")
+            self.assertTrue(sb_dojo.render.append_subscribe_cta)
+            self.assertEqual(sb_dojo.scenes[0].media_type, "video")
+            self.assertEqual(os.path.basename(sb_dojo.scenes[0].media_path), os.path.basename(anchor_p))
+            self.assertGreaterEqual(sb_dojo.scenes[0].duration, 2.5)
+            self.assertLessEqual(sb_dojo.scenes[0].duration, 3.5)
+            self.assertFalse(is_news_editor_item({"source_type": "dojo_news"}, sb_dojo))
+            self.assertNotIn("구독", sb_dojo.scenes[-1].narration)
+            self.assertNotIn("좋아요", sb_dojo.scenes[-1].narration)
+            self.assertIn("양양라이온합기도", sb_dojo.hashtags)
+
+            # 4) Render verifies 720x720 baby-lion closing video attaches cleanly without error
+            def _mk_wav(path: str, dur_s: float) -> tuple[str, float]:
+                sr = 24000
+                n = int(sr * dur_s)
+                with wave.open(path, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(
+                        struct.pack(
+                            f"<{n}h",
+                            *[int(6000 * math.sin(2 * math.pi * 440 * k / sr)) for k in range(n)],
+                        )
+                    )
+                return path, dur_s
+
+            sb_dojo.render.width = 540
+            sb_dojo.render.height = 960
+            sb_dojo.render.fps = 24
+            sb_dojo.scenes = [sb_dojo.scenes[0], sb_dojo.scenes[-1]]
+            out_dojo = os.path.join(self.tmp_dir, "dojo_news_render_test.mp4")
+            with patch(
+                "modules.sns.tts_narrator.synthesize_text",
+                side_effect=lambda text, out_mp3, **kwargs: _mk_wav(out_mp3, 1.8),
+            ):
+                ShortsMaker().render(sb_dojo, out_dojo)
+            self.assertTrue(os.path.isfile(out_dojo))
+            tot_dur = float(_ffprobe_streams(out_dojo)["format"]["duration"])
+            self.assertGreater(tot_dur, 6.0)
+            self.assertTrue(os.path.isfile(baby1_p) and os.path.isfile(baby2_p))
+
 
 if __name__ == "__main__":
     unittest.main()

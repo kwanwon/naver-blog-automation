@@ -644,10 +644,16 @@ def pick_dojo_motion_clips(
         seen_paths.add(norm_p)
         if ext in MOTION_EXTS:
             kw_score += 2  # Slightly prefer crisp GIFs when equally relevant
+        eff_bonus = base_bonus
+        if dedicated_only and base_bonus == 12:
+            bn_role_low = _nfc(f"{folder_hint} {bn}").lower()
+            if any(rk in bn_role_low for rk in ("아기사자", "앵커", "anchor", "babylion", "baby_lion")):
+                if not any(rk in topic_blob for rk in ("아기사자", "앵커", "anchor", "babylion", "baby_lion")):
+                    eff_bonus = 4
         rec = usage_records.get(norm_p) or {}
         use_cnt = int(rec.get("count") or 0)
         last_ts = float(rec.get("last_used_ts") or 0.0)
-        candidates.append((-(base_bonus + kw_score), use_cnt, last_ts, bn, os.path.abspath(fpath)))
+        candidates.append((-(eff_bonus + kw_score), use_cnt, last_ts, bn, os.path.abspath(fpath)))
 
     # 1. Dedicated dojo GIF / motion clips folder (highest priority)
     motion_root = get_motion_clips_dir(create=False)
@@ -696,6 +702,74 @@ def pick_dojo_motion_clips(
         if len(picked) >= want:
             break
     return picked
+
+
+def _scan_role_motion_clips(
+    role_tokens: Tuple[str, ...],
+    exclude_paths: Optional[Sequence[str]] = None,
+    prefer_tokens: Tuple[str, ...] = (),
+) -> str:
+    """Pick the least-recently-used motion clip matching role_tokens inside sns_motion_clips/."""
+    motion_root = get_motion_clips_dir(create=False)
+    if not os.path.isdir(motion_root):
+        return ""
+    excluded_set = {_norm_media_path(p) for p in (exclude_paths or []) if p}
+    _, usage_records = _load_media_history_records()
+    motion_exts = VIDEO_EXTS | MOTION_EXTS
+    candidates: List[Tuple[int, int, float, str, str]] = []
+    seen_paths: Set[str] = set()
+    try:
+        for r, _ds, fs in os.walk(motion_root):
+            for fn in sorted(fs):
+                if fn.startswith("."):
+                    continue
+                fpath = os.path.join(r, fn)
+                if not os.path.isfile(fpath):
+                    continue
+                ext = os.path.splitext(fpath)[1].lower()
+                if ext not in motion_exts and not (ext == ".webp" and is_animated_media(fpath)):
+                    continue
+                norm_p = _norm_media_path(fpath)
+                if not norm_p or norm_p in seen_paths or norm_p in excluded_set:
+                    continue
+                try:
+                    if os.path.getsize(fpath) < 10_240:
+                        continue
+                except OSError:
+                    continue
+                bn = _nfc(os.path.basename(fpath))
+                low = bn.lower()
+                if not any(tok in low for tok in role_tokens):
+                    continue
+                seen_paths.add(norm_p)
+                rec = usage_records.get(norm_p) or {}
+                use_cnt = int(rec.get("count") or 0)
+                last_ts = float(rec.get("last_used_ts") or 0.0)
+                pref_rank = 0 if (prefer_tokens and any(pk in low for pk in prefer_tokens)) else 1
+                candidates.append((use_cnt, pref_rank, last_ts, bn, os.path.abspath(fpath)))
+    except OSError:
+        return ""
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return candidates[0][4]
+
+
+def pick_anchor_opening_clip(exclude_paths: Optional[Sequence[str]] = None) -> str:
+    """Select the next Lion Anchor opening clip from sns_motion_clips/ using fair LRU rotation."""
+    return _scan_role_motion_clips(
+        role_tokens=("앵커", "anchor"),
+        exclude_paths=exclude_paths,
+        prefer_tokens=("사자", "라이온", "lion"),
+    )
+
+
+def pick_subscribe_closing_clip(exclude_paths: Optional[Sequence[str]] = None) -> str:
+    """Select the next Baby Lion subscribe/like closing clip from sns_motion_clips/ using fair LRU rotation."""
+    return _scan_role_motion_clips(
+        role_tokens=("아기사자", "babylion", "baby_lion", "구독"),
+        exclude_paths=exclude_paths,
+    )
 
 
 def _get_series_state_path() -> str:

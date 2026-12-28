@@ -65,10 +65,12 @@ from modules.sns.models import (
     speech_rate_to_speed_preset,
 )
 from modules.sns.news_researcher import (
+    DOJO_NEWS_PRESET_QUERIES,
     PRESET_NEWS_QUERIES,
     anonymize_storyboard,
     load_case_folder,
     plan_case_storyline,
+    plan_dojo_news_shorts,
     search_hapkido_news,
 )
 from modules.sns.publish_scheduler import (
@@ -958,18 +960,41 @@ def build_shorts_studio_tab(
         state["media_paths"] = expand_media_inputs(list(state["media_paths"]) + [picked_dir])
         _refresh_media_summary()
 
-    # --- Dedicated News Workspace Controls (Sub-tab 3: Isolated from Dojang Studio) ---
+    # --- Dedicated News Workspace Controls (Sub-tab 3: Dojo Growth News 0-won default / Sports Fact TV isolated) ---
     news_default_voice = "gemini_news" if "gemini_news" in VOICE_PROFILES else default_voice
+    news_mode_dd = ft.Dropdown(
+        label="뉴스 모드 선택",
+        value="dojo_news",
+        width=360,
+        dense=True,
+        options=[
+            ft.dropdown.Option("dojo_news", "🦁 라이온 소식 · 성장 뉴스 (도장 채널 · 0원 추천)"),
+            ft.dropdown.Option("sports_fact", "📺 스포츠 팩트TV (별도 뉴스 채널)"),
+        ],
+        text_size=12,
+    )
+
+    def _is_dojo_news_mode() -> bool:
+        return str(news_mode_dd.value or "dojo_news").strip().lower() == "dojo_news"
+
+    dojo_news_anchor_cb = ft.Checkbox(
+        label="🦁 사자 앵커 3초 오프닝 자동 넣기 (0원 · sns_motion_clips/앵커)",
+        value=True,
+    )
+    dojo_news_use_ai_cb = ft.Checkbox(
+        label="🤖 AI 대본 다듬기 (편당 ~5원 · 끄면 완전 0원)",
+        value=False,
+    )
     news_series_field = ft.TextField(
         label="뉴스 시리즈 이름 (선택)",
-        hint_text="예: 합기도 뉴스, 대회 이슈 브리핑",
+        hint_text="예: 라이온 성장 뉴스, 양양 체육 소식",
         width=240,
         dense=True,
         text_size=12,
     )
     news_voice_dd = ft.Dropdown(
         label="뉴스 성우 목소리",
-        value=news_default_voice,
+        value="female_bright" if "female_bright" in VOICE_PROFILES else news_default_voice,
         width=280,
         dense=True,
         options=[ft.dropdown.Option(k, lbl) for k, lbl in _VOICE_OPTIONS],
@@ -1639,9 +1664,11 @@ def build_shorts_studio_tab(
 
     # --- Dialogs (News Search, Blog-to-Shorts, Meta Connect) ---
     def _open_news_search_dialog(_e=None) -> None:
+        is_dojo_m = _is_dojo_news_mode()
+        active_presets = DOJO_NEWS_PRESET_QUERIES if is_dojo_m else PRESET_NEWS_QUERIES
         news_query_field = ft.TextField(
             label="검색어",
-            value=PRESET_NEWS_QUERIES[0],
+            value=active_presets[0],
             expand=True,
             text_size=13,
         )
@@ -1703,24 +1730,31 @@ def build_shorts_studio_tab(
                 return
             summary_lines = [f"- [{it['source']}] {it['title']}: {it['summary']}" for it in picked]
             news_memo_field.value = "\n".join(summary_lines)[:1800]
-            anonymize_checkbox.value = True
-            if not (news_series_field.value or "").strip():
-                news_series_field.value = "합기도 뉴스"
+            if is_dojo_m:
+                if not (news_series_field.value or "").strip():
+                    news_series_field.value = "라이온 성장 뉴스"
+            else:
+                anonymize_checkbox.value = True
+                if not (news_series_field.value or "").strip():
+                    news_series_field.value = "합기도 뉴스"
             _close_dialog(dlg)
             _safe_update()
-            _notify(f"선택한 기사 {len(picked)}건을 뉴스 탭 메모에 반영했습니다!", ft.Colors.RED_700)
+            _notify(f"선택한 기사 {len(picked)}건을 뉴스 탭 메모에 반영했습니다!", ft.Colors.TEAL_700 if is_dojo_m else ft.Colors.RED_700)
 
         preset_row = ft.Row(
             wrap=True,
             spacing=6,
             controls=[
                 ft.OutlinedButton(text=pq, on_click=lambda _, q=pq: _do_search(q))
-                for pq in PRESET_NEWS_QUERIES
+                for pq in active_presets
             ],
         )
         dlg = ft.AlertDialog(
             modal=True,
-            title=ft.Text("📰 합기도 뉴스 자동 검색", weight=ft.FontWeight.BOLD),
+            title=ft.Text(
+                "🦁 양양 · 아이 성장 뉴스 자동 검색" if is_dojo_m else "📰 합기도 뉴스 자동 검색",
+                weight=ft.FontWeight.BOLD,
+            ),
             content=ft.Container(
                 width=680,
                 content=ft.Column(
@@ -1755,7 +1789,7 @@ def build_shorts_studio_tab(
             ],
         )
         _open_dialog(dlg)
-        _do_search(PRESET_NEWS_QUERIES[0])
+        _do_search(active_presets[0])
 
     def _open_blog_to_shorts_dialog(_e=None) -> None:
         from modules.sns.visual_cards import get_ai_illustration_budget_status, set_ai_illustration_enabled
@@ -2570,14 +2604,54 @@ def build_shorts_studio_tab(
             _notify("먼저 뉴스를 검색하거나 사건 자료/메모를 입력해주세요.", ft.Colors.ORANGE_700)
             return
 
+        is_dojo_m = _is_dojo_news_mode()
         news_progress_bar.visible = True
         news_progress_bar.value = None
-        news_status_text.value = "✨ 단편 뉴스 기획서 작성 중..."
-        news_status_text.color = ft.Colors.RED_800
+        news_status_text.value = (
+            "🦁 라이온 소식·성장 뉴스 0원 기획서 작성 중..."
+            if is_dojo_m
+            else "✨ 단편 뉴스 기획서 작성 중..."
+        )
+        news_status_text.color = ft.Colors.TEAL_800 if is_dojo_m else ft.Colors.RED_800
         _set_busy(True, "단편 뉴스 기획서 작성 중...")
 
         def _worker() -> None:
             try:
+                if is_dojo_m:
+                    sb = plan_dojo_news_shorts(
+                        memo=memo_val,
+                        media_paths=paths,
+                        series_name=(news_series_field.value or "").strip() or "라이온 성장 뉴스",
+                        voice_style=str(news_voice_dd.value or "female_bright"),
+                        speech_rate=float(news_speech_rate_dd.value or DEFAULT_SPEECH_RATE),
+                        bgm_path=str(news_bgm_dd.value or "auto"),
+                        use_ai=bool(dojo_news_use_ai_cb.value),
+                        use_anchor_opening=bool(dojo_news_anchor_cb.value),
+                    )
+                    state["news_series_storyboards"] = [sb]
+                    state["news_active_series_idx"] = 0
+                    state["news_storyboard"] = sb
+                    state["news_episode_outputs"] = {}
+                    n_ent = enqueue_shorts_draft(sb, source_type="dojo_news")
+                    n_did = str(n_ent.get("draft_id") or "")
+                    state["news_draft_ids"] = [n_did] if n_did else []
+                    for cid_n in state["news_draft_ids"]:
+                        state["seen_auto_popup_ids"].add(cid_n)
+                    mark_draft_popup_shown(state["news_draft_ids"])
+                    news_overview_text.value = f"🦁 라이온 성장 뉴스 기획 완료 ({len(sb.scenes)}컷 · {'AI 다듬기' if dojo_news_use_ai_cb.value else '0원 오프라인'})"
+                    _select_news_episode(0, skip_sync=True)
+                    _render_draft_queue()
+                    news_status_text.value = "✅ 라이온 성장 뉴스 기획 완료! [🎬 이 편 뉴스 영상 만들기] 또는 도장 에디터에서 확인하세요."
+                    news_status_text.color = ft.Colors.GREEN_800
+                    _notify("🦁 라이온 성장 뉴스 기획서 준비 완료!", ft.Colors.TEAL_700)
+                    if run_bg_tasks and n_did:
+                        launch_shorts_editor_window(
+                            draft_id=n_did,
+                            page=page,
+                            editor_mode="shorts",
+                        )
+                    return
+
                 sb = build_storyboard(
                     media_paths=paths,
                     memo=memo_val,
@@ -2695,6 +2769,7 @@ def build_shorts_studio_tab(
                                 clear_stale_mp4=False,
                                 rendered_bgm_path=str(nsb.bgm_path or ""),
                             )
+                            _render_draft_queue()
                             _render_news_draft_queue()
                     except Exception:
                         pass
@@ -2746,17 +2821,23 @@ def build_shorts_studio_tab(
             if (0 <= active_idx < len(news_dids) and news_dids[active_idx] in live_by_id)
             else next((ndid for ndid in news_dids if ndid in live_by_id), "")
         )
+        is_dojo_draft = (
+            (preferred_ndid in live_by_id and str(live_by_id[preferred_ndid].get("source_type") or "").strip().lower() == "dojo_news")
+            or (_is_dojo_news_mode() and nsb is not None and str(getattr(nsb, "theme", "") or "").lower() != "news")
+        )
+        eff_editor_mode = "shorts" if is_dojo_draft else "news"
         if preferred_ndid:
             if synced_any:
+                _render_draft_queue()
                 _render_news_draft_queue()
-            launch_shorts_editor_window(draft_id=preferred_ndid, page=page, editor_mode="news")
+            launch_shorts_editor_window(draft_id=preferred_ndid, page=page, editor_mode=eff_editor_mode)
             return
         if nsb is not None or nsbs:
             launch_shorts_editor_window(
                 storyboard=nsb,
                 series_storyboards=nsbs or None,
                 page=page,
-                editor_mode="news",
+                editor_mode=eff_editor_mode,
             )
             return
         news_pending = [
@@ -2772,7 +2853,7 @@ def build_shorts_studio_tab(
                 editor_mode="news",
             )
             return
-        launch_shorts_editor_window(page=page, editor_mode="news")
+        launch_shorts_editor_window(page=page, editor_mode=("shorts" if _is_dojo_news_mode() else "news"))
 
     def _on_news_copy_meta(_e=None) -> None:
         nsb = _sync_news_fields_to_sb()
@@ -2871,11 +2952,6 @@ def build_shorts_studio_tab(
         if not mp4_p or not os.path.isfile(mp4_p):
             _notify("먼저 뉴스 영상을 렌더링해주세요.", ft.Colors.ORANGE_700)
             return
-        if not state.get("news_yt_connected"):
-            _notify("먼저 [🔗 뉴스 전용 유튜브 연결]로 별도 채널을 연결해주세요.", ft.Colors.ORANGE_700)
-            return
-        if _guard_busy():
-            return
         nsb = _sync_news_fields_to_sb()
         cur_ndid = _current_news_draft_id()
         live_entry = (
@@ -2883,25 +2959,40 @@ def build_shorts_studio_tab(
             if cur_ndid
             else None
         )
+        is_dojo_upload = (
+            (live_entry is not None and str(live_entry.get("source_type") or "").strip().lower() == "dojo_news")
+            or (_is_dojo_news_mode() and (nsb is None or str(getattr(nsb, "theme", "") or "").lower() != "news"))
+        )
+        target_plat = "youtube" if is_dojo_upload else "youtube_news"
+        target_src = "dojo_news" if is_dojo_upload else "news"
+        target_lbl = "도장 유튜브(라이온체육관)" if is_dojo_upload else "뉴스 전용 유튜브"
+        if is_dojo_upload and not state.get("yt_connected"):
+            _notify("먼저 [설정 · 계정]에서 도장 유튜브 채널을 연결해주세요.", ft.Colors.ORANGE_700)
+            return
+        if (not is_dojo_upload) and not state.get("news_yt_connected"):
+            _notify("먼저 [🔗 뉴스 전용 유튜브 연결]로 별도 채널을 연결해주세요.", ft.Colors.ORANGE_700)
+            return
+        if _guard_busy():
+            return
         if live_entry is not None:
             live_st = str(live_entry.get("status") or "")
             if live_st == "published":
-                _notify("이미 스포츠 팩트TV에 업로드 완료된 회차입니다.", ft.Colors.ORANGE_700)
+                _notify(f"이미 {target_lbl}에 업로드 완료된 회차입니다.", ft.Colors.ORANGE_700)
                 return
             if live_st == "publishing":
                 _notify("이미 업로드가 진행 중인 뉴스 회차입니다.", ft.Colors.ORANGE_700)
                 return
-        title_txt = (nsb.title if nsb else os.path.splitext(os.path.basename(mp4_p))[0]) or "합기도 뉴스 #Shorts"
+        title_txt = (nsb.title if nsb else os.path.splitext(os.path.basename(mp4_p))[0]) or ("라이온 성장 뉴스 #Shorts" if is_dojo_upload else "합기도 뉴스 #Shorts")
         desc_txt = nsb.description if nsb else ""
-        tags_list = list(nsb.hashtags) if nsb else ["합기도", "뉴스", "Shorts"]
+        tags_list = list(nsb.hashtags) if nsb else (["양양라이온합기도", "아이성장", "Shorts"] if is_dojo_upload else ["합기도", "뉴스", "Shorts"])
         thumb_p = str(state.get("news_thumb_jpg") or "")
         priv_val = str(news_yt_privacy_dd.value or "unlisted")
         use_draft_id = cur_ndid if live_entry is not None else ""
         news_progress_bar.visible = True
         news_progress_bar.value = None
-        news_status_text.value = "🚀 뉴스 전용 유튜브 채널에 업로드 중..."
-        news_status_text.color = ft.Colors.RED_800
-        _set_busy(True, "뉴스 전용 유튜브 업로드 중...")
+        news_status_text.value = f"🚀 {target_lbl} 채널에 업로드 중..."
+        news_status_text.color = ft.Colors.TEAL_800 if is_dojo_upload else ft.Colors.RED_800
+        _set_busy(True, f"{target_lbl} 업로드 중...")
 
         def _bg() -> None:
             try:
@@ -2917,39 +3008,42 @@ def build_shorts_studio_tab(
                         )
                     pub_res = approve_and_publish_draft(
                         use_draft_id,
-                        platforms=["youtube_news"],
+                        platforms=[target_plat],
                         youtube_privacy=priv_val,
                     )
                 else:
                     pub_res = publish_video_to_platforms(
                         video_path=mp4_p,
-                        platforms=["youtube_news"],
+                        platforms=[target_plat],
                         title=title_txt,
                         description=desc_txt,
                         hashtags=tags_list,
                         thumbnail_path=thumb_p,
                         youtube_privacy=priv_val,
-                        source_type="news",
+                        source_type=target_src,
                     )
-                yt_res = (pub_res.get("results") or {}).get("youtube_news") or {}
+                yt_res = (pub_res.get("results") or {}).get(target_plat) or {}
                 url = str(yt_res.get("url") or "")
                 if pub_res.get("succeeded"):
-                    news_status_text.value = f"✅ 뉴스 전용 유튜브 게시 완료! {url}"
+                    news_status_text.value = f"✅ {target_lbl} 게시 완료! {url}"
                     news_status_text.color = ft.Colors.GREEN_800
-                    _notify("📺 뉴스 전용 유튜브 업로드 완료!", ft.Colors.GREEN_700)
+                    _notify(f"📺 {target_lbl} 업로드 완료!", ft.Colors.GREEN_700)
                 else:
                     err_line = " / ".join(pub_res.get("failure_msgs") or ["업로드 실패"])
-                    news_status_text.value = f"❌ 뉴스 업로드 실패: {err_line}"
+                    news_status_text.value = f"❌ {target_lbl} 업로드 실패: {err_line}"
                     news_status_text.color = ft.Colors.RED_700
-                    _notify(f"뉴스 업로드 실패: {err_line}", ft.Colors.RED_700)
+                    _notify(f"{target_lbl} 업로드 실패: {err_line}", ft.Colors.RED_700)
                 _render_upload_history()
+                _render_draft_queue()
                 _render_news_draft_queue()
-                show_upload_result_dialog(page, f"[뉴스 채널] {title_txt}", pub_res=pub_res)
+                dlg_title = f"[라이온 성장 뉴스] {title_txt}" if is_dojo_upload else f"[뉴스 채널] {title_txt}"
+                show_upload_result_dialog(page, dlg_title, pub_res=pub_res)
             except Exception as ex:
-                news_status_text.value = f"❌ 뉴스 업로드 오류: {ex}"
+                news_status_text.value = f"❌ {target_lbl} 업로드 오류: {ex}"
                 news_status_text.color = ft.Colors.RED_700
-                _notify(f"뉴스 업로드 오류: {ex}", ft.Colors.RED_700)
-                show_upload_result_dialog(page, f"[뉴스 채널] {title_txt}", error_msg=str(ex))
+                _notify(f"{target_lbl} 업로드 오류: {ex}", ft.Colors.RED_700)
+                dlg_title = f"[라이온 성장 뉴스] {title_txt}" if is_dojo_upload else f"[뉴스 채널] {title_txt}"
+                show_upload_result_dialog(page, dlg_title, error_msg=str(ex))
             finally:
                 news_progress_bar.visible = False
                 _set_busy(False)
@@ -3631,6 +3725,7 @@ def build_shorts_studio_tab(
         plat_ko = {"youtube": "유튜브", "instagram": "인스타", "facebook": "페북"}
         src_ko = {
             "blog": "블로그 쇼츠",
+            "dojo_news": "라이온 성장 뉴스",
             "field_reel": "현장 릴스",
             "drive_reel": "드라이브 릴스",
             "band_daily": "밴드 쇼츠",
@@ -5620,98 +5715,223 @@ def build_shorts_studio_tab(
         ],
     )
 
-    # --- Panel 3: 📰 뉴스 · 제보 (별도 채널 전용 분리 공간) ---
+    # --- Panel 3: 🦁 라이온 소식·성장 뉴스 (도장 채널 · 0원 기본) / 📺 스포츠 팩트TV (별도 채널) ---
+    dojo_news_header_box = ft.Container(
+        visible=True,
+        padding=14,
+        border_radius=12,
+        bgcolor=ft.Colors.TEAL_50,
+        border=ft.border.all(1, ft.Colors.TEAL_200),
+        content=ft.Column(
+            spacing=6,
+            controls=[
+                ft.Text(
+                    "🦁 라이온 소식 · 성장 뉴스 모드 (도장 채널 연동 · 0원 기본)",
+                    size=14,
+                    weight=ft.FontWeight.BOLD,
+                    color=ft.Colors.TEAL_900,
+                ),
+                ft.Text(
+                    "• 7:3 전략: 전국 아이 성장·체력·안전 정보(70%) + 양양군 체육회·학교·라이온 소식(30%)을 도장 유튜브(라이온체육관)로 발행합니다.",
+                    size=12,
+                    color=ft.Colors.BLUE_GREY_900,
+                ),
+                ft.Text(
+                    "• 무료 성우(0원) + 사자 앵커 3초 오프닝(0원) + 아기사자 구독·좋아요 엔딩(0원) + 로컬 요약 카드(0원)로 추가 비용 없이 제작됩니다.",
+                    size=12,
+                    color=ft.Colors.BLUE_GREY_900,
+                ),
+            ],
+        ),
+    )
+    sports_fact_header_box = ft.Container(
+        visible=False,
+        padding=14,
+        border_radius=12,
+        bgcolor=ft.Colors.RED_50,
+        border=ft.border.all(1, ft.Colors.RED_200),
+        content=ft.Column(
+            spacing=6,
+            controls=[
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    wrap=True,
+                    spacing=8,
+                    controls=[
+                        ft.Text(
+                            "📺 뉴스 · 이슈 전용 공간 (도장 채널과 완전 분리 · 관리자 전용)",
+                            size=15,
+                            weight=ft.FontWeight.BOLD,
+                            color=ft.Colors.RED_900,
+                        ),
+                        ft.Row(
+                            spacing=6,
+                            wrap=True,
+                            controls=[
+                                ft.OutlinedButton(
+                                    text="📂 완성 영상 폴더",
+                                    icon=ft.Icons.FOLDER_OPEN,
+                                    height=32,
+                                    on_click=lambda _: _open_path_or_notify(_get_sns_outputs_dir(), "완성 영상 폴더"),
+                                ),
+                                ft.OutlinedButton(
+                                    text="🔑 비번 변경",
+                                    height=32,
+                                    on_click=_open_change_news_pw_dialog,
+                                ),
+                                ft.OutlinedButton(
+                                    text="🔒 다시 잠그기",
+                                    height=32,
+                                    on_click=_relock_news_tab,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                ft.Text(
+                    "• 도장 채널(라이온체육관)과 계정이 완전히 분리되어 있으며, 뉴스 영상은 절대 도장 자동 업로드 대기함에 섞이지 않습니다.",
+                    size=12,
+                    color=ft.Colors.BLUE_GREY_900,
+                ),
+                ft.Text(
+                    "• 아래에서 뉴스 전용 유튜브 채널을 별도 연결하면, 완성된 뉴스 영상을 뉴스 채널로만 수동 업로드할 수 있습니다. (실수로 도장 채널 선택 시 자동 차단)",
+                    size=12,
+                    color=ft.Colors.BLUE_GREY_900,
+                ),
+                ft.Divider(height=6, color=ft.Colors.RED_100),
+                ft.Row(
+                    spacing=8,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        news_yt_chip,
+                        ft.ElevatedButton(
+                            text="🔗 뉴스 전용 유튜브 연결",
+                            bgcolor=ft.Colors.RED_700,
+                            color=ft.Colors.WHITE,
+                            height=34,
+                            on_click=_on_connect_news_yt_click,
+                        ),
+                        ft.OutlinedButton(
+                            text="📂 다른 인증 JSON 선택",
+                            height=34,
+                            on_click=lambda _: _pick_files(
+                                lambda paths: _connect_news_youtube_with_secret(paths[0]) if paths else None,
+                                prompt="뉴스 전용 유튜브 client_secret.json 파일 선택",
+                                allowed_extensions=["json"],
+                                allow_multiple=False,
+                            ),
+                        ),
+                        ft.TextButton("🔌 연결 해제", on_click=_on_disconnect_news_yt_click),
+                    ],
+                ),
+            ],
+        ),
+    )
+    sports_fact_queue_card = _build_section_card(
+        "🗓️ 뉴스 전용 업로드 대기 · 예약함 (스포츠 팩트TV 전용)",
+        "도장 대기함과 완전히 분리되어 있으며, 스포츠 팩트TV 전용 딜레이 시간에 맞춰 순서대로 자동 발행됩니다.",
+        ft.Column(
+            spacing=8,
+            controls=[
+                ft.Row(
+                    spacing=8,
+                    wrap=True,
+                    controls=[
+                        ft.ElevatedButton(
+                            text="🗓️ 뉴스 대기 전부 순서 예약",
+                            icon=ft.Icons.SCHEDULE_SEND,
+                            bgcolor=ft.Colors.RED_700,
+                            color=ft.Colors.WHITE,
+                            on_click=_on_schedule_all_news_pending,
+                        ),
+                        ft.OutlinedButton(
+                            text="🔄 뉴스 대기함 새로고침",
+                            height=34,
+                            on_click=lambda _: (_render_news_draft_queue(), _notify("뉴스 대기함을 새로고침했습니다.")),
+                        ),
+                    ],
+                ),
+                news_draft_queue_col,
+            ],
+        ),
+    )
+    sports_fact_queue_card.visible = False
+    btn_news_search = ft.ElevatedButton(
+        text="🔍 양양·성장 뉴스 자동 검색",
+        icon=ft.Icons.NEWSPAPER,
+        bgcolor=ft.Colors.TEAL_700,
+        color=ft.Colors.WHITE,
+        on_click=_open_news_search_dialog,
+    )
+    dojo_news_opts_row = ft.Row(
+        spacing=12,
+        wrap=True,
+        controls=[dojo_news_anchor_cb, dojo_news_use_ai_cb],
+    )
+
+    def _apply_news_mode_visibility(_e=None) -> None:
+        is_dojo_m = _is_dojo_news_mode()
+        dojo_news_header_box.visible = is_dojo_m
+        sports_fact_header_box.visible = not is_dojo_m
+        sports_fact_queue_card.visible = not is_dojo_m
+        dojo_news_opts_row.visible = is_dojo_m
+        anonymize_checkbox.visible = not is_dojo_m
+        transcribe_audio_checkbox.visible = not is_dojo_m
+        btn_storyline_plan.visible = not is_dojo_m
+        btn_news_search.text = "🔍 양양·성장 뉴스 자동 검색" if is_dojo_m else "🔍 합기도 뉴스 자동 검색"
+        btn_news_search.bgcolor = ft.Colors.TEAL_700 if is_dojo_m else ft.Colors.RED_700
+        btn_news_single_plan.text = "✨ 0원 라이온 성장 뉴스 기획" if is_dojo_m else "✨ 단편 뉴스 기획서 만들기"
+        btn_news_render.text = "🎬 이 편 성장 뉴스 만들기" if is_dojo_m else "🎬 이 편 뉴스 영상 만들기 (로컬 저장 · 도장 업로드 안 함)"
+        btn_news_render.bgcolor = ft.Colors.TEAL_700 if is_dojo_m else ft.Colors.RED_700
+        btn_news_upload_yt.text = "🚀 도장 유튜브에 올리기" if is_dojo_m else "🚀 뉴스 전용 유튜브에 올리기"
+        btn_news_upload_yt.bgcolor = ft.Colors.TEAL_700 if is_dojo_m else ft.Colors.RED_700
+        if is_dojo_m and news_voice_dd.value == news_default_voice and "female_bright" in VOICE_PROFILES:
+            news_voice_dd.value = "female_bright"
+        elif (not is_dojo_m) and news_voice_dd.value == "female_bright":
+            news_voice_dd.value = news_default_voice
+        _safe_update()
+
+    news_mode_dd.on_change = _apply_news_mode_visibility
+    anonymize_checkbox.visible = False
+    transcribe_audio_checkbox.visible = False
+    btn_storyline_plan.visible = False
+    btn_news_single_plan.text = "✨ 0원 라이온 성장 뉴스 기획"
+    btn_news_render.text = "🎬 이 편 성장 뉴스 만들기"
+    btn_news_render.bgcolor = ft.Colors.TEAL_700
+    btn_news_upload_yt.text = "🚀 도장 유튜브에 올리기"
+    btn_news_upload_yt.bgcolor = ft.Colors.TEAL_700
+
     panel_news = ft.ListView(
         expand=True,
         spacing=12,
         padding=ft.padding.only(left=12, right=12, bottom=16),
         controls=[
             ft.Container(
-                padding=14,
-                border_radius=12,
-                bgcolor=ft.Colors.RED_50,
-                border=ft.border.all(1, ft.Colors.RED_200),
-                content=ft.Column(
-                    spacing=6,
+                padding=10,
+                border_radius=10,
+                bgcolor=ft.Colors.WHITE,
+                border=ft.border.all(1, ft.Colors.BLUE_GREY_100),
+                content=ft.Row(
+                    spacing=10,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
-                        ft.Row(
-                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                            wrap=True,
-                            spacing=8,
-                            controls=[
-                                ft.Text(
-                                    "📺 뉴스 · 이슈 전용 공간 (도장 채널과 완전 분리 · 관리자 전용)",
-                                    size=15,
-                                    weight=ft.FontWeight.BOLD,
-                                    color=ft.Colors.RED_900,
-                                ),
-                                ft.Row(
-                                    spacing=6,
-                                    wrap=True,
-                                    controls=[
-                                        ft.OutlinedButton(
-                                            text="📂 완성 영상 폴더",
-                                            icon=ft.Icons.FOLDER_OPEN,
-                                            height=32,
-                                            on_click=lambda _: _open_path_or_notify(_get_sns_outputs_dir(), "완성 영상 폴더"),
-                                        ),
-                                        ft.OutlinedButton(
-                                            text="🔑 비번 변경",
-                                            height=32,
-                                            on_click=_open_change_news_pw_dialog,
-                                        ),
-                                        ft.OutlinedButton(
-                                            text="🔒 다시 잠그기",
-                                            height=32,
-                                            on_click=_relock_news_tab,
-                                        ),
-                                    ],
-                                ),
-                            ],
-                        ),
-                        ft.Text(
-                            "• 도장 채널(라이온체육관)과 계정이 완전히 분리되어 있으며, 뉴스 영상은 절대 도장 자동 업로드 대기함에 섞이지 않습니다.",
-                            size=12,
-                            color=ft.Colors.BLUE_GREY_900,
-                        ),
-                        ft.Text(
-                            "• 아래에서 뉴스 전용 유튜브 채널을 별도 연결하면, 완성된 뉴스 영상을 뉴스 채널로만 수동 업로드할 수 있습니다. (실수로 도장 채널 선택 시 자동 차단)",
-                            size=12,
-                            color=ft.Colors.BLUE_GREY_900,
-                        ),
-                        ft.Divider(height=6, color=ft.Colors.RED_100),
-                        ft.Row(
-                            spacing=8,
-                            wrap=True,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                            controls=[
-                                news_yt_chip,
-                                ft.ElevatedButton(
-                                    text="🔗 뉴스 전용 유튜브 연결",
-                                    bgcolor=ft.Colors.RED_700,
-                                    color=ft.Colors.WHITE,
-                                    height=34,
-                                    on_click=_on_connect_news_yt_click,
-                                ),
-                                ft.OutlinedButton(
-                                    text="📂 다른 인증 JSON 선택",
-                                    height=34,
-                                    on_click=lambda _: _pick_files(
-                                        lambda paths: _connect_news_youtube_with_secret(paths[0]) if paths else None,
-                                        prompt="뉴스 전용 유튜브 client_secret.json 파일 선택",
-                                        allowed_extensions=["json"],
-                                        allow_multiple=False,
-                                    ),
-                                ),
-                                ft.TextButton("🔌 연결 해제", on_click=_on_disconnect_news_yt_click),
-                            ],
+                        news_mode_dd,
+                        ft.OutlinedButton(
+                            text="📂 완성 영상 폴더",
+                            icon=ft.Icons.FOLDER_OPEN,
+                            height=34,
+                            on_click=lambda _: _open_path_or_notify(_get_sns_outputs_dir(), "완성 영상 폴더"),
                         ),
                     ],
                 ),
             ),
+            dojo_news_header_box,
+            sports_fact_header_box,
             _build_section_card(
-                "📰 뉴스 · 사건 자료 수집 & AI 스토리라인 기획",
-                "합기도 뉴스 검색, 사건·녹취 폴더 분석, 실명 익명화, 다부작 스토리라인 기획을 도장 작업과 완전히 따로 진행합니다.",
+                "📰 뉴스 · 자료 수집 & 기획",
+                "라이온 성장 뉴스(0원 · 도장 채널) 또는 스포츠 팩트TV(별도 채널)를 한곳에서 전환해 제작합니다.",
                 ft.Column(
                     spacing=10,
                     controls=[
@@ -5719,13 +5939,7 @@ def build_shorts_studio_tab(
                             spacing=8,
                             wrap=True,
                             controls=[
-                                ft.ElevatedButton(
-                                    text="🔍 합기도 뉴스 자동 검색",
-                                    icon=ft.Icons.NEWSPAPER,
-                                    bgcolor=ft.Colors.RED_700,
-                                    color=ft.Colors.WHITE,
-                                    on_click=_open_news_search_dialog,
-                                ),
+                                btn_news_search,
                                 ft.OutlinedButton(
                                     text="📂 사건·자료 폴더 분석",
                                     icon=ft.Icons.POLICY,
@@ -5753,6 +5967,7 @@ def build_shorts_studio_tab(
                             wrap=True,
                             controls=[news_series_field, news_voice_dd, news_speech_rate_dd, news_bgm_dd],
                         ),
+                        dojo_news_opts_row,
                         news_memo_field,
                         anonymize_checkbox,
                         transcribe_audio_checkbox,
@@ -5792,34 +6007,7 @@ def build_shorts_studio_tab(
                     ],
                 ),
             ),
-            _build_section_card(
-                "🗓️ 뉴스 전용 업로드 대기 · 예약함 (스포츠 팩트TV 전용)",
-                "도장 대기함과 완전히 분리되어 있으며, 스포츠 팩트TV 전용 딜레이 시간에 맞춰 순서대로 자동 발행됩니다.",
-                ft.Column(
-                    spacing=8,
-                    controls=[
-                        ft.Row(
-                            spacing=8,
-                            wrap=True,
-                            controls=[
-                                ft.ElevatedButton(
-                                    text="🗓️ 뉴스 대기 전부 순서 예약",
-                                    icon=ft.Icons.SCHEDULE_SEND,
-                                    bgcolor=ft.Colors.RED_700,
-                                    color=ft.Colors.WHITE,
-                                    on_click=_on_schedule_all_news_pending,
-                                ),
-                                ft.OutlinedButton(
-                                    text="🔄 뉴스 대기함 새로고침",
-                                    height=34,
-                                    on_click=lambda _: (_render_news_draft_queue(), _notify("뉴스 대기함을 새로고침했습니다.")),
-                                ),
-                            ],
-                        ),
-                        news_draft_queue_col,
-                    ],
-                ),
-            ),
+            sports_fact_queue_card,
             _build_section_card(
                 "🕵️ 제보함 (시청자 제보 댓글 모음)",
                 "제보로 분류된 댓글은 자동 답글하지 않고 이 뉴스 전용 탭에만 따로 모아 관리합니다.",

@@ -37,6 +37,16 @@ PRESET_NEWS_QUERIES: List[str] = [
     "대한체육회 합기도",
 ]
 
+DOJO_NEWS_PRESET_QUERIES: List[str] = [
+    "양양군 체육회",
+    "양양군 교육 청소년",
+    "양양초 조산초 양양중 양양고",
+    "어린이 키성장 바른자세 운동",
+    "어린이 줄넘기 합기도 자전거 안전",
+    "초등학생 체력 건강 습관",
+    "양양 유소년 스포츠 대회",
+]
+
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _PHONE_RE = re.compile(r"01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}")
 _DIRECT_TEL_RE = re.compile(r"0(?:2|[3-6]\d)[-\s.]?\d{3,4}[-\s.]?\d{4}")
@@ -1550,3 +1560,357 @@ def generate_news_series_plan(
         speech_rate=speech_rate,
     )
     return list(result.get("storyboards") or [])
+
+
+def _clean_dojo_news_lines(raw_memo: str, max_points: int = 3) -> List[str]:
+    """Clean pasted RSS headlines/memo into concise Korean bullet sentences for zero-cost Shorts."""
+    txt = _nfc(raw_memo or "")
+    txt = re.sub(r"https?://\S+", " ", txt)
+    lines: List[str] = []
+    for raw_ln in re.split(r"[\r\n]+", txt):
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        ln = re.sub(r"^[\-\*•·\d.)\]]+\s*", "", ln)
+        ln = re.sub(r"^\[[^\]]{1,24}\]\s*", "", ln)
+        ln = re.sub(r"\s+", " ", ln).strip(" :-–—")
+        if len(ln) < 6:
+            continue
+        # Drop duplicate trailing press names like " - 강원일보"
+        ln = re.sub(r"\s*[-|·]\s*[가-힣A-Za-z0-9\s]{2,14}$", "", ln).strip()
+        if len(ln) >= 6 and ln not in lines:
+            lines.append(ln[:140])
+    if len(lines) == 1 and len(lines[0]) > 56:
+        parts = [p.strip() for p in re.split(r"(?<=[.!?다요])\s+", lines[0]) if len(p.strip()) >= 6]
+        if len(parts) >= 2:
+            lines = parts
+    return lines[: max(1, int(max_points))]
+
+
+def _summarize_short_phrase(text: str, max_chars: int = 22) -> str:
+    clean = re.sub(r"[\[\]\"'#*]+", "", _nfc(text or "")).strip()
+    clean = re.sub(r"\s+", " ", clean)
+    if len(clean) <= max_chars:
+        return clean
+    cut = clean[:max_chars].rsplit(" ", 1)[0].strip()
+    return (cut if len(cut) >= max_chars // 2 else clean[:max_chars]).strip(" ,.·-")
+
+
+def _detect_dojo_news_hashtags(blob: str) -> List[str]:
+    base_tags = ["양양라이온합기도", "양양군", "아이성장", "어린이운동", "합기도", "음악줄넘기"]
+    extra_map: Tuple[Tuple[str, str], ...] = (
+        ("체육회", "양양군체육회"),
+        ("양양초", "양양초"),
+        ("조산초", "조산초"),
+        ("양양중", "양양중"),
+        ("양양고", "양양고"),
+        ("사이클", "사이클"),
+        ("자전거", "자전거안전"),
+        ("키성장", "키성장"),
+        ("키 성장", "키성장"),
+        ("바른자세", "바른자세"),
+        ("자세", "바른자세"),
+        ("줄넘기", "줄넘기"),
+        ("유소년", "유소년스포츠"),
+        ("대회", "유소년스포츠"),
+    )
+    low = _nfc(blob or "")
+    out = list(base_tags)
+    for kw, tag in extra_map:
+        if kw in low and tag not in out:
+            out.append(tag)
+        if len(out) >= 8:
+            break
+    return out[:8]
+
+
+def _make_dojo_news_card(
+    slug: str,
+    spec: Dict[str, Any],
+    topic: str,
+) -> str:
+    """Create a 0-won local visual infographic card (strictly allow_ai_illustration=False)."""
+    from modules.sns.visual_cards import materialize_visual_card
+
+    try:
+        card_path, _ = materialize_visual_card(
+            spec=spec,
+            shared_illustration_path="",
+            allow_ai_illustration=False,
+            topic=topic,
+        )
+        if card_path and os.path.isfile(card_path):
+            return card_path
+    except Exception:
+        pass
+    return _render_card_file(
+        slug,
+        kind="fact_timeline",
+        kicker=str(spec.get("kicker") or "라이온 성장 뉴스"),
+        title=str(spec.get("title") or topic or "핵심 안내"),
+        items=[str(x)[:44] for x in (spec.get("items") or ["핵심 소식을 확인해 보세요"])][:3],
+    )
+
+
+def plan_dojo_news_shorts(
+    memo: str,
+    media_paths: Optional[Sequence[str]] = None,
+    series_name: str = "",
+    voice_style: str = "female_bright",
+    speech_rate: Optional[float] = None,
+    bgm_path: str = "auto",
+    use_ai: bool = False,
+    use_anchor_opening: bool = True,
+    target_duration_sec: float = 28.0,
+) -> ShortsStoryboard:
+    """Build a 0-won Yangyang Lion growth/community news Short for the dojo YouTube channel.
+
+    Uses zero paid LLM calls when use_ai=False (default), optionally places a 3.2s Lion Anchor
+    opening clip from sns_motion_clips/, renders 0-won local info cards for missing visuals, and
+    enables append_subscribe_cta=True so ShortsMaker attaches the Baby Lion subscribe closing clip.
+    """
+    from modules.sns.media_utils import detect_media_type
+    from modules.sns.topic_matcher import pick_anchor_opening_clip, record_used_media
+
+    eff_rate, eff_preset = _resolve_news_speech_rate(speech_rate)
+    resolved_series = (series_name or "").strip() or "라이온 성장 뉴스"
+    raw_memo = _nfc(memo or "").strip()
+    points = _clean_dojo_news_lines(raw_memo, max_points=3)
+    if not points:
+        points = [
+            "우리 아이 바른 자세와 꾸준한 기초 체력이 성장의 바탕입니다",
+            "양양 라이온 합기도·음악줄넘기와 함께 즐겁게 운동 습관을 만들어 보세요",
+        ]
+
+    # Split colon "Title: summary" if present for cleaner spoken narration
+    p0_title = points[0].split(":", 1)[0].strip() if ":" in points[0] else points[0]
+    short_hook = _summarize_short_phrase(p0_title, max_chars=18)
+    hook_text = _summarize_short_phrase(f"{resolved_series} · {short_hook}", max_chars=24)
+    title_core = _summarize_short_phrase(p0_title, max_chars=38)
+    title = f"{title_core} #Shorts" if "#shorts" not in title_core.lower() else title_core
+
+    def _to_spoken(pt: str, fallback: str) -> str:
+        s = re.sub(r"\s*:\s*", ", ", _nfc(pt or "").strip())
+        s = re.sub(r"\s+", " ", s).strip(" ·-")
+        if not s:
+            return fallback
+        if s[-1] not in ".!":
+            s = f"{s}."
+        return s[:95]
+
+    pt1 = points[0]
+    pt2 = points[1] if len(points) >= 2 else "규칙적인 운동과 충분한 휴식이 아이의 자신감과 집중력을 키워줍니다."
+
+    scenes_draft: List[Dict[str, Any]] = [
+        {
+            "caption": f"*{resolved_series}*\n{short_hook}",
+            "narration": f"안녕하세요, {resolved_series}입니다. {_summarize_short_phrase(p0_title, 20)} 소식 전해드립니다."[:58],
+            "duration": 3.2,
+            "card_spec": {
+                "kind": "key_summary",
+                "kicker": resolved_series,
+                "title": short_hook,
+                "items": [_summarize_short_phrase(p, 26) for p in points[:2]],
+            },
+        },
+        {
+            "caption": f"*핵심 포인트 1*\n{_summarize_short_phrase(pt1, 18)}",
+            "narration": _to_spoken(pt1, "우리 지역 아이들에게 꼭 필요한 소식입니다."),
+            "duration": 5.5,
+            "card_spec": {
+                "kind": "key_summary",
+                "kicker": f"{resolved_series} · 핵심 1",
+                "title": _summarize_short_phrase(pt1, 20),
+                "items": [pt1[:42]],
+            },
+        },
+        {
+            "caption": f"*핵심 포인트 2*\n{_summarize_short_phrase(pt2, 18)}",
+            "narration": _to_spoken(pt2, "꾸준한 운동과 안전한 생활 습관이 아이 성장을 지켜줍니다."),
+            "duration": 5.5,
+            "card_spec": {
+                "kind": "step_list",
+                "kicker": "우리 아이 실천 가이드",
+                "title": _summarize_short_phrase(pt2, 20),
+                "items": [pt2[:38], "양양 학부모님과 함께 확인해 보세요"],
+            },
+        },
+        {
+            "caption": "*양양 라이온* 함께 응원합니다",
+            "narration": "양양 아이들의 건강한 성장을 위해 핵심 소식을 정리해 드렸습니다. 가정에서도 가볍게 실천해 보세요.",
+            "duration": 4.5,
+            "card_spec": {
+                "kind": "key_summary",
+                "kicker": "양양 라이온 합기도",
+                "title": "건강한 성장 습관",
+                "items": ["합기도 · 음악줄넘기 · 유소년 스포츠", "우리 아이 안전과 체력을 응원합니다"],
+            },
+        },
+    ]
+
+    # Optional low-cost AI rewrite ONLY when explicitly requested (use_ai=True)
+    if use_ai and raw_memo:
+        gemini_key, openai_key = _resolve_api_keys()
+        if gemini_key or openai_key:
+            try:
+                from config.config import Config
+                from modules.sns.sns_copywriter import get_ai_model
+
+                prompt = (
+                    "당신은 양양 라이온 합기도(어린이 합기도·음악줄넘기·유소년 스포츠)의 따뜻한 앵커입니다.\n"
+                    "아래 메모를 학부모가 듣기 편한 4컷 쇼츠 대본 JSON으로 다듬어 주세요.\n"
+                    "주의: 기사 원문 단순 복붙 금지, 공포/비난 금지, 마지막 4번째 컷은 평서형 응원 마무리로 쓰고 "
+                    "'구독', '좋아요', 물음표(?)는 절대 넣지 마세요.\n"
+                    "JSON 스키마: {\"hook_text\":\"<=22자\", \"title\":\"<=38자\", "
+                    "\"scenes\":[{\"caption\":\"<=22자\",\"narration\":\"26~55자\"}, ...4개]}\n\n"
+                    f"시리즈: {resolved_series}\n메모:\n{raw_memo[:1400]}"
+                )
+                raw_ai = ""
+                if gemini_key:
+                    raw_ai = _gemini_generate_content(
+                        prompt,
+                        gemini_key=gemini_key,
+                        model=get_ai_model("fast") if callable(get_ai_model) else get_gemini_model(),
+                        temperature=0.4,
+                    )
+                elif openai_key:
+                    raw_ai = Config.call_openai_chat_rest(
+                        api_key=openai_key,
+                        model=get_ai_model("fast"),
+                        messages=[{"role": "user", "content": prompt}],
+                        temperature=0.4,
+                    )
+                parsed = json.loads(_strip_json_fences(raw_ai or "{}"))
+                ai_scenes = parsed.get("scenes") if isinstance(parsed, dict) else None
+                if isinstance(ai_scenes, list) and len(ai_scenes) == 4:
+                    if str(parsed.get("hook_text") or "").strip():
+                        hook_text = _summarize_short_phrase(str(parsed["hook_text"]), 24)
+                    if str(parsed.get("title") or "").strip():
+                        t_ai = _summarize_short_phrase(str(parsed["title"]), 42)
+                        title = t_ai if "#shorts" in t_ai.lower() else f"{t_ai} #Shorts"
+                    for i_s, ai_sc in enumerate(ai_scenes):
+                        if isinstance(ai_sc, dict):
+                            cap_ai = str(ai_sc.get("caption") or "").strip()
+                            nar_ai = str(ai_sc.get("narration") or "").strip()
+                            if cap_ai:
+                                scenes_draft[i_s]["caption"] = cap_ai[:26]
+                            if nar_ai:
+                                if i_s == 3:
+                                    nar_ai = re.sub(r"[?？]+", ".", nar_ai)
+                                    nar_ai = nar_ai.replace("구독", "").replace("좋아요", "").strip()
+                                scenes_draft[i_s]["narration"] = nar_ai[:95]
+            except Exception as ai_err:
+                print(f"[Step 2] [NewsResearcher] 라이온 성장 뉴스 AI 다듬기 건너뜀(0원 오프라인 유지): {ai_err}")
+
+    # Resolve optional 3.2s Lion Anchor opening clip (0원 local asset)
+    anchor_clip = ""
+    if use_anchor_opening:
+        try:
+            anchor_clip = pick_anchor_opening_clip()
+            if anchor_clip and os.path.isfile(anchor_clip):
+                record_used_media([anchor_clip])
+            else:
+                anchor_clip = ""
+        except Exception:
+            anchor_clip = ""
+
+    valid_user_media = [
+        os.path.abspath(p)
+        for p in (media_paths or [])
+        if p and os.path.isfile(p)
+    ]
+    user_cursor = 0
+    stamp = int(time.time())
+    built_scenes: List[SceneItem] = []
+
+    for idx, sc_d in enumerate(scenes_draft):
+        if idx == 0 and anchor_clip:
+            mpath = anchor_clip
+            mtype = "video"
+            motion = "none"
+            keep_orig = False
+        elif user_cursor < len(valid_user_media):
+            mpath = valid_user_media[user_cursor]
+            user_cursor += 1
+            mtype = detect_media_type(mpath)
+            motion = "none" if mtype == "video" else ("zoom_in" if idx % 2 == 0 else "zoom_out")
+            keep_orig = False
+        else:
+            mpath = _make_dojo_news_card(
+                f"dojo_news_{stamp}_s{idx}",
+                sc_d["card_spec"],
+                resolved_series,
+            )
+            mtype = "image"
+            motion = "none"
+            keep_orig = False
+
+        built_scenes.append(
+            SceneItem(
+                media_path=mpath,
+                media_type=mtype,
+                duration=float(sc_d["duration"]),
+                start_sec=0.0,
+                caption=str(sc_d["caption"]),
+                narration=str(sc_d["narration"]),
+                motion=motion,
+                keep_original_audio=keep_orig,
+                order=idx,
+                caption_mode="summary",
+            )
+        )
+
+    bgm_raw = str(bgm_path or "auto").strip()
+    if bgm_raw.lower() in ("", "none", "off", "mute"):
+        resolved_bgm = ""
+        bgm_vol = 0.0
+        bgm_duck = False
+    elif bgm_raw.lower() == "auto":
+        resolved_bgm = pick_rotated_bgm(mood="kids")
+        bgm_vol = 0.26 if resolved_bgm else 0.0
+        bgm_duck = bool(resolved_bgm)
+    else:
+        resolved_bgm = bgm_raw
+        bgm_vol = 0.26
+        bgm_duck = True
+
+    hashtags = _detect_dojo_news_hashtags(f"{resolved_series} {raw_memo}")
+    desc_lines = [
+        f"[{resolved_series}] {title.replace('#Shorts', '').strip()}",
+        "",
+        "양양 아이들의 건강한 성장·체력·안전 소식을 전하는 라이온체육관입니다.",
+        *[f"• {p[:110]}" for p in points[:3]],
+    ]
+
+    return ShortsStoryboard(
+        mode="semi",
+        theme="kids",
+        voice_style=(voice_style or "female_bright").strip() or "female_bright",
+        series_name=resolved_series,
+        episode_number=0,
+        total_episodes=0,
+        hook_text=hook_text,
+        thumbnail_title=f"{resolved_series} *{short_hook}*",
+        ending_cta="양양 아이들의 성장을 함께 응원합니다",
+        source_note="",
+        title=title,
+        description="\n".join(desc_lines),
+        hashtags=hashtags,
+        mood="kids",
+        bgm_path=resolved_bgm,
+        bgm_volume=bgm_vol,
+        scenes=built_scenes,
+        outro=OutroConfig(enabled=False),
+        render=RenderConfig(
+            transition_sec=0.20,
+            target_duration_sec=float(target_duration_sec or 28.0),
+            max_total_duration=45.0,
+            speech_speed=eff_preset,
+            speech_rate=eff_rate,
+            full_bleed=True,
+            show_top_ticker=True,
+            show_key_point_banner=False,
+            append_subscribe_cta=True,
+            bgm_ducking=bgm_duck,
+        ),
+    )
