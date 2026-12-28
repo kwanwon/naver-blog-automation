@@ -2334,12 +2334,82 @@ class ShortsMaker:
         if proc.returncode != 0 or not os.path.isfile(final_path):
             shutil.copy2(assembled_path, final_path)
 
+    def _select_thumbnail_scene(
+        self,
+        storyboard: ShortsStoryboard,
+        norm_scenes: Sequence[SceneItem],
+        sub_scene: Optional[SceneItem] = None,
+    ) -> SceneItem:
+        """Select thumbnail scene using 2:1:1 rotation (photo, photo, anchor, baby_lion)."""
+        if storyboard.theme in ("news", "reel"):
+            return norm_scenes[0]
+        from modules.sns.topic_matcher import (
+            is_anchor_clip_path,
+            is_baby_lion_clip_path,
+            next_thumbnail_role,
+        )
+
+        anchor_sc: Optional[SceneItem] = None
+        baby_sc: Optional[SceneItem] = None
+        photo_sc: Optional[SceneItem] = None
+        fallback_sc: Optional[SceneItem] = None
+
+        for sc in norm_scenes:
+            mp = str(sc.media_path or "")
+            if not mp or not os.path.isfile(mp):
+                continue
+            if is_anchor_clip_path(mp):
+                if anchor_sc is None:
+                    anchor_sc = sc
+                continue
+            if is_baby_lion_clip_path(mp):
+                if baby_sc is None:
+                    baby_sc = sc
+                continue
+            if photo_sc is None and sc.media_type == "image" and not is_visual_card_path(mp):
+                photo_sc = sc
+            elif fallback_sc is None:
+                fallback_sc = sc
+
+        if sub_scene is not None:
+            sub_mp = str(sub_scene.media_path or "")
+            if sub_mp and is_baby_lion_clip_path(sub_mp) and os.path.isfile(sub_mp):
+                baby_sc = sub_scene
+
+        if photo_sc is None:
+            photo_sc = fallback_sc
+
+        if anchor_sc is None and baby_sc is None:
+            return norm_scenes[0]
+
+        role_map: Dict[str, SceneItem] = {}
+        if photo_sc is not None:
+            role_map["photo"] = photo_sc
+        if anchor_sc is not None:
+            role_map["anchor"] = anchor_sc
+        if baby_sc is not None:
+            role_map["baby_lion"] = baby_sc
+        if not role_map:
+            return norm_scenes[0]
+
+        chosen_role = next_thumbnail_role(list(role_map.keys()))
+        return role_map.get(chosen_role, norm_scenes[0])
+
     def _export_thumbnail(self, storyboard: ShortsStoryboard, first_scene: SceneItem, work_dir: str, abs_out: str) -> None:
         """Best-effort export of a matching vertical cover thumbnail (<stem>_thumb.jpg)."""
         try:
+            from modules.sns.topic_matcher import is_anchor_clip_path, is_baby_lion_clip_path
+
+            is_anchor_thumb = is_anchor_clip_path(first_scene.media_path)
+            is_baby_thumb = is_baby_lion_clip_path(first_scene.media_path)
             thumb_src = first_scene.media_path
             if first_scene.media_type == "video":
                 frame_png = os.path.join(work_dir, "thumb_src_frame.png")
+                extract_ss = (
+                    first_scene.start_sec + min(1.0, max(0.35, float(first_scene.duration or 3.0) * 0.35))
+                    if (is_anchor_thumb or is_baby_thumb)
+                    else first_scene.start_sec
+                )
                 run_subprocess_safe(
                     [
                         self.ffmpeg,
@@ -2348,7 +2418,7 @@ class ShortsMaker:
                         "-loglevel",
                         "error",
                         "-ss",
-                        f"{first_scene.start_sec:.2f}",
+                        f"{extract_ss:.2f}",
                         "-i",
                         first_scene.media_path,
                         "-frames:v",
@@ -2359,6 +2429,26 @@ class ShortsMaker:
                     text=False,
                     timeout=10,
                 )
+                if not os.path.isfile(frame_png) and extract_ss > 0.0:
+                    run_subprocess_safe(
+                        [
+                            self.ffmpeg,
+                            "-y",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-ss",
+                            "0.00",
+                            "-i",
+                            first_scene.media_path,
+                            "-frames:v",
+                            "1",
+                            frame_png,
+                        ],
+                        capture_output=True,
+                        text=False,
+                        timeout=10,
+                    )
                 if os.path.isfile(frame_png):
                     thumb_src = frame_png
 
@@ -2405,10 +2495,20 @@ class ShortsMaker:
                 except Exception as zoom_th_err:
                     print(f"[Step 2] [ShortsMaker] 릴스 썸네일 줌 크롭 건너뜀: {zoom_th_err}")
 
-            t_texts = build_thumbnail_series_texts(storyboard, first_caption=first_scene.caption or "")
+            first_cap_for_thumb = (
+                (storyboard.ordered_scenes()[0].caption or "")
+                if (is_baby_thumb and storyboard.ordered_scenes())
+                else (first_scene.caption or "")
+            )
+            t_texts = build_thumbnail_series_texts(storyboard, first_caption=first_cap_for_thumb)
             use_fb_thumb = bool(getattr(storyboard.render, "full_bleed", False)) and storyboard.theme != "news"
             thumb_x_bias = 0.5
-            if use_fb_thumb:
+            if is_baby_thumb:
+                use_fb_thumb = False
+                thumb_x_bias = 0.5
+            elif is_anchor_thumb:
+                thumb_x_bias = 0.5
+            elif use_fb_thumb:
                 try:
                     if first_scene.media_type == "video":
                         _, fx_th, _ = _auto_track_landscape_video(
@@ -2426,23 +2526,26 @@ class ShortsMaker:
                 except Exception:
                     thumb_x_bias = 0.5
 
-            thumb_img = render_thumbnail_card(
-                image_path=thumb_src,
-                title_text=t_texts["title_text"],
-                theme=storyboard.theme,
-                badge_text=t_texts["badge_text"],
-                width=storyboard.render.width,
-                height=storyboard.render.height,
-                font_path=storyboard.render.font_path,
-                subtitle_text=t_texts["subtitle_text"],
-                footer_text=t_texts["footer_text"],
-                series_name=storyboard.series_name,
-                episode_number=storyboard.episode_number,
-                total_episodes=storyboard.total_episodes,
-                show_top_ticker=bool(getattr(storyboard.render, "show_top_ticker", True)),
-                fill_fullscreen=use_fb_thumb,
-                x_bias=thumb_x_bias,
-            )
+            thumb_kwargs: Dict[str, Any] = {
+                "image_path": thumb_src,
+                "title_text": t_texts["title_text"],
+                "theme": storyboard.theme,
+                "badge_text": t_texts["badge_text"],
+                "width": storyboard.render.width,
+                "height": storyboard.render.height,
+                "font_path": storyboard.render.font_path,
+                "subtitle_text": t_texts["subtitle_text"],
+                "footer_text": t_texts["footer_text"],
+                "series_name": storyboard.series_name,
+                "episode_number": storyboard.episode_number,
+                "total_episodes": storyboard.total_episodes,
+                "show_top_ticker": bool(getattr(storyboard.render, "show_top_ticker", True)),
+                "fill_fullscreen": use_fb_thumb,
+                "x_bias": thumb_x_bias,
+            }
+            if is_baby_thumb:
+                thumb_kwargs["preserve_square"] = True
+            thumb_img = render_thumbnail_card(**thumb_kwargs)
             thumb_path = f"{os.path.splitext(abs_out)[0]}_thumb.jpg"
             thumb_img.save(thumb_path, format="JPEG", quality=92)
         except Exception as ex:
@@ -2498,6 +2601,13 @@ class ShortsMaker:
         ordered_scenes = storyboard.ordered_scenes()
         if not ordered_scenes:
             raise ValueError("Storyboard has no scenes to render.")
+        if storyboard.theme not in ("news", "reel"):
+            try:
+                from modules.sns.topic_matcher import sync_storyboard_anchor_clip_for_voice
+
+                sync_storyboard_anchor_clip_for_voice(storyboard, record_usage=False)
+            except Exception:
+                pass
 
         abs_out = os.path.abspath(output_path)
         out_dir = os.path.dirname(abs_out)
@@ -2749,7 +2859,12 @@ class ShortsMaker:
             else:
                 self._finalize_no_bgm(assembled_path, abs_out)
 
-            self._export_thumbnail(storyboard, norm_scenes[0], work_dir, abs_out)
+            thumb_scene = self._select_thumbnail_scene(
+                storyboard,
+                norm_scenes,
+                sub_scene=(sub_scene if has_appended_sub else None),
+            )
+            self._export_thumbnail(storyboard, thumb_scene, work_dir, abs_out)
             if os.path.basename(os.path.dirname(abs_out)) == "sns_outputs":
                 try:
                     from modules.sns.storage_cleanup import cleanup_sns_storage

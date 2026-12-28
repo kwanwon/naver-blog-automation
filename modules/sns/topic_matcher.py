@@ -704,15 +704,59 @@ def pick_dojo_motion_clips(
     return picked
 
 
-def _scan_role_motion_clips(
+_FEMALE_VOICE_KEYS = frozenset({"gemini_bright_f", "female_bright", "openai_story"})
+_MALE_VOICE_KEYS = frozenset(
+    {"gemini_story", "gemini_news", "hyunsu_news", "hyunsu_bright", "male_news", "male_calm", "openai_news"}
+)
+_FEMALE_ANCHOR_TOKENS = ("여자", "암사자", "여성", "여사자", "female", "lioness", "woman", "girl")
+_THUMBNAIL_ROTATION_CYCLE = ("photo", "photo", "anchor", "baby_lion")
+
+
+def get_voice_gender(voice_style: str) -> str:
+    """Return 'female', 'male', or '' for a configured TTS voice key."""
+    key = str(voice_style or "").strip().lower()
+    if key in _FEMALE_VOICE_KEYS:
+        return "female"
+    if key in _MALE_VOICE_KEYS:
+        return "male"
+    return ""
+
+
+def is_anchor_clip_path(path: str) -> bool:
+    """Return True when the file basename denotes a Lion Anchor opening clip."""
+    if not path:
+        return False
+    low = _nfc(os.path.basename(str(path))).lower()
+    return "앵커" in low or "anchor" in low
+
+
+def is_baby_lion_clip_path(path: str) -> bool:
+    """Return True when the file basename denotes a Baby Lion clip."""
+    if not path:
+        return False
+    low = _nfc(os.path.basename(str(path))).lower()
+    return any(tok in low for tok in ("아기사자", "babylion", "baby_lion"))
+
+
+def get_anchor_clip_gender(path: str) -> str:
+    """Return 'female', 'male', or '' (non-anchor) based on anchor clip filename."""
+    if not is_anchor_clip_path(path):
+        return ""
+    low = _nfc(os.path.basename(str(path))).lower()
+    if any(tok in low for tok in _FEMALE_ANCHOR_TOKENS):
+        return "female"
+    return "male"
+
+
+def _scan_role_motion_clips_list(
     role_tokens: Tuple[str, ...],
     exclude_paths: Optional[Sequence[str]] = None,
     prefer_tokens: Tuple[str, ...] = (),
-) -> str:
-    """Pick the least-recently-used motion clip matching role_tokens inside sns_motion_clips/."""
+) -> List[str]:
+    """Return all valid motion clips matching role_tokens sorted by fair LRU order."""
     motion_root = get_motion_clips_dir(create=False)
     if not os.path.isdir(motion_root):
-        return ""
+        return []
     excluded_set = {_norm_media_path(p) for p in (exclude_paths or []) if p}
     _, usage_records = _load_media_history_records()
     motion_exts = VIDEO_EXTS | MOTION_EXTS
@@ -748,20 +792,129 @@ def _scan_role_motion_clips(
                 pref_rank = 0 if (prefer_tokens and any(pk in low for pk in prefer_tokens)) else 1
                 candidates.append((use_cnt, pref_rank, last_ts, bn, os.path.abspath(fpath)))
     except OSError:
-        return ""
+        return []
     if not candidates:
-        return ""
+        return []
     candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-    return candidates[0][4]
+    return [item[4] for item in candidates]
 
 
-def pick_anchor_opening_clip(exclude_paths: Optional[Sequence[str]] = None) -> str:
-    """Select the next Lion Anchor opening clip from sns_motion_clips/ using fair LRU rotation."""
-    return _scan_role_motion_clips(
+def _scan_role_motion_clips(
+    role_tokens: Tuple[str, ...],
+    exclude_paths: Optional[Sequence[str]] = None,
+    prefer_tokens: Tuple[str, ...] = (),
+) -> str:
+    """Pick the least-recently-used motion clip matching role_tokens inside sns_motion_clips/."""
+    found = _scan_role_motion_clips_list(
+        role_tokens=role_tokens,
+        exclude_paths=exclude_paths,
+        prefer_tokens=prefer_tokens,
+    )
+    return found[0] if found else ""
+
+
+def pick_anchor_opening_clip(
+    exclude_paths: Optional[Sequence[str]] = None,
+    voice_style: str = "",
+    gender: str = "",
+) -> str:
+    """Select the next Lion Anchor opening clip from sns_motion_clips/ matching voice gender via LRU."""
+    all_anchors = _scan_role_motion_clips_list(
         role_tokens=("앵커", "anchor"),
         exclude_paths=exclude_paths,
         prefer_tokens=("사자", "라이온", "lion"),
     )
+    if not all_anchors:
+        return ""
+    target_gender = str(gender or "").strip().lower() or get_voice_gender(voice_style)
+    if target_gender in ("male", "female"):
+        matched = [p for p in all_anchors if get_anchor_clip_gender(p) == target_gender]
+        if matched:
+            return matched[0]
+    return all_anchors[0]
+
+
+def sync_storyboard_anchor_clip_for_voice(storyboard: Any, record_usage: bool = False) -> bool:
+    """Swap any Lion Anchor video scene so its gender matches storyboard.voice_style."""
+    if storyboard is None or str(getattr(storyboard, "theme", "") or "") in ("news", "reel"):
+        return False
+    target_gender = get_voice_gender(str(getattr(storyboard, "voice_style", "") or ""))
+    if target_gender not in ("male", "female"):
+        return False
+    scenes = getattr(storyboard, "scenes", None) or []
+    swapped = False
+    for sc in scenes:
+        if getattr(sc, "media_type", "") != "video":
+            continue
+        cur_path = str(getattr(sc, "media_path", "") or "")
+        if not is_anchor_clip_path(cur_path):
+            continue
+        if get_anchor_clip_gender(cur_path) == target_gender:
+            continue
+        new_clip = pick_anchor_opening_clip(exclude_paths=[cur_path], gender=target_gender)
+        if new_clip and os.path.isfile(new_clip) and get_anchor_clip_gender(new_clip) == target_gender:
+            sc.media_path = new_clip
+            sc.start_sec = 0.0
+            sc.keep_original_audio = False
+            if record_usage:
+                record_used_media([new_clip])
+            swapped = True
+    return swapped
+
+
+def _get_thumbnail_rotation_path() -> str:
+    return os.path.join(get_config_dir(), "sns_thumbnail_rotation.json")
+
+
+def next_thumbnail_role(
+    available_roles: Sequence[str],
+    state_path: Optional[str] = None,
+) -> str:
+    """Rotate thumbnail selection across photo:photo:anchor:baby_lion (2:1:1)."""
+    avail_list = [str(r).strip().lower() for r in (available_roles or ()) if str(r).strip()]
+    avail = set(avail_list)
+    if not avail:
+        return ""
+    path = os.path.abspath(state_path) if state_path else _get_thumbnail_rotation_path()
+    with _HISTORY_LOCK:
+        idx = 0
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    idx = max(0, int(data.get("index") or 0)) % len(_THUMBNAIL_ROTATION_CYCLE)
+            except Exception:
+                idx = 0
+        chosen = ""
+        next_idx = idx
+        for offset in range(len(_THUMBNAIL_ROTATION_CYCLE)):
+            pos = (idx + offset) % len(_THUMBNAIL_ROTATION_CYCLE)
+            cand = _THUMBNAIL_ROTATION_CYCLE[pos]
+            if cand in avail:
+                chosen = cand
+                next_idx = (pos + 1) % len(_THUMBNAIL_ROTATION_CYCLE)
+                break
+        if not chosen:
+            return avail_list[0]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "index": next_idx,
+            "last_role": chosen,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+        return chosen
 
 
 def pick_subscribe_closing_clip(exclude_paths: Optional[Sequence[str]] = None) -> str:

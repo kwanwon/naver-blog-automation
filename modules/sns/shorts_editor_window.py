@@ -2790,6 +2790,22 @@ def build_shorts_editor_view(
             return
         sb = _sync_fields_to_sb()
         _current_item()["dirty_since_render"] = True
+        if _e is not None and getattr(_e, "control", None) is voice_dd and sb.theme not in ("news", "reel"):
+            try:
+                from modules.sns.topic_matcher import sync_storyboard_anchor_clip_for_voice
+
+                if sync_storyboard_anchor_clip_for_voice(sb, record_usage=False):
+                    _rebuild_scene_rows()
+                    _refresh_cover_preview(sync=False)
+                    status_text.value = (
+                        f"🦁 성우 성별에 맞춰 사자 앵커를 자동 교체했습니다 "
+                        f"({os.path.basename(sb.scenes[0].media_path)})"
+                    )
+                    status_text.color = ft.Colors.TEAL_800
+                    _safe_page_update(page)
+                    return
+            except Exception:
+                pass
         _refresh_script_preview()
         if _e is not None and getattr(_e, "control", None) is speed_dd and sb.scenes:
             _, est_sec = estimate_storyboard_duration(sb)

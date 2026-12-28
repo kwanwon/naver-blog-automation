@@ -33,7 +33,14 @@ from modules.sns.sns_copywriter import _resolve_api_keys, _strip_json_fences, ge
 from modules.sns.sns_dispatcher import publish_video_to_platforms
 from modules.sns.storage_cleanup import remove_managed_output_artifacts
 from modules.sns.stock_media import pick_free_stock_video, pick_reaction_sticker
-from modules.sns.topic_matcher import match_topic_media, pick_dojo_motion_clips
+from modules.sns.topic_matcher import (
+    is_anchor_clip_path,
+    is_baby_lion_clip_path,
+    match_topic_media,
+    pick_anchor_opening_clip,
+    pick_dojo_motion_clips,
+    record_used_media,
+)
 from modules.sns.visual_cards import materialize_visual_card
 from utils.path_utils import get_app_data_dir, get_config_dir
 
@@ -787,6 +794,7 @@ def plan_blog_to_shorts(
     include_reaction_stickers: Optional[bool] = None,
     include_stock_videos: Optional[bool] = None,
     speech_rate: Optional[float] = None,
+    include_anchor_opening: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Convert an informative blog post + matching dojo photos into 1..max_parts ~40s Shorts storyboards."""
     eff_target = (
@@ -884,6 +892,11 @@ def plan_blog_to_shorts(
             canonical_series_name = series_title
     theme = "series" if n_parts > 1 else "kids"
 
+    want_anchor = (
+        bool(include_anchor_opening)
+        if include_anchor_opening is not None
+        else bool(include_motion_clips is not False and str(voice_style or "").strip().lower() != "none")
+    )
     desired_motion_cuts = 1
     motion_clips: List[str] = []
     if include_motion_clips is not False:
@@ -994,20 +1007,44 @@ def plan_blog_to_shorts(
                 if card_path and os.path.isfile(card_path):
                     card_map[s_idx] = card_path
 
+        part_anchor_clip = ""
+        if want_anchor:
+            try:
+                part_anchor_clip = pick_anchor_opening_clip(voice_style=voice_style)
+                if part_anchor_clip and os.path.isfile(part_anchor_clip):
+                    record_used_media([part_anchor_clip])
+                else:
+                    part_anchor_clip = ""
+            except Exception as anc_err:
+                print(f"[Step 2] [BlogToShorts] 사자 앵커 오프닝 조회 건너뜀: {anc_err}")
+                part_anchor_clip = ""
+
         motion_slot_map: Dict[int, str] = {}
         if motion_clips:
-            avail_slots = [s_i for s_i in (0, 1, 3, 4) if s_i < scenes_per_part and s_i not in card_map]
-            avail_slots.sort(
-                key=lambda s_i: (len(str(narrations[s_i] or "").strip()) if s_i < len(narrations) else 999, s_i)
+            mid_pool = (
+                [
+                    c
+                    for c in motion_clips
+                    if c != part_anchor_clip and not is_anchor_clip_path(c) and not is_baby_lion_clip_path(c)
+                ]
+                if part_anchor_clip
+                else list(motion_clips)
             )
-            max_mix = min(desired_motion_cuts, len(avail_slots), len(motion_clips))
-            for slot_i in avail_slots[:max_mix]:
-                motion_slot_map[slot_i] = motion_clips[motion_cursor % len(motion_clips)]
-                motion_cursor += 1
+            if mid_pool:
+                cand_motion_slots = (1, 3, 4) if part_anchor_clip else (0, 1, 3, 4)
+                avail_slots = [s_i for s_i in cand_motion_slots if s_i < scenes_per_part and s_i not in card_map]
+                avail_slots.sort(
+                    key=lambda s_i: (len(str(narrations[s_i] or "").strip()) if s_i < len(narrations) else 999, s_i)
+                )
+                max_mix = min(desired_motion_cuts, len(avail_slots), len(mid_pool))
+                for slot_i in avail_slots[:max_mix]:
+                    motion_slot_map[slot_i] = mid_pool[motion_cursor % len(mid_pool)]
+                    motion_cursor += 1
 
         stock_slot_idx = -1
         if stock_video_path and p_idx == 0 and os.path.isfile(stock_video_path):
-            for cand_slot in (0, 3, 1):
+            cand_stock_slots = (3, 1) if part_anchor_clip else (0, 3, 1)
+            for cand_slot in cand_stock_slots:
                 if cand_slot < scenes_per_part and cand_slot not in card_map and cand_slot not in motion_slot_map:
                     stock_slot_idx = cand_slot
                     break
@@ -1023,8 +1060,15 @@ def plan_blog_to_shorts(
             raw_narr_i = narrations[s_idx] if s_idx < len(narrations) else ""
             raw_narr = raw_narr_i or cap.replace("*", "")
             narr = _normalize_narration_sentence(clean_mismatched_duration_phrases(raw_narr, eff_target))
+            scene_dur = base_scene_dur
 
-            if s_idx in card_map:
+            if s_idx == 0 and part_anchor_clip:
+                mpath = part_anchor_clip
+                mtype = "video"
+                motion = "none"
+                keep_orig = False
+                scene_dur = min(base_scene_dur, 3.2)
+            elif s_idx in card_map:
                 mpath = card_map[s_idx]
                 mtype = "image"
                 motion = "none"
@@ -1050,7 +1094,7 @@ def plan_blog_to_shorts(
                 SceneItem(
                     media_path=mpath,
                     media_type=mtype,
-                    duration=base_scene_dur,
+                    duration=scene_dur,
                     start_sec=0.0,
                     caption=cap,
                     narration=narr,

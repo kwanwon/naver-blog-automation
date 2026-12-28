@@ -1672,6 +1672,7 @@ def plan_dojo_news_shorts(
     from modules.sns.media_utils import detect_media_type
     from modules.sns.topic_matcher import pick_anchor_opening_clip, record_used_media
 
+    eff_voice = (voice_style or "female_bright").strip() or "female_bright"
     eff_rate, eff_preset = _resolve_news_speech_rate(speech_rate)
     resolved_series = (series_name or "").strip() or "라이온 성장 뉴스"
     raw_memo = _nfc(memo or "").strip()
@@ -1806,7 +1807,7 @@ def plan_dojo_news_shorts(
     anchor_clip = ""
     if use_anchor_opening:
         try:
-            anchor_clip = pick_anchor_opening_clip()
+            anchor_clip = pick_anchor_opening_clip(voice_style=eff_voice)
             if anchor_clip and os.path.isfile(anchor_clip):
                 record_used_media([anchor_clip])
             else:
@@ -1885,7 +1886,7 @@ def plan_dojo_news_shorts(
     return ShortsStoryboard(
         mode="semi",
         theme="kids",
-        voice_style=(voice_style or "female_bright").strip() or "female_bright",
+        voice_style=eff_voice,
         series_name=resolved_series,
         episode_number=0,
         total_episodes=0,

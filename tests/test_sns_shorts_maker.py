@@ -11818,6 +11818,197 @@ class TestShortsEngine(unittest.TestCase):
             self.assertGreater(tot_dur, 6.0)
             self.assertTrue(os.path.isfile(baby1_p) and os.path.isfile(baby2_p))
 
+    def test_blog_anchor_opening_gender_sync_and_thumbnail_211_rotation(self) -> None:
+        from unittest.mock import patch
+        from PIL import Image
+        from modules.sns.blog_to_shorts import plan_blog_to_shorts
+        from modules.sns.media_utils import find_ffmpeg, run_subprocess_safe
+        from modules.sns.news_researcher import plan_dojo_news_shorts
+        from modules.sns.topic_matcher import (
+            get_anchor_clip_gender,
+            get_voice_gender,
+            is_anchor_clip_path,
+            is_baby_lion_clip_path,
+            next_thumbnail_role,
+            pick_anchor_opening_clip,
+            record_used_media,
+            sync_storyboard_anchor_clip_for_voice,
+        )
+
+        # 1) Voice gender classification
+        for vk in ("gemini_bright_f", "female_bright", "openai_story"):
+            self.assertEqual(get_voice_gender(vk), "female")
+        for vk in ("gemini_story", "gemini_news", "hyunsu_news", "hyunsu_bright", "male_news", "male_calm", "openai_news"):
+            self.assertEqual(get_voice_gender(vk), "male")
+        self.assertEqual(get_voice_gender("none"), "")
+        self.assertEqual(get_voice_gender(""), "")
+
+        # 2) Isolated motion clips folder with 2 male anchors, 1 female anchor, 1 square baby lion
+        motion_dir = os.path.join(self.tmp_dir, "gender_motion_clips")
+        os.makedirs(motion_dir, exist_ok=True)
+        ffmpeg_bin = find_ffmpeg()
+
+        def _make_clip(name: str, size: str, dur_s: float = 3.2) -> str:
+            out_p = os.path.join(motion_dir, name)
+            run_subprocess_safe(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"testsrc=s={size}:r=24:d={dur_s:.2f}",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    out_p,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return out_p
+
+        male1 = _make_clip("도복 사자앵커.mp4", "540x720")
+        male2 = _make_clip("정장 사자앵커.mp4", "540x720")
+        female1 = _make_clip("도복 여자사자앵커.mp4", "540x720")
+        baby1 = _make_clip("아기사자하트.mp4", "720x720")
+        dojo_photo = _create_synthetic_image(os.path.join(self.tmp_dir, "dojo_real.jpg"), (900, 1200), (40, 90, 150))
+        hist_file = os.path.join(self.tmp_dir, "gender_media_hist.json")
+        rot_file = os.path.join(self.tmp_dir, "thumb_rot.json")
+        vc_dir = os.path.join(self.tmp_dir, "vc_gender_test")
+
+        self.assertTrue(is_anchor_clip_path(male1))
+        self.assertTrue(is_anchor_clip_path(female1))
+        self.assertFalse(is_anchor_clip_path(baby1))
+        self.assertTrue(is_baby_lion_clip_path(baby1))
+        self.assertEqual(get_anchor_clip_gender(male1), "male")
+        self.assertEqual(get_anchor_clip_gender(female1), "female")
+        self.assertEqual(get_anchor_clip_gender(dojo_photo), "")
+
+        with (
+            patch("modules.sns.topic_matcher.get_motion_clips_dir", return_value=motion_dir),
+            patch("modules.sns.topic_matcher._get_media_history_path", return_value=hist_file),
+            patch("modules.sns.topic_matcher._get_thumbnail_rotation_path", return_value=rot_file),
+            patch("modules.sns.visual_cards.get_visual_cards_dir", return_value=vc_dir),
+        ):
+            # 3) Gender-matched LRU rotation
+            m_first = pick_anchor_opening_clip(voice_style="gemini_story")
+            self.assertIn(os.path.basename(m_first), (os.path.basename(male1), os.path.basename(male2)))
+            record_used_media([m_first])
+            m_second = pick_anchor_opening_clip(voice_style="hyunsu_bright")
+            self.assertNotEqual(m_first, m_second)
+            self.assertIn(os.path.basename(m_second), (os.path.basename(male1), os.path.basename(male2)))
+            f_pick = pick_anchor_opening_clip(voice_style="gemini_bright_f")
+            self.assertEqual(os.path.basename(f_pick), os.path.basename(female1))
+
+            # 4) plan_blog_to_shorts picks gender-matched anchor for paid/free voices, skips for 'none'
+            plan_m = plan_blog_to_shorts(
+                title="아이 성장과 바른 자세",
+                body="바른 자세와 꾸준한 운동이 성장에 도움을 줍니다. " * 10,
+                media_paths=[dojo_photo],
+                voice_style="gemini_story",
+                use_ai=False,
+                allow_ai_illustration=False,
+                include_reaction_stickers=False,
+                include_stock_videos=False,
+                max_parts=1,
+            )
+            sb_m = plan_m["storyboards"][0]
+            self.assertEqual(sb_m.voice_style, "gemini_story")
+            self.assertTrue(is_anchor_clip_path(sb_m.scenes[0].media_path))
+            self.assertEqual(get_anchor_clip_gender(sb_m.scenes[0].media_path), "male")
+            self.assertEqual(sb_m.scenes[1].media_path, dojo_photo)
+
+            plan_f = plan_blog_to_shorts(
+                title="아이 성장과 바른 자세",
+                body="바른 자세와 꾸준한 운동이 성장에 도움을 줍니다. " * 10,
+                media_paths=[dojo_photo],
+                voice_style="gemini_bright_f",
+                use_ai=False,
+                allow_ai_illustration=False,
+                include_reaction_stickers=False,
+                include_stock_videos=False,
+                max_parts=1,
+            )
+            sb_f = plan_f["storyboards"][0]
+            self.assertTrue(is_anchor_clip_path(sb_f.scenes[0].media_path))
+            self.assertEqual(get_anchor_clip_gender(sb_f.scenes[0].media_path), "female")
+
+            plan_none = plan_blog_to_shorts(
+                title="아이 성장과 바른 자세",
+                body="바른 자세와 꾸준한 운동이 성장에 도움을 줍니다. " * 10,
+                media_paths=[dojo_photo],
+                voice_style="none",
+                use_ai=False,
+                allow_ai_illustration=False,
+                include_reaction_stickers=False,
+                include_stock_videos=False,
+                max_parts=1,
+            )
+            self.assertFalse(is_anchor_clip_path(plan_none["storyboards"][0].scenes[0].media_path))
+
+            # 5) plan_dojo_news_shorts respects gender matching
+            sb_dn_f = plan_dojo_news_shorts(memo="양양초 줄넘기 교실 안내", voice_style="female_bright", use_ai=False, bgm_path="none")
+            sb_dn_m = plan_dojo_news_shorts(memo="양양초 줄넘기 교실 안내", voice_style="hyunsu_bright", use_ai=False, bgm_path="none")
+            self.assertEqual(get_anchor_clip_gender(sb_dn_f.scenes[0].media_path), "female")
+            self.assertEqual(get_anchor_clip_gender(sb_dn_m.scenes[0].media_path), "male")
+
+            # 6) Live swap when switching voice_style male <-> female
+            sb_m.voice_style = "female_bright"
+            self.assertTrue(sync_storyboard_anchor_clip_for_voice(sb_m))
+            self.assertEqual(get_anchor_clip_gender(sb_m.scenes[0].media_path), "female")
+            sb_m.voice_style = "gemini_story"
+            self.assertTrue(sync_storyboard_anchor_clip_for_voice(sb_m))
+            self.assertEqual(get_anchor_clip_gender(sb_m.scenes[0].media_path), "male")
+
+            # 7) 2:1:1 Thumbnail rotation (photo, photo, anchor, baby_lion, photo)
+            roles = [next_thumbnail_role(["photo", "anchor", "baby_lion"]) for _ in range(5)]
+            self.assertEqual(roles, ["photo", "photo", "anchor", "baby_lion", "photo"])
+
+            maker = ShortsMaker()
+            sub_sc = SceneItem(media_path=baby1, media_type="video", duration=3.0, caption="구독 · 좋아요", order=9)
+            norm_scs = [
+                SceneItem(media_path=male1, media_type="video", duration=3.0, caption="오프닝", order=0),
+                SceneItem(media_path=dojo_photo, media_type="image", duration=3.0, caption="본문", order=1),
+            ]
+            rot_file2 = os.path.join(self.tmp_dir, "thumb_rot2.json")
+            with patch("modules.sns.topic_matcher._get_thumbnail_rotation_path", return_value=rot_file2):
+                picked_thumbs = [
+                    maker._select_thumbnail_scene(sb_m, norm_scs, sub_scene=sub_sc).media_path
+                    for _ in range(5)
+                ]
+            self.assertEqual(picked_thumbs, [dojo_photo, dojo_photo, male1, baby1, dojo_photo])
+            # News and Reel always keep scene 0
+            sb_news = ShortsStoryboard(theme="news", scenes=list(norm_scs))
+            sb_reel = ShortsStoryboard(theme="reel", scenes=list(norm_scs))
+            self.assertIs(maker._select_thumbnail_scene(sb_news, norm_scs, sub_scene=sub_sc), norm_scs[0])
+            self.assertIs(maker._select_thumbnail_scene(sb_reel, norm_scs, sub_scene=sub_sc), norm_scs[0])
+
+            # 8) Baby-lion 1:1 thumbnail exports 1080x1920 cleanly without '구독 · 좋아요' caption
+            out_baby_mp4 = os.path.join(self.tmp_dir, "baby_thumb_case.mp4")
+            captured_kwargs: dict = {}
+            from modules.sns.card_renderer import render_thumbnail_card as _real_render_thumb
+
+            def _spy_thumb(**kwargs):
+                captured_kwargs.update(kwargs)
+                return _real_render_thumb(**kwargs)
+
+            with patch("modules.sns.shorts_maker.render_thumbnail_card", side_effect=_spy_thumb):
+                maker._export_thumbnail(sb_m, sub_sc, self.tmp_dir, out_baby_mp4)
+            baby_jpg = f"{os.path.splitext(out_baby_mp4)[0]}_thumb.jpg"
+            self.assertTrue(os.path.isfile(baby_jpg))
+            self.assertTrue(captured_kwargs.get("preserve_square"))
+            self.assertNotIn("구독", str(captured_kwargs.get("subtitle_text") or ""))
+            with Image.open(baby_jpg) as bim:
+                self.assertEqual(bim.size, (1080, 1920))
+
 
 if __name__ == "__main__":
     unittest.main()

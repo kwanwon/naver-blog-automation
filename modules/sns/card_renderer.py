@@ -139,6 +139,7 @@ def prepare_photo_canvas(
     scale_factor: float = 1.12,
     fill_fullscreen: bool = False,
     x_bias: float = 0.5,
+    preserve_square: bool = False,
 ) -> Image.Image:
     """Build an oversized 9:16 RGB canvas ready for smooth FFmpeg zoompan motion."""
     cw = _even(width * scale_factor)
@@ -153,6 +154,46 @@ def prepare_photo_canvas(
     if aspect <= 0.60:
         # Already 9:16 portrait (e.g. rendered investigative evidence card): pass through edge-to-edge
         return _cover_resize(img, cw, ch, y_bias=0.5)
+
+    if preserve_square and 0.82 <= aspect <= 1.22:
+        bg = _cover_resize(img, cw, ch, y_bias=0.5).filter(ImageFilter.GaussianBlur(radius=30))
+        scrim = Image.new("RGB", (cw, ch), (10, 15, 28))
+        bg = Image.blend(bg, scrim, alpha=0.32)
+
+        max_w = int(cw * 0.86)
+        max_h = int(ch * 0.455)
+        fit_scale = min(max_w / float(max(1, src_w)), max_h / float(max(1, src_h)))
+        fg_w = max(2, _even(src_w * fit_scale))
+        fg_h = max(2, _even(src_h * fit_scale))
+        fg = img.resize((fg_w, fg_h), Image.Resampling.LANCZOS)
+
+        radius = max(20, int(round(32 * scale_factor)))
+        fg_rgba = fg.convert("RGBA")
+        fg_rgba.putalpha(_rounded_mask((fg_w, fg_h), radius=radius))
+        border_draw = ImageDraw.Draw(fg_rgba)
+        border_draw.rounded_rectangle(
+            [(0, 0), (fg_w - 1, fg_h - 1)],
+            radius=radius,
+            outline=(255, 255, 255, 130),
+            width=max(2, int(round(3 * scale_factor))),
+        )
+
+        pad = 36
+        shadow_layer = Image.new("RGBA", (fg_w + pad * 2, fg_h + pad * 2), (0, 0, 0, 0))
+        shadow_draw = ImageDraw.Draw(shadow_layer)
+        shadow_draw.rounded_rectangle(
+            [(pad, pad + 8), (pad + fg_w, pad + fg_h + 8)],
+            radius=radius,
+            fill=(0, 0, 0, 145),
+        )
+        shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=18))
+
+        fg_x = (cw - fg_w) // 2
+        fg_y = max(int(ch * 0.235), int(ch * 0.468) - fg_h // 2)
+        canvas = bg.convert("RGBA")
+        canvas.alpha_composite(shadow_layer, dest=(fg_x - pad, fg_y - pad))
+        canvas.alpha_composite(fg_rgba, dest=(fg_x, fg_y))
+        return canvas.convert("RGB")
 
     if fill_fullscreen or aspect <= 0.78:
         # Full-bleed edge-to-edge crop with upward bias so faces/heads stay clear
@@ -1780,6 +1821,7 @@ def render_thumbnail_card(
     show_top_ticker: bool = True,
     fill_fullscreen: bool = False,
     x_bias: float = 0.5,
+    preserve_square: bool = False,
 ) -> Image.Image:
     """Render a bold 9:16 viral cover thumbnail matching the top ribbon, series pill, & giant 2-line header."""
     base = prepare_photo_canvas(
@@ -1789,6 +1831,7 @@ def render_thumbnail_card(
         scale_factor=1.0,
         fill_fullscreen=fill_fullscreen,
         x_bias=x_bias,
+        preserve_square=preserve_square,
     ).convert("RGBA")
     _draw_top_vignette(base, height_px=480, max_alpha=215, start_y=0)
     _draw_bottom_vignette(base, start_y=int(height * 0.64), max_alpha=195)

@@ -620,6 +620,19 @@ def build_shorts_studio_tab(
             )
         except Exception:
             pass
+        cur_sb: Optional[ShortsStoryboard] = state.get("storyboard")
+        if cur_sb is not None and cur_sb.theme not in ("news", "reel"):
+            cur_sb.voice_style = str(voice_dropdown.value or cur_sb.voice_style)
+            try:
+                from modules.sns.topic_matcher import sync_storyboard_anchor_clip_for_voice
+
+                if sync_storyboard_anchor_clip_for_voice(cur_sb, record_usage=False):
+                    _notify(
+                        f"🦁 성우 성별에 맞춰 사자 앵커를 자동 교체했습니다 ({os.path.basename(cur_sb.scenes[0].media_path)})",
+                        ft.Colors.TEAL_700,
+                    )
+            except Exception:
+                pass
 
     theme_dropdown = ft.Dropdown(
         label="시각 테마",
@@ -992,6 +1005,23 @@ def build_shorts_studio_tab(
         dense=True,
         text_size=12,
     )
+    def _on_news_voice_change(_e=None) -> None:
+        if not _is_dojo_news_mode():
+            return
+        nsb: Optional[ShortsStoryboard] = state.get("news_storyboard")
+        if nsb is not None and nsb.theme not in ("news", "reel"):
+            nsb.voice_style = str(news_voice_dd.value or nsb.voice_style)
+            try:
+                from modules.sns.topic_matcher import sync_storyboard_anchor_clip_for_voice
+
+                if sync_storyboard_anchor_clip_for_voice(nsb, record_usage=False):
+                    _notify(
+                        f"🦁 성우 성별에 맞춰 사자 앵커를 자동 교체했습니다 ({os.path.basename(nsb.scenes[0].media_path)})",
+                        ft.Colors.TEAL_700,
+                    )
+            except Exception:
+                pass
+
     news_voice_dd = ft.Dropdown(
         label="뉴스 성우 목소리",
         value="female_bright" if "female_bright" in VOICE_PROFILES else news_default_voice,
@@ -999,6 +1029,7 @@ def build_shorts_studio_tab(
         dense=True,
         options=[ft.dropdown.Option(k, lbl) for k, lbl in _VOICE_OPTIONS],
         text_size=12,
+        on_change=_on_news_voice_change,
     )
     news_speech_rate_dd = ft.Dropdown(
         label="뉴스 말속도",
