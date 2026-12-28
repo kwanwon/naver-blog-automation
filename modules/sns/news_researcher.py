@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import html
 import inspect
@@ -40,26 +41,30 @@ PRESET_NEWS_QUERIES: List[str] = [
 
 DOJO_NEWS_PRESET_QUERIES: List[str] = [
     "양양군 체육회",
-    "양양군 교육 청소년",
     "양양초 조산초 양양중 양양고",
-    "어린이 키성장 바른자세 운동",
-    "어린이 줄넘기 합기도 자전거 안전",
-    "초등학생 체력 건강 습관",
-    "양양 유소년 스포츠 대회",
+    "양양군 청소년",
+    "양양 스포츠",
+    "초등학생 체력",
+    "성장기 운동",
+    "어린이 키성장",
+    "어린이 줄넘기",
+    "어린이 자세 교정",
+    "어린이 자전거 안전",
 ]
 
 DOJO_NEWS_NATIONAL_QUERIES: List[str] = [
-    "어린이 키성장 바른자세 운동",
-    "어린이 줄넘기 합기도 자전거 안전",
-    "초등학생 체력 건강 습관",
-    "어린이 성장판 스트레칭 수면",
+    "초등학생 체력",
+    "성장기 운동",
+    "어린이 줄넘기",
+    "어린이 자세 교정",
+    "어린이 운동 습관",
 ]
 
 DOJO_NEWS_LOCAL_QUERIES: List[str] = [
     "양양군 체육회",
-    "양양초 조산초 양양중 양양고",
-    "양양 유소년 스포츠 대회",
-    "양양군 교육 청소년",
+    "양양군 청소년",
+    "양양 스포츠",
+    "양양 초등학교",
 ]
 
 _DOJO_NEWS_7_3_PATTERN: Tuple[str, ...] = (
@@ -73,6 +78,9 @@ _DOJO_NEWS_BLOCKED_KEYWORDS: Tuple[str, ...] = (
     "기소", "검찰", "경찰", "사고", "화재", "추락", "부고", "별세", "탄핵",
     "정당", "선거", "의원", "공천", "음주운전", "마약", "도박", "사기", "횡령",
     "소송", "고소", "고발", "징계", "윤리센터", "오심", "담합", "파면",
+    "건기식", "건강기능식품", "출시", "만포", "판매", "할인", "특가", "프로모션",
+    "쇼핑", "주가", "주식", "상장", "영업이익", "매출", "모델 발탁",
+    "반대교합", "치아교정", "교정치과", "임플란트", "성형", "피부과", "화장품", "코로나19",
 )
 
 _DOJO_NEWS_AUTO_LOCK = threading.Lock()
@@ -1594,38 +1602,294 @@ def generate_news_series_plan(
     return list(result.get("storyboards") or [])
 
 
-def _clean_dojo_news_lines(raw_memo: str, max_points: int = 3) -> List[str]:
-    """Clean pasted RSS headlines/memo into concise Korean bullet sentences for zero-cost Shorts."""
+def _norm_compare_key(text: str) -> str:
+    return re.sub(r"[^0-9A-Za-z가-힣]+", "", _nfc(text or "").lower())
+
+
+def _strip_press_noise(text: str) -> str:
+    """Strip reporter bylines, agency tags, and trailing '- 언론사' artifacts."""
+    s = _clean_html(text or "")
+    s = re.sub(r"^\[[^\]]{1,24}=\s*[^\]]{1,18}\]\s*", "", s)
+    s = re.sub(r"^\([가-힣A-Za-z\s]{1,12}=[가-힣A-Za-z\s]{1,16}\)\s*[가-힣]{2,5}\s*기자\s*=\s*", "", s)
+    s = re.sub(r"^[가-힣A-Za-z]{2,14}\s*기자\s*=\s*", "", s)
+    s = re.sub(r"^\[[^\]]{1,18}\]\s*", "", s)
+    s = re.sub(r"\s*[-–—|·]\s*[가-힣A-Za-z0-9\s]{2,14}(?:신문|일보|경제|뉴스|타임즈|투데이|통신|방송|미디어|저널|매거진|헤럴드|닷컴|TV)?$", "", s)
+    s = re.sub(r"\s+", " ", s).strip(" :-–—|·")
+    return s
+
+
+def _unwrap_news_article_url(raw_link: str) -> str:
+    """Extract direct destination URL from Bing News RSS apiclick redirect wrappers."""
+    link = str(raw_link or "").strip()
+    if not link:
+        return ""
+    if "bing.com/news/apiclick" in link:
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+            target = (qs.get("url") or [""])[0].strip()
+            if target.startswith(("http://", "https://")):
+                return target
+        except Exception:
+            pass
+    return link
+
+
+def parse_bing_rss_xml(xml_bytes: bytes, max_items: int = 8) -> List[Dict[str, str]]:
+    """Parse Bing News RSS XML bytes with real article descriptions and unwrapped URLs."""
+    root = ET.fromstring(xml_bytes)
+    items: List[Dict[str, str]] = []
+    seen = set()
+    for node in root.findall(".//item"):
+        raw_title = _clean_html(node.findtext("title") or "")
+        title = _strip_press_noise(raw_title)
+        if not title or len(title) < 6:
+            continue
+        t_key = _norm_compare_key(title)[:40]
+        if t_key in seen:
+            continue
+        seen.add(t_key)
+        raw_desc = _clean_html(node.findtext("description") or "")
+        summary = _strip_press_noise(raw_desc)[:360]
+        source = ""
+        for child in node:
+            tag_low = child.tag.lower()
+            if tag_low.endswith("source") and (child.text or "").strip():
+                source = _clean_html(child.text or "")
+                break
+        if not source:
+            m_src = re.search(r"\[([가-힣A-Za-z0-9\s]{2,14})=", raw_desc)
+            if m_src:
+                source = m_src.group(1).strip()
+        raw_link = (node.findtext("link") or "").strip()
+        direct_link = _unwrap_news_article_url(raw_link)
+        pub_date = _clean_html(node.findtext("pubDate") or "").strip()
+        items.append({
+            "title": title,
+            "source": source or "뉴스 보도",
+            "pub_date": pub_date,
+            "link": direct_link,
+            "summary": summary,
+        })
+        if len(items) >= max(1, int(max_items)):
+            break
+    return items
+
+
+def search_dojo_growth_news(
+    query: str,
+    max_items: int = 8,
+    timeout: int = 12,
+) -> List[Dict[str, str]]:
+    """Fetch fresh Korean news with real summaries and direct article URLs (Bing RSS -> Google fallback)."""
+    import requests
+
+    q = (query or "").strip() or DOJO_NEWS_NATIONAL_QUERIES[0]
+    encoded = urllib.parse.quote(q)
+    bing_url = f"https://www.bing.com/news/search?q={encoded}&format=rss&mkt=ko-KR&sortby=date"
+    print(f"[Step 1] [NewsResearcher] 성장 뉴스 검색 시도 ({q}) (상태: 시도)")
+    try:
+        resp = requests.get(
+            bing_url,
+            headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
+            timeout=timeout,
+        )
+        if resp.ok and resp.content:
+            items = parse_bing_rss_xml(resp.content, max_items=max_items)
+            if items:
+                print(f"[Step 2] [NewsResearcher] 성장 뉴스 검색 완료 (Bing {len(items)}건) (상태: 성공)")
+                return items
+    except Exception as bing_err:
+        print(f"[Step 2] [NewsResearcher] Bing RSS 건너뜀(Google 폴백): {bing_err}")
+
+    fallback_items = search_hapkido_news(q, max_items=max_items, timeout=timeout)
+    cleaned_fallback: List[Dict[str, str]] = []
+    for it in fallback_items:
+        t_clean = _strip_press_noise(it.get("title") or "")
+        s_clean = _strip_press_noise(it.get("summary") or "")
+        tk = _norm_compare_key(t_clean)
+        sk = _norm_compare_key(s_clean)
+        if tk and sk and (sk.startswith(tk[:16]) or tk.startswith(sk[:16])):
+            s_clean = ""
+        cleaned_fallback.append({
+            "title": t_clean or str(it.get("title") or "").strip(),
+            "source": str(it.get("source") or "뉴스 보도").strip(),
+            "pub_date": str(it.get("pub_date") or "").strip(),
+            "link": str(it.get("link") or "").strip(),
+            "summary": s_clean,
+        })
+    return cleaned_fallback
+
+
+def fetch_article_body_text(
+    url: str,
+    timeout: int = 8,
+    max_chars: int = 2400,
+) -> str:
+    """Download and extract clean Korean news article body text from a direct article URL."""
+    import requests
+
+    target = _unwrap_news_article_url(url)
+    if not target or not target.startswith(("http://", "https://")):
+        return ""
+    if "news.google.com/rss/articles/" in target or "example.com" in target:
+        return ""
+
+    boilerplate_kws = (
+        "무단 전재", "무단전재", "재배포 금지", "저작권", "ⓒ", "copyright",
+        "기사제보", "구독하기", "좋아요", "댓글", "광고", "기자 페이지", "이전 기사", "다음 기사",
+    )
+
+    try:
+        resp = requests.get(
+            target,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+                ),
+                "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.5",
+            },
+            timeout=timeout,
+            allow_redirects=True,
+        )
+        if not resp.ok or not resp.text:
+            return ""
+        resp.encoding = resp.apparent_encoding or "utf-8"
+        raw_html = resp.text
+
+        paras: List[str] = []
+        try:
+            from bs4 import BeautifulSoup
+
+            soup = BeautifulSoup(raw_html, "html.parser")
+            for tag in soup(["script", "style", "nav", "header", "footer", "aside", "form", "figcaption", "noscript"]):
+                tag.decompose()
+
+            container = None
+            for selector in ("#dic_area", "#articleBodyContents", "article", "[id*='article']", "[class*='news_view']", "[class*='article-body']", "[class*='article_body']", "[class*='article']"):
+                found = soup.select_one(selector)
+                if found is not None and len(found.get_text(" ", strip=True)) >= 120:
+                    container = found
+                    break
+            scope = container if container is not None else soup
+            p_nodes = scope.find_all("p")
+            for pn in p_nodes:
+                txt = re.sub(r"\s+", " ", pn.get_text(" ", strip=True)).strip()
+                if len(txt) < 25:
+                    continue
+                if any(bk in txt.lower() for bk in boilerplate_kws) or _EMAIL_RE.search(txt):
+                    continue
+                txt = _strip_press_noise(txt)
+                if len(txt) >= 20 and txt not in paras:
+                    paras.append(txt)
+            if not paras and container is not None:
+                raw_txt = container.get_text("\n", strip=True)
+                for ln in raw_txt.splitlines():
+                    txt = re.sub(r"\s+", " ", ln).strip()
+                    if len(txt) < 25 or any(bk in txt.lower() for bk in boilerplate_kws) or _EMAIL_RE.search(txt):
+                        continue
+                    txt = _strip_press_noise(txt)
+                    if len(txt) >= 20 and txt not in paras:
+                        paras.append(txt)
+        except Exception:
+            stripped = re.sub(r"(?is)<(script|style|nav|header|footer|aside).*?</\1>", " ", raw_html)
+            for chunk in re.split(r"</p>|<br\s*/?>|\n+", stripped):
+                txt = _clean_html(chunk)
+                if len(txt) >= 35 and not any(bk in txt.lower() for bk in boilerplate_kws) and not _EMAIL_RE.search(txt):
+                    paras.append(_strip_press_noise(txt))
+
+        joined = "\n".join(paras).strip()
+        return joined[:max_chars] if len(joined) >= 60 else ""
+    except Exception:
+        return ""
+
+
+def _pick_dojo_backdrop_photo() -> str:
+    """Return one clean local dojo photo for blurred editorial card backdrops (or '' if unavailable)."""
+    try:
+        app_dir = get_app_data_dir()
+        for folder in ("sns_daily_pool", "자동포스팅용블로그-카페사진폴더"):
+            cand_dir = os.path.join(app_dir, folder)
+            if not os.path.isdir(cand_dir):
+                continue
+            for root_dir, _dirs, files in os.walk(cand_dir):
+                for fn in sorted(files, reverse=True):
+                    low = fn.lower()
+                    if not low.endswith((".jpg", ".jpeg", ".png")):
+                        continue
+                    if any(skip in low for skip in ("edu_card_", "ai_illust_", "thumb", "blur_")):
+                        continue
+                    full = os.path.join(root_dir, fn)
+                    if os.path.isfile(full) and os.path.getsize(full) >= 15000:
+                        return full
+    except Exception:
+        pass
+    return ""
+
+
+def _clean_dojo_news_lines(raw_memo: str, max_points: int = 6) -> List[str]:
+    """Clean news memo/article body into distinct Korean sentences without mid-word splitting or press noise."""
     txt = _nfc(raw_memo or "")
     txt = re.sub(r"https?://\S+", " ", txt)
     lines: List[str] = []
+    seen_norm: set[str] = set()
     for raw_ln in re.split(r"[\r\n]+", txt):
         ln = raw_ln.strip()
         if not ln:
             continue
         ln = re.sub(r"^[\-\*•·\d.)\]]+\s*", "", ln)
         ln = re.sub(r"^\[[^\]]{1,24}\]\s*", "", ln)
-        ln = re.sub(r"\s+", " ", ln).strip(" :-–—")
-        if len(ln) < 6:
+        # Deduplicate "Headline - Press: Headline Press" RSS artifact before stripping press noise
+        if ":" in ln:
+            left_p, right_p = ln.split(":", 1)
+            l_clean = _strip_press_noise(left_p)
+            r_clean = _strip_press_noise(right_p)
+            m_press = re.search(r"[-–—|·]\s*([가-힣A-Za-z0-9]{2,14})\s*$", left_p.strip())
+            if m_press:
+                press_tok = m_press.group(1).strip()
+                r_clean = re.sub(rf"\s+{re.escape(press_tok)}$", "", r_clean).strip()
+            lk = _norm_compare_key(l_clean)
+            rk = _norm_compare_key(r_clean)
+            if not rk:
+                ln = l_clean
+            elif lk and (rk.startswith(lk[:12]) or lk.startswith(rk[:12])):
+                ln = l_clean if len(l_clean) >= 10 else r_clean
+            elif len(r_clean) >= 24:
+                ln = r_clean
+            else:
+                ln = f"{l_clean}, {r_clean}" if l_clean else r_clean
+        else:
+            ln = _strip_press_noise(ln)
+        if len(ln) < 8:
             continue
-        # Drop duplicate trailing press names like " - 강원일보"
-        ln = re.sub(r"\s*[-|·]\s*[가-힣A-Za-z0-9\s]{2,14}$", "", ln).strip()
-        if len(ln) >= 6 and ln not in lines:
-            lines.append(ln[:140])
-    if len(lines) == 1 and len(lines[0]) > 56:
-        parts = [p.strip() for p in re.split(r"(?<=[.!?다요])\s+", lines[0]) if len(p.strip()) >= 6]
-        if len(parts) >= 2:
-            lines = parts
+        # Split long paragraphs ONLY on real sentence boundaries (never bare 다/요 inside words like '수요')
+        sub_sents = (
+            [p.strip() for p in re.split(r"(?<=[.!?])\s+", ln) if len(p.strip()) >= 8]
+            if len(ln) > 70
+            else [ln]
+        )
+        for sent in sub_sents:
+            sent_c = re.sub(r"\s+", " ", sent).strip(" :-–—|·")
+            if len(sent_c) < 8:
+                continue
+            nk = _norm_compare_key(sent_c)[:28]
+            if nk in seen_norm:
+                continue
+            seen_norm.add(nk)
+            lines.append(sent_c[:160])
+            if len(lines) >= max(1, int(max_points)):
+                return lines
     return lines[: max(1, int(max_points))]
 
 
 def _summarize_short_phrase(text: str, max_chars: int = 22) -> str:
     clean = re.sub(r"[\[\]\"'#*]+", "", _nfc(text or "")).strip()
+    clean = _strip_press_noise(clean)
     clean = re.sub(r"\s+", " ", clean)
     if len(clean) <= max_chars:
         return clean
     cut = clean[:max_chars].rsplit(" ", 1)[0].strip()
-    return (cut if len(cut) >= max_chars // 2 else clean[:max_chars]).strip(" ,.·-")
+    return (cut if len(cut) >= max(4, max_chars // 2) else clean[:max_chars]).strip(" ,.·-")
 
 
 def _detect_dojo_news_hashtags(blob: str) -> List[str]:
@@ -1640,6 +1904,7 @@ def _detect_dojo_news_hashtags(blob: str) -> List[str]:
         ("자전거", "자전거안전"),
         ("키성장", "키성장"),
         ("키 성장", "키성장"),
+        ("체력", "기초체력"),
         ("바른자세", "바른자세"),
         ("자세", "바른자세"),
         ("줄넘기", "줄넘기"),
@@ -1656,20 +1921,74 @@ def _detect_dojo_news_hashtags(blob: str) -> List[str]:
     return out[:8]
 
 
+def _normalize_dojo_card_spec(spec: Dict[str, Any], fallback_title: str = "핵심 정리") -> Dict[str, Any]:
+    """Normalize visual card spec to valid render_edu_info_card kinds with non-duplicate clean items."""
+    raw_kind = str(spec.get("kind") or "key_points").strip().lower()
+    kind_map = {
+        "key_points": "key_points",
+        "key_summary": "key_points",
+        "step_guide": "step_guide",
+        "step_list": "step_guide",
+        "compare_table": "compare_table",
+    }
+    norm_kind = kind_map.get(raw_kind, "key_points")
+    kicker = _summarize_short_phrase(str(spec.get("kicker") or "라이온 성장 뉴스"), max_chars=18)
+    title = _summarize_short_phrase(str(spec.get("title") or fallback_title or "핵심 정리"), max_chars=18)
+    title_key = _norm_compare_key(title)
+
+    def _clean_items(raw_list: Any, limit: int = 3) -> List[str]:
+        out: List[str] = []
+        seen_k: set[str] = set()
+        for x in (raw_list or []):
+            s = _summarize_short_phrase(str(x or ""), max_chars=30)
+            if len(s) < 4:
+                continue
+            sk = _norm_compare_key(s)
+            if sk == title_key or sk in seen_k:
+                continue
+            seen_k.add(sk)
+            out.append(s)
+            if len(out) >= limit:
+                break
+        return out
+
+    cleaned_items = _clean_items(spec.get("items"), limit=3)
+    left_items = _clean_items(spec.get("left_items"), limit=3)
+    right_items = _clean_items(spec.get("right_items"), limit=3)
+    if norm_kind == "compare_table" and (not left_items or not right_items):
+        norm_kind = "key_points"
+    if not cleaned_items and norm_kind != "compare_table":
+        cleaned_items = ["핵심 내용을 본문에서 확인해 보세요", "우리 아이 건강 습관과 함께 점검해요"]
+
+    return {
+        "kind": norm_kind,
+        "kicker": kicker,
+        "title": title,
+        "items": cleaned_items,
+        "left_title": _summarize_short_phrase(str(spec.get("left_title") or ""), max_chars=12),
+        "left_items": left_items,
+        "right_title": _summarize_short_phrase(str(spec.get("right_title") or ""), max_chars=12),
+        "right_items": right_items,
+    }
+
+
 def _make_dojo_news_card(
     slug: str,
     spec: Dict[str, Any],
     topic: str,
+    backdrop_image_path: str = "",
 ) -> str:
     """Create a 0-won local visual infographic card (strictly allow_ai_illustration=False)."""
     from modules.sns.visual_cards import materialize_visual_card
 
+    clean_spec = _normalize_dojo_card_spec(spec, fallback_title=topic)
     try:
         card_path, _ = materialize_visual_card(
-            spec=spec,
+            spec=clean_spec,
             shared_illustration_path="",
             allow_ai_illustration=False,
             topic=topic,
+            backdrop_image_path=backdrop_image_path,
         )
         if card_path and os.path.isfile(card_path):
             return card_path
@@ -1678,9 +1997,9 @@ def _make_dojo_news_card(
     return _render_card_file(
         slug,
         kind="fact_timeline",
-        kicker=str(spec.get("kicker") or "라이온 성장 뉴스"),
-        title=str(spec.get("title") or topic or "핵심 안내"),
-        items=[str(x)[:44] for x in (spec.get("items") or ["핵심 소식을 확인해 보세요"])][:3],
+        kicker=clean_spec["kicker"],
+        title=clean_spec["title"],
+        items=(clean_spec["items"] or ["핵심 소식을 확인해 보세요"])[:3],
     )
 
 
@@ -1691,39 +2010,52 @@ def plan_dojo_news_shorts(
     voice_style: str = "female_bright",
     speech_rate: Optional[float] = None,
     bgm_path: str = "auto",
-    use_ai: bool = False,
+    use_ai: bool = True,
     use_anchor_opening: bool = True,
-    target_duration_sec: float = 28.0,
+    target_duration_sec: float = 30.0,
+    article_meta: Optional[Dict[str, str]] = None,
+    is_local_topic: bool = False,
 ) -> ShortsStoryboard:
-    """Build a 0-won Yangyang Lion growth/community news Short for the dojo YouTube channel.
+    """Build a fact-grounded Yangyang Lion growth/community news Short for the dojo YouTube channel.
 
-    Uses zero paid LLM calls when use_ai=False (default), optionally places a 3.2s Lion Anchor
-    opening clip from sns_motion_clips/, renders 0-won local info cards for missing visuals, and
-    enables append_subscribe_cta=True so ShortsMaker attaches the Baby Lion subscribe closing clip.
+    When use_ai=True (default), calls Gemini Flash Lite (~2 KRW/video) on the full article body
+    to produce 4 non-repeating broadcast scenes and 1:1 synced infographic cards with blurred dojo
+    backdrops. Falls back cleanly to non-repeating offline sentence cards when use_ai=False or keys
+    are absent.
     """
     from modules.sns.media_utils import detect_media_type
     from modules.sns.topic_matcher import pick_anchor_opening_clip, record_used_media
 
     eff_voice = (voice_style or "female_bright").strip() or "female_bright"
     eff_rate, eff_preset = _resolve_news_speech_rate(speech_rate)
-    resolved_series = (series_name or "").strip() or "라이온 성장 뉴스"
+    resolved_series = (series_name or "").strip() or ("양양 라이온 소식" if is_local_topic else "라이온 성장 뉴스")
     raw_memo = _nfc(memo or "").strip()
-    points = _clean_dojo_news_lines(raw_memo, max_points=3)
+
+    meta = dict(article_meta or {})
+    meta_title = _strip_press_noise(str(meta.get("title") or ""))
+    meta_source = str(meta.get("source") or "").strip()
+    meta_date = str(meta.get("pub_date") or "").strip()
+    meta_body = _nfc(str(meta.get("body") or "")).strip()
+    meta_summary = _strip_press_noise(str(meta.get("summary") or ""))
+
+    combined_source = "\n".join(x for x in (meta_title, meta_summary, meta_body, raw_memo) if x).strip()
+    points = _clean_dojo_news_lines(combined_source, max_points=6)
     if not points:
         points = [
-            "우리 아이 바른 자세와 꾸준한 기초 체력이 성장의 바탕입니다",
-            "양양 라이온 합기도·음악줄넘기와 함께 즐겁게 운동 습관을 만들어 보세요",
+            "우리 아이 바른 자세와 꾸준한 기초 체력이 성장의 바탕입니다.",
+            "규칙적인 줄넘기와 합기도 수련이 자신감과 집중력을 키워줍니다.",
+            "매일 10분 스트레칭과 충분한 수면으로 건강한 하루를 만들어 보세요.",
         ]
 
-    # Split colon "Title: summary" if present for cleaner spoken narration
-    p0_title = points[0].split(":", 1)[0].strip() if ":" in points[0] else points[0]
+    p0_title = meta_title or points[0]
     short_hook = _summarize_short_phrase(p0_title, max_chars=18)
-    hook_text = _summarize_short_phrase(f"{resolved_series} · {short_hook}", max_chars=24)
+    hook_text = _summarize_short_phrase(f"{short_hook}", max_chars=22)
     title_core = _summarize_short_phrase(p0_title, max_chars=38)
     title = f"{title_core} #Shorts" if "#shorts" not in title_core.lower() else title_core
+    thumb_title = f"*{_summarize_short_phrase(p0_title, 10)}* 핵심 정리"
 
     def _to_spoken(pt: str, fallback: str) -> str:
-        s = re.sub(r"\s*:\s*", ", ", _nfc(pt or "").strip())
+        s = _strip_press_noise(pt or "")
         s = re.sub(r"\s+", " ", s).strip(" ·-")
         if not s:
             return fallback
@@ -1732,110 +2064,168 @@ def plan_dojo_news_shorts(
         return s[:95]
 
     pt1 = points[0]
-    pt2 = points[1] if len(points) >= 2 else "규칙적인 운동과 충분한 휴식이 아이의 자신감과 집중력을 키워줍니다."
+    pt2 = points[1] if len(points) >= 2 else "규칙적인 신체 활동과 균형 잡힌 식습관이 성장기 기초 체력을 지켜줍니다."
+    pt3 = points[2] if len(points) >= 3 else "가정에서도 매일 가벼운 스트레칭과 바른 자세 습관을 함께 실천해 보세요."
 
+    # Build clean non-repeating offline fallback scenes first
     scenes_draft: List[Dict[str, Any]] = [
         {
-            "caption": f"*{resolved_series}*\n{short_hook}",
-            "narration": f"안녕하세요, {resolved_series}입니다. {_summarize_short_phrase(p0_title, 20)} 소식 전해드립니다."[:58],
-            "duration": 3.2,
+            "caption": short_hook,
+            "narration": f"안녕하세요, {resolved_series}입니다. {_summarize_short_phrase(p0_title, 22)} 핵심 내용을 전해드립니다."[:62],
+            "duration": 3.8,
             "card_spec": {
-                "kind": "key_summary",
+                "kind": "key_points",
                 "kicker": resolved_series,
                 "title": short_hook,
-                "items": [_summarize_short_phrase(p, 26) for p in points[:2]],
+                "items": [_summarize_short_phrase(p, 28) for p in points[1:4] if p] or ["주요 소식을 요약해 드립니다"],
             },
         },
         {
-            "caption": f"*핵심 포인트 1*\n{_summarize_short_phrase(pt1, 18)}",
-            "narration": _to_spoken(pt1, "우리 지역 아이들에게 꼭 필요한 소식입니다."),
+            "caption": _summarize_short_phrase(pt1, 16),
+            "narration": _to_spoken(pt1, "우리 아이 성장에 꼭 필요한 핵심 소식입니다."),
+            "duration": 5.8,
+            "card_spec": {
+                "kind": "key_points",
+                "kicker": "핵심 팩트",
+                "title": "주요 소식 요약",
+                "items": [_summarize_short_phrase(pt1, 28)],
+            },
+        },
+        {
+            "caption": _summarize_short_phrase(pt2, 16),
+            "narration": _to_spoken(pt2, "세부 내용을 함께 확인해 보겠습니다."),
+            "duration": 5.8,
+            "card_spec": {
+                "kind": "key_points",
+                "kicker": "세부 내용",
+                "title": "알아두면 좋은 포인트",
+                "items": [_summarize_short_phrase(pt2, 28), _summarize_short_phrase(pt3, 28)],
+            },
+        },
+        {
+            "caption": "건강한 성장 습관",
+            "narration": "아이의 건강한 성장은 매일의 작은 습관에서 시작됩니다. 오늘도 규칙적인 운동과 바른 자세를 함께 응원합니다.",
             "duration": 5.5,
             "card_spec": {
-                "kind": "key_summary",
-                "kicker": f"{resolved_series} · 핵심 1",
-                "title": _summarize_short_phrase(pt1, 20),
-                "items": [pt1[:42]],
-            },
-        },
-        {
-            "caption": f"*핵심 포인트 2*\n{_summarize_short_phrase(pt2, 18)}",
-            "narration": _to_spoken(pt2, "꾸준한 운동과 안전한 생활 습관이 아이 성장을 지켜줍니다."),
-            "duration": 5.5,
-            "card_spec": {
-                "kind": "step_list",
-                "kicker": "우리 아이 실천 가이드",
-                "title": _summarize_short_phrase(pt2, 20),
-                "items": [pt2[:38], "양양 학부모님과 함께 확인해 보세요"],
-            },
-        },
-        {
-            "caption": "*양양 라이온* 함께 응원합니다",
-            "narration": "양양 아이들의 건강한 성장을 위해 핵심 소식을 정리해 드렸습니다. 가정에서도 가볍게 실천해 보세요.",
-            "duration": 4.5,
-            "card_spec": {
-                "kind": "key_summary",
-                "kicker": "양양 라이온 합기도",
-                "title": "건강한 성장 습관",
-                "items": ["합기도 · 음악줄넘기 · 유소년 스포츠", "우리 아이 안전과 체력을 응원합니다"],
+                "kind": "step_guide",
+                "kicker": "우리 아이 실천 팁",
+                "title": "오늘부터 작은 실천",
+                "items": [
+                    "매일 10분 가벼운 스트레칭",
+                    "주 3회 이상 즐거운 유산소 운동",
+                    "바른 자세와 충분한 수면 지키기",
+                ],
             },
         },
     ]
 
-    # Optional low-cost AI rewrite ONLY when explicitly requested (use_ai=True)
-    if use_ai and raw_memo:
+    # Fact-grounded Gemini Flash Lite script + 1:1 synced infographic cards (~2 KRW/video)
+    if use_ai and (raw_memo or meta_body or meta_title):
         gemini_key, openai_key = _resolve_api_keys()
         if gemini_key or openai_key:
             try:
                 from config.config import Config
                 from modules.sns.sns_copywriter import get_ai_model
 
+                framing_rule = (
+                    "양양 지역 학부모·아이들에게 도움이 되는 지역 소식 관점으로 소개하세요."
+                    if is_local_topic
+                    else "특정 타 지역 사례가 기사여도 우리 아이 모두에게 해당하는 성장·체력·안전 정보 관점으로 제목과 훅을 작성하세요."
+                )
+                article_block = (
+                    f"[기사 제목] {meta_title or p0_title}\n"
+                    f"[언론사/날짜] {meta_source or '미상'} / {meta_date or '최신'}\n"
+                    f"[본문 및 요약]\n{(meta_body or meta_summary or raw_memo)[:2400]}"
+                )
                 prompt = (
-                    "당신은 양양 라이온 합기도(어린이 합기도·음악줄넘기·유소년 스포츠)의 따뜻한 앵커입니다.\n"
-                    "아래 메모를 학부모가 듣기 편한 4컷 쇼츠 대본 JSON으로 다듬어 주세요.\n"
-                    "주의: 기사 원문 단순 복붙 금지, 공포/비난 금지, 마지막 4번째 컷은 평서형 응원 마무리로 쓰고 "
-                    "'구독', '좋아요', 물음표(?)는 절대 넣지 마세요.\n"
-                    "JSON 스키마: {\"hook_text\":\"<=22자\", \"title\":\"<=38자\", "
-                    "\"scenes\":[{\"caption\":\"<=22자\",\"narration\":\"26~55자\"}, ...4개]}\n\n"
-                    f"시리즈: {resolved_series}\n메모:\n{raw_memo[:1400]}"
+                    "당신은 양양 라이온 합기도(어린이 합기도·음악줄넘기·유소년 스포츠) 도장의 따뜻한 숏츠 뉴스 작가입니다.\n"
+                    "아래 실제 기사 본문의 사실·수치·핵심 내용만을 바탕으로 학부모가 30초 안에 유익하게 볼 수 있는 4컷 숏츠 대본과 인포그래픽 카드 JSON을 작성하세요.\n\n"
+                    "[절대 규칙]\n"
+                    "1. 기사에 없는 숫자·기관·사실은 절대 지어내지 마세요. 수치의 높음/낮음·평균 미달 표현을 정확하게 쓰세요.\n"
+                    "2. 제목만 되풀이하거나 같은 문장을 컷마다 반복하지 마세요. 언론사명(예: - 굿모닝경제)을 제목·대본·카드에 넣지 마세요.\n"
+                    f"3. {framing_rule}\n"
+                    f"4. 컷 0(사자 앵커 오프닝): '안녕하세요, {resolved_series}입니다.'로 시작해 핵심 화두 1문장 (32~50자), 짧은 자막 (8~16자).\n"
+                    "5. 컷 1(핵심 팩트 카드): 기사의 구체적 사실·수치·발표 내용을 설명 (대본 45~78자) + 카드 항목 3개(각 10~26자, 카드 제목과 중복 금지).\n"
+                    "6. 컷 2(세부 내용 카드): 기사 속 원인·배경·세부 현황·일정을 설명 (대본 45~78자) + 카드 항목 2~3개(각 10~26자, 대본과 1:1 일치).\n"
+                    "7. 컷 3(우리 아이 실천 팁 카드): 학부모·아이가 바로 실천할 3가지 포인트 (대본 45~72자, 평서형 따뜻한 마무리, '구독'·'좋아요'·물음표(?) 금지).\n\n"
+                    "JSON 형식:\n"
+                    "{\n"
+                    '  "title": "유튜브 쇼츠 제목 (36자 이내, #Shorts 제외)",\n'
+                    '  "hook_text": "상단 훅 문구 (20자 이내)",\n'
+                    '  "thumbnail_title": "커버 제목 (*강조* 1곳, 18자 이내)",\n'
+                    '  "scenes": [\n'
+                    '    {"caption": "컷0 짧은 자막", "narration": "컷0 대본"},\n'
+                    '    {"caption": "컷1 자막", "narration": "컷1 대본", "card": {"kind": "key_points", "kicker": "핵심 팩트", "title": "14자 이내", "items": ["팩트1", "팩트2", "팩트3"]}},\n'
+                    '    {"caption": "컷2 자막", "narration": "컷2 대본", "card": {"kind": "key_points", "kicker": "세부 내용", "title": "14자 이내", "items": ["내용1", "내용2", "내용3"]}},\n'
+                    '    {"caption": "컷3 자막", "narration": "컷3 대본", "card": {"kind": "step_guide", "kicker": "우리 아이 실천 팁", "title": "14자 이내", "items": ["실천1", "실천2", "실천3"]}}\n'
+                    "  ]\n"
+                    "}\n\n"
+                    f"{article_block}"
                 )
                 raw_ai = ""
                 if gemini_key:
-                    raw_ai = _gemini_generate_content(
-                        prompt,
-                        gemini_key=gemini_key,
-                        model=get_ai_model("fast") if callable(get_ai_model) else get_gemini_model(),
-                        temperature=0.4,
-                    )
-                elif openai_key:
+                    try:
+                        raw_ai = _gemini_generate_content(
+                            parts=[{"text": prompt}],
+                            gemini_key=gemini_key,
+                            model=get_gemini_model(),
+                            temperature=0.3,
+                            max_output_tokens=2048,
+                            response_mime_type="application/json",
+                            timeout=45,
+                        )
+                    except Exception as gem_err:
+                        print(f"[Step 2] [NewsResearcher] Gemini 성장 뉴스 작성 실패(OpenAI 폴백 확인): {gem_err}")
+                if (not raw_ai) and openai_key:
                     raw_ai = Config.call_openai_chat_rest(
                         api_key=openai_key,
                         model=get_ai_model("fast"),
                         messages=[{"role": "user", "content": prompt}],
-                        temperature=0.4,
+                        temperature=0.3,
                     )
                 parsed = json.loads(_strip_json_fences(raw_ai or "{}"))
                 ai_scenes = parsed.get("scenes") if isinstance(parsed, dict) else None
                 if isinstance(ai_scenes, list) and len(ai_scenes) == 4:
                     if str(parsed.get("hook_text") or "").strip():
-                        hook_text = _summarize_short_phrase(str(parsed["hook_text"]), 24)
+                        hook_text = _summarize_short_phrase(str(parsed["hook_text"]), 22)
                     if str(parsed.get("title") or "").strip():
-                        t_ai = _summarize_short_phrase(str(parsed["title"]), 42)
+                        t_ai = _summarize_short_phrase(str(parsed["title"]), 40)
                         title = t_ai if "#shorts" in t_ai.lower() else f"{t_ai} #Shorts"
+                    if str(parsed.get("thumbnail_title") or "").strip():
+                        raw_th = _strip_press_noise(str(parsed["thumbnail_title"])).strip()
+                        thumb_title = raw_th[:24]
                     for i_s, ai_sc in enumerate(ai_scenes):
-                        if isinstance(ai_sc, dict):
-                            cap_ai = str(ai_sc.get("caption") or "").strip()
-                            nar_ai = str(ai_sc.get("narration") or "").strip()
-                            if cap_ai:
-                                scenes_draft[i_s]["caption"] = cap_ai[:26]
-                            if nar_ai:
-                                if i_s == 3:
-                                    nar_ai = re.sub(r"[?？]+", ".", nar_ai)
-                                    nar_ai = nar_ai.replace("구독", "").replace("좋아요", "").strip()
-                                scenes_draft[i_s]["narration"] = nar_ai[:95]
+                        if not isinstance(ai_sc, dict):
+                            continue
+                        cap_ai = _strip_press_noise(str(ai_sc.get("caption") or "")).strip()
+                        nar_ai = _strip_press_noise(str(ai_sc.get("narration") or "")).strip()
+                        if cap_ai:
+                            scenes_draft[i_s]["caption"] = _summarize_short_phrase(cap_ai, 22)
+                        if nar_ai:
+                            if i_s == 3:
+                                nar_ai = re.sub(r"[?？]+", ".", nar_ai)
+                                nar_ai = nar_ai.replace("구독", "").replace("좋아요", "").strip()
+                                if nar_ai and nar_ai[-1] not in ".!":
+                                    nar_ai = f"{nar_ai}."
+                            scenes_draft[i_s]["narration"] = nar_ai[:120]
+                        card_ai = ai_sc.get("card")
+                        if isinstance(card_ai, dict):
+                            scenes_draft[i_s]["card_spec"] = _normalize_dojo_card_spec(
+                                card_ai,
+                                fallback_title=scenes_draft[i_s]["caption"],
+                            )
             except Exception as ai_err:
-                print(f"[Step 2] [NewsResearcher] 라이온 성장 뉴스 AI 다듬기 건너뜀(0원 오프라인 유지): {ai_err}")
+                print(f"[Step 2] [NewsResearcher] 라이온 성장 뉴스 AI 작성 건너뜀(오프라인 폴백): {ai_err}")
 
-    # Resolve optional 3.2s Lion Anchor opening clip (0원 local asset)
+    # Compute dynamic natural durations from final narration lengths
+    for idx_d, sc_d in enumerate(scenes_draft):
+        nar_len = len(str(sc_d.get("narration") or "").strip())
+        if idx_d == 0:
+            sc_d["duration"] = max(3.0, min(3.5, round(nar_len / 12.0 + 0.4, 1)))
+        else:
+            sc_d["duration"] = max(4.5, min(8.5, round(nar_len / 9.2 + 0.9, 1)))
+
+    # Resolve optional Lion Anchor opening clip (0원 local asset)
     anchor_clip = ""
     if use_anchor_opening:
         try:
@@ -1852,6 +2242,7 @@ def plan_dojo_news_shorts(
         for p in (media_paths or [])
         if p and os.path.isfile(p)
     ]
+    backdrop_photo = valid_user_media[0] if (valid_user_media and detect_media_type(valid_user_media[0]) == "image") else _pick_dojo_backdrop_photo()
     user_cursor = 0
     stamp = int(time.time())
     built_scenes: List[SceneItem] = []
@@ -1873,6 +2264,7 @@ def plan_dojo_news_shorts(
                 f"dojo_news_{stamp}_s{idx}",
                 sc_d["card_spec"],
                 resolved_series,
+                backdrop_image_path=backdrop_photo,
             )
             mtype = "image"
             motion = "none"
@@ -1907,13 +2299,16 @@ def plan_dojo_news_shorts(
         bgm_vol = 0.26
         bgm_duck = True
 
-    hashtags = _detect_dojo_news_hashtags(f"{resolved_series} {raw_memo}")
+    hashtags = _detect_dojo_news_hashtags(f"{resolved_series} {title} {combined_source[:400]}")
     desc_lines = [
         f"[{resolved_series}] {title.replace('#Shorts', '').strip()}",
         "",
         "양양 아이들의 건강한 성장·체력·안전 소식을 전하는 라이온체육관입니다.",
-        *[f"• {p[:110]}" for p in points[:3]],
+        *[f"• {str(sc_d['narration'])[:110]}" for sc_d in scenes_draft[1:4]],
     ]
+    if meta_source:
+        desc_lines.append("")
+        desc_lines.append(f"참고 보도: {meta_source}" + (f" ({meta_date[:16]})" if meta_date else ""))
 
     return ShortsStoryboard(
         mode="semi",
@@ -1923,9 +2318,9 @@ def plan_dojo_news_shorts(
         episode_number=0,
         total_episodes=0,
         hook_text=hook_text,
-        thumbnail_title=f"{resolved_series} *{short_hook}*",
+        thumbnail_title=thumb_title,
         ending_cta="양양 아이들의 성장을 함께 응원합니다",
-        source_note="",
+        source_note=f"참고: {meta_source}" if meta_source else "",
         title=title,
         description="\n".join(desc_lines),
         hashtags=hashtags,
@@ -1936,7 +2331,7 @@ def plan_dojo_news_shorts(
         outro=OutroConfig(enabled=False),
         render=RenderConfig(
             transition_sec=0.20,
-            target_duration_sec=float(target_duration_sec or 28.0),
+            target_duration_sec=float(target_duration_sec or 30.0),
             max_total_duration=45.0,
             speech_speed=eff_preset,
             speech_rate=eff_rate,
@@ -1949,8 +2344,8 @@ def plan_dojo_news_shorts(
     )
 
 
-def _is_safe_dojo_news_item(item: Dict[str, str]) -> bool:
-    """Return True only for wholesome, family-friendly articles suitable for the dojo channel."""
+def _is_safe_dojo_news_item(item: Dict[str, str], max_age_days: int = 365) -> bool:
+    """Return True only for fresh, wholesome, non-ad articles suitable for the dojo channel."""
     if not isinstance(item, dict):
         return False
     title = _nfc(item.get("title") or "").strip()
@@ -1961,6 +2356,17 @@ def _is_safe_dojo_news_item(item: Dict[str, str]) -> bool:
     for kw in _DOJO_NEWS_BLOCKED_KEYWORDS:
         if kw in blob:
             return False
+    raw_pd = str(item.get("pub_date") or "").strip()
+    if raw_pd and max_age_days > 0:
+        try:
+            dt = parsedate_to_datetime(raw_pd)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            age_days = (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).days
+            if age_days > int(max_age_days):
+                return False
+        except Exception:
+            pass
     return True
 
 
@@ -2052,7 +2458,7 @@ def get_dojo_news_automation_settings(settings_path: Optional[str] = None) -> Di
         "upload_mode": upload_mode,
         "auto_open_editor": bool(data.get("dojo_news_auto_open_editor", True)),
         "voice_style": str(data.get("dojo_news_voice_style") or "female_bright").strip() or "female_bright",
-        "use_ai": bool(data.get("dojo_news_use_ai", False)),
+        "use_ai": bool(data.get("dojo_news_use_ai", True)),
         "use_anchor": bool(data.get("dojo_news_use_anchor", True)),
     }
 
@@ -2128,7 +2534,7 @@ def build_daily_dojo_news_draft(
         primary_bucket = _DOJO_NEWS_7_3_PATTERN[run_count % len(_DOJO_NEWS_7_3_PATTERN)]
         secondary_bucket = "local" if primary_bucket == "national" else "national"
 
-        fetcher = search_fn or search_hapkido_news
+        fetcher = search_fn or search_dojo_growth_news
         picked_items: List[Dict[str, str]] = []
         used_bucket = ""
         used_query = ""
@@ -2156,28 +2562,45 @@ def build_daily_dojo_news_draft(
                     if any(_dojo_news_item_key(x) == ikey for x in fresh_safe):
                         continue
                     fresh_safe.append(it)
-                    if len(fresh_safe) >= 2:
+                    if len(fresh_safe) >= 3:
                         break
                 if fresh_safe:
-                    picked_items = fresh_safe
-                    used_bucket = bucket
-                    used_query = query
-                    if bucket == "national":
-                        new_nat_idx = (q_idx + 1) % len(pool)
-                    else:
-                        new_loc_idx = (q_idx + 1) % len(pool)
-                    break
+                    # Enrich top candidates with real article body text and choose the single richest article
+                    best_item: Optional[Dict[str, str]] = None
+                    best_score = -1
+                    for cand in fresh_safe:
+                        body_txt = ""
+                        cand_link = str(cand.get("link") or "").strip()
+                        if cand_link and search_fn is None:
+                            body_txt = fetch_article_body_text(cand_link)
+                        cand_copy = dict(cand)
+                        cand_copy["body"] = body_txt
+                        score = len(body_txt) * 2 + len(str(cand.get("summary") or ""))
+                        if score > best_score:
+                            best_score = score
+                            best_item = cand_copy
+                    if best_item is not None:
+                        picked_items = [best_item]
+                        used_bucket = bucket
+                        used_query = query
+                        if bucket == "national":
+                            new_nat_idx = (q_idx + 1) % len(pool)
+                        else:
+                            new_loc_idx = (q_idx + 1) % len(pool)
+                        break
             if picked_items:
                 break
 
         if not picked_items:
             return {"created": False, "reason": "no_fresh_safe_articles", "date": today_str}
 
-        memo_lines = [
-            f"- [{it.get('source') or '언론 보도'}] {it.get('title') or ''}: {it.get('summary') or ''}"
-            for it in picked_items
-        ]
-        memo = "\n".join(memo_lines)[:1800]
+        chosen = picked_items[0]
+        chosen_body = str(chosen.get("body") or "").strip()
+        chosen_summary = _strip_press_noise(str(chosen.get("summary") or ""))
+        memo = (
+            f"[{chosen.get('source') or '뉴스 보도'}] {chosen.get('title') or ''}\n"
+            f"{(chosen_body or chosen_summary)[:2200]}"
+        ).strip()
         series_name = "양양 라이온 소식" if used_bucket == "local" else "라이온 성장 뉴스"
         speech_rate = get_shorts_speech_rate(settings_path=settings_path)
 
@@ -2189,6 +2612,8 @@ def build_daily_dojo_news_draft(
             bgm_path="auto",
             use_ai=bool(cfg["use_ai"]),
             use_anchor_opening=bool(cfg["use_anchor"]),
+            article_meta=chosen,
+            is_local_topic=(used_bucket == "local"),
         )
         entry = enqueue_shorts_draft(
             sb,

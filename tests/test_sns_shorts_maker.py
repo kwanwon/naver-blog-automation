@@ -12230,10 +12230,21 @@ class TestShortsEngine(unittest.TestCase):
         )
         self.assertTrue(r2["created"])
         self.assertTrue(r2["scheduled"])
-        # National items already seen on day 1 -> falls back cleanly to fresh local item!
-        self.assertEqual(r2["bucket"], "local")
+        self.assertEqual(r2["bucket"], "national")
+        self.assertNotEqual(r2["items"][0]["link"], r1["items"][0]["link"])
+        r3 = build_daily_dojo_news_draft(
+            force=False,
+            now=datetime(2026, 12, 30, 8, 10),
+            queue_path=q_path,
+            settings_path=s_path,
+            state_path=st_path,
+            search_fn=_fake_search,
+        )
+        self.assertTrue(r3["created"])
+        self.assertTrue(r3["scheduled"])
+        self.assertEqual(r3["bucket"], "local")
         q_after = load_draft_queue(queue_path=q_path)
-        self.assertEqual(len(q_after), 2)
+        self.assertEqual(len(q_after), 3)
         d2 = next(d for d in q_after if d["draft_id"] == r2["draft_id"])
         self.assertEqual(d2["status"], "scheduled")
         self.assertEqual(d2["scheduled_platforms"], ["youtube"])
@@ -12252,6 +12263,125 @@ class TestShortsEngine(unittest.TestCase):
         self.assertIn("news_workspace_mode_dd.on_change = _apply_news_mode_visibility", ui_src)
         self.assertIn("sports_fact_policy_box.visible = not is_dojo_m", ui_src)
         self.assertEqual(ui_src.count("news_mode_dd = ft.Dropdown("), 1)
+
+    def test_dojo_news_real_body_cards_and_no_midword_split(self) -> None:
+        import json
+        from unittest.mock import patch
+        from modules.sns.news_researcher import (
+            _clean_dojo_news_lines,
+            _is_safe_dojo_news_item,
+            _normalize_dojo_card_spec,
+            parse_bing_rss_xml,
+            plan_dojo_news_shorts,
+        )
+        from modules.sns.visual_cards import get_visual_card_spec_path
+
+        # 1) parse_bing_rss_xml unwraps Bing apiclick redirect URLs and strips press noise
+        bing_xml = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<rss version="2.0" xmlns:News="http://www.bing.com/news/search"><channel>'
+            b'<item>'
+            b'<title>\xec\x96\x91\xec\x96\x91\xea\xb5\xb0\xec\xb2\xb4\xec\x9c\xa1\xed\x9a\x8c, \xec\x9c\xa0\xec\x86\x8c\xeb\x85\x84 \xec\xa4\x84\xeb\x84\x98\xea\xb8\xb0 \xea\xb5\x90\xec\x8b\xa4 \xec\x9a\xb4\xec\x98\x81 - \xea\xb0\x95\xec\x9b\x90\xec\x9d\xbc\xeb\xb3\xb4</title>'
+            b'<description>[\xea\xb0\x95\xec\x9b\x90\xec\x9d\xbc\xeb\xb3\xb4=\xed\x99\x8d\xea\xb8\xb8\xeb\x8f\x99 \xea\xb8\xb0\xec\x9e\x90] \xec\x96\x91\xec\x96\x91\xea\xb5\xb0\xec\xb2\xb4\xec\x9c\xa1\xed\x9a\x8c\xea\xb0\x80 \xec\xb4\x88\xeb\x93\xb1\xed\x95\x99\xec\x83\x9d 120\xeb\xaa\x85\xec\x9d\x84 \xeb\x8c\x80\xec\x83\x81\xec\x9c\xbc\xeb\xa1\x9c \xec\xa4\x84\xeb\x84\x98\xea\xb8\xb0 \xea\xb5\x90\xec\x8b\xa4\xec\x9d\x84 \xec\x97\xb0\xeb\x8b\xa4.</description>'
+            b'<link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3a%2f%2fwww.kwnews.co.kr%2farticle%2f12345</link>'
+            b'<pubDate>Mon, 28 Dec 2026 01:00:00 GMT</pubDate>'
+            b'<News:Source>\xea\xb0\x95\xec\x9b\x90\xec\x9d\xbc\xeb\xb3\xb4</News:Source>'
+            b'</item></channel></rss>'
+        )
+        parsed_bing = parse_bing_rss_xml(bing_xml, max_items=5)
+        self.assertEqual(len(parsed_bing), 1)
+        self.assertEqual(parsed_bing[0]["link"], "https://www.kwnews.co.kr/article/12345")
+        self.assertNotIn("강원일보", parsed_bing[0]["title"])
+        self.assertNotIn("홍길동 기자", parsed_bing[0]["summary"])
+        self.assertEqual(parsed_bing[0]["source"], "강원일보")
+
+        # 2) Never split mid-word on '수요' and deduplicate "Headline - Press: Headline Press"
+        bad_line = (
+            "양양군체육회, 군민 수요 반영한 2027년 서핑 프로그램 준비 착수 - 굿모닝경제: "
+            "양양군체육회, 군민 수요 반영한 2027년 서핑 프로그램 준비 착수 굿모닝경제"
+        )
+        cleaned = _clean_dojo_news_lines(bad_line, max_points=4)
+        self.assertEqual(len(cleaned), 1)
+        self.assertIn("군민 수요 반영한", cleaned[0])
+        self.assertNotIn("굿모닝경제", cleaned[0])
+
+        # 3) Safety filter blocks commercial ads and stale (>365d) articles
+        self.assertFalse(_is_safe_dojo_news_item({"title": "뉴온, 어린이 키성장 건기식 출시 13만포 판매", "summary": "건강기능식품"}))
+        self.assertFalse(_is_safe_dojo_news_item({"title": "어린이 반대교합 예방교정 만 6세 전 시작", "summary": "치아교정"}))
+        self.assertFalse(_is_safe_dojo_news_item({"title": "어린이 바른자세 스트레칭 안내", "summary": "건강 습관", "pub_date": "Wed, 08 Sep 2021 08:00:00 GMT"}))
+        self.assertTrue(_is_safe_dojo_news_item({"title": "초등학생 체력 향상을 위한 줄넘기 운동", "summary": "기초체력 안내", "pub_date": "Mon, 14 Dec 2026 08:00:00 GMT"}))
+
+        # 4) Card normalization maps legacy kinds and drops title-duplicate items
+        norm_spec = _normalize_dojo_card_spec({
+            "kind": "key_summary",
+            "kicker": "핵심 팩트",
+            "title": "초등 체력 현황",
+            "items": ["초등 체력 현황", "저체력 비율 17.56% 기록", "저체력 비율 17.56% 기록", "균형 있는 식사와 운동"],
+        })
+        self.assertEqual(norm_spec["kind"], "key_points")
+        self.assertEqual(norm_spec["items"], ["저체력 비율 17.56% 기록", "균형 있는 식사와 운동"])
+
+        # 5) plan_dojo_news_shorts passes parts=[{"text": ...}] to Gemini and produces 1:1 synced valid cards
+        captured = {}
+
+        def _fake_gemini(parts, gemini_key, model=None, temperature=0.2, max_output_tokens=8192, response_mime_type=None, timeout=120, **kw):
+            captured["parts"] = parts
+            captured["model"] = model
+            captured["mime"] = response_mime_type
+            return json.dumps({
+                "title": "우리 아이 기초 체력, 지금 점검하세요",
+                "hook_text": "초등 체력 비상 신호",
+                "thumbnail_title": "우리 아이 *체력* 점검",
+                "scenes": [
+                    {"caption": "초등 체력 점검", "narration": "안녕하세요, 라이온 성장 뉴스입니다. 초등학생 저체력 비율 소식 전해드립니다."},
+                    {
+                        "caption": "저체력 비율 17.56%",
+                        "narration": "교육부 체력평가 결과 충북 초등학생의 4, 5등급 저체력 비율이 17.56%로 집계됐습니다.",
+                        "card": {"kind": "key_points", "kicker": "핵심 팩트", "title": "학생 체력평가 결과", "items": ["초등 저체력 17.56%", "중학생 저체력 16.7%", "고등학생 저체력 21.1%"]},
+                    },
+                    {
+                        "caption": "전국 평균도 역대 최고",
+                        "narration": "전국 학생 저체력 비율도 16.9%로 역대 최고치를 기록해 꾸준한 운동 습관이 중요해졌습니다.",
+                        "card": {"kind": "key_points", "kicker": "세부 내용", "title": "전국 체력 추이", "items": ["전국 평균 16.9% 기록", "초등 13.9%·중등 14.9%", "고등학생은 21.5% 해당"]},
+                    },
+                    {
+                        "caption": "매일 10분 운동 실천",
+                        "narration": "가정에서도 규칙적인 줄넘기와 스트레칭으로 우리 아이 기초 체력을 천천히 키워주세요. 구독과 좋아요?",
+                        "card": {"kind": "step_guide", "kicker": "우리 아이 실천 팁", "title": "기초 체력 습관", "items": ["매일 10분 스트레칭", "주 3회 줄넘기 운동", "균형 잡힌 식사 챙기기"]},
+                    },
+                ],
+            }, ensure_ascii=False)
+
+        with patch("modules.sns.news_researcher._resolve_api_keys", return_value=("fake_gem_key", "")), \
+             patch("modules.sns.news_researcher._gemini_generate_content", side_effect=_fake_gemini):
+            sb = plan_dojo_news_shorts(
+                memo="충북 초등학생 체력 17.56%",
+                article_meta={
+                    "title": "충북 초등학생 체력 17.56%로 전국평균 미달",
+                    "source": "동양일보",
+                    "pub_date": "Mon, 14 Dec 2026 08:00:00 GMT",
+                    "body": "교육부 PAPS 결과 저체력 비율이 16.9%로 역대 최고치를 기록했다.",
+                },
+                use_ai=True,
+                use_anchor_opening=False,
+            )
+
+        self.assertIsInstance(captured.get("parts"), list)
+        self.assertIn("text", captured["parts"][0])
+        self.assertIn("gemini", str(captured.get("model") or "").lower())
+        self.assertEqual(captured.get("mime"), "application/json")
+        self.assertEqual(len(sb.scenes), 4)
+        self.assertNotIn("구독", sb.scenes[3].narration)
+        self.assertNotIn("좋아요", sb.scenes[3].narration)
+        self.assertNotIn("?", sb.scenes[3].narration)
+        for s_i in (1, 2, 3):
+            spec_p = get_visual_card_spec_path(sb.scenes[s_i].media_path)
+            self.assertTrue(os.path.isfile(spec_p))
+            with open(spec_p, "r", encoding="utf-8") as sf:
+                sp = json.load(sf)
+            self.assertIn(sp["kind"], ("key_points", "step_guide", "compare_table"))
+            self.assertGreaterEqual(len(sp["items"]), 2)
+            self.assertNotIn(sp["title"], sp["items"])
 
 
 if __name__ == "__main__":

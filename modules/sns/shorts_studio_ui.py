@@ -69,11 +69,13 @@ from modules.sns.news_researcher import (
     PRESET_NEWS_QUERIES,
     anonymize_storyboard,
     build_daily_dojo_news_draft,
+    fetch_article_body_text,
     get_dojo_news_automation_settings,
     load_case_folder,
     plan_case_storyline,
     plan_dojo_news_shorts,
     save_dojo_news_automation_settings,
+    search_dojo_growth_news,
     search_hapkido_news,
 )
 from modules.sns.publish_scheduler import (
@@ -1000,8 +1002,8 @@ def build_shorts_studio_tab(
         on_change=lambda e: save_dojo_news_automation_settings(use_anchor=bool(dojo_news_anchor_cb.value)),
     )
     dojo_news_use_ai_cb = ft.Checkbox(
-        label="🤖 AI 대본 다듬기 (편당 ~5원 · 끄면 완전 0원)",
-        value=bool(_init_dn_cfg.get("use_ai", False)),
+        label="🤖 AI 팩트 요약 · 카드 맞춤 대본 (편당 ~2원 · 강력 추천)",
+        value=bool(_init_dn_cfg.get("use_ai", True)),
         on_change=lambda e: save_dojo_news_automation_settings(use_ai=bool(dojo_news_use_ai_cb.value)),
     )
     news_series_field = ft.TextField(
@@ -1764,7 +1766,7 @@ def build_shorts_studio_tab(
 
             def _bg() -> None:
                 try:
-                    items = search_hapkido_news(q, max_items=8)
+                    items = search_dojo_growth_news(q, max_items=8) if is_dojo_m else search_hapkido_news(q, max_items=8)
                     if not items:
                         news_status.value = "검색 결과가 없습니다. 다른 키워드로 시도해 보세요."
                     else:
@@ -1804,18 +1806,34 @@ def build_shorts_studio_tab(
             if not picked:
                 _notify("반영할 기사를 1개 이상 선택해주세요.", ft.Colors.ORANGE_700)
                 return
-            summary_lines = [f"- [{it['source']}] {it['title']}: {it['summary']}" for it in picked]
-            news_memo_field.value = "\n".join(summary_lines)[:1800]
             if is_dojo_m:
                 if not (news_series_field.value or "").strip():
                     news_series_field.value = "라이온 성장 뉴스"
-            else:
-                anonymize_checkbox.value = True
-                if not (news_series_field.value or "").strip():
-                    news_series_field.value = "합기도 뉴스"
+                chosen = picked[0]
+                news_status.value = "📄 선택한 기사 본문까지 불러오는 중..."
+                _safe_update()
+
+                def _bg_apply() -> None:
+                    body_txt = fetch_article_body_text(chosen.get("link") or "")
+                    content_txt = (body_txt or chosen.get("summary") or "").strip()
+                    news_memo_field.value = f"[{chosen.get('source') or '뉴스 보도'}] {chosen.get('title') or ''}\n{content_txt}"[:2400]
+                    _close_dialog(dlg)
+                    _safe_update()
+                    if body_txt:
+                        _notify(f"기사 본문까지 반영했습니다! ({len(body_txt)}자)", ft.Colors.TEAL_700)
+                    else:
+                        _notify("기사 요약을 메모에 반영했습니다!", ft.Colors.TEAL_700)
+
+                threading.Thread(target=_bg_apply, daemon=True).start()
+                return
+            summary_lines = [f"- [{it['source']}] {it['title']}: {it['summary']}" for it in picked]
+            news_memo_field.value = "\n".join(summary_lines)[:1800]
+            anonymize_checkbox.value = True
+            if not (news_series_field.value or "").strip():
+                news_series_field.value = "합기도 뉴스"
             _close_dialog(dlg)
             _safe_update()
-            _notify(f"선택한 기사 {len(picked)}건을 뉴스 탭 메모에 반영했습니다!", ft.Colors.TEAL_700 if is_dojo_m else ft.Colors.RED_700)
+            _notify(f"선택한 기사 {len(picked)}건을 뉴스 탭 메모에 반영했습니다!", ft.Colors.RED_700)
 
         preset_row = ft.Row(
             wrap=True,
@@ -5863,7 +5881,7 @@ def build_shorts_studio_tab(
             spacing=6,
             controls=[
                 ft.Text(
-                    "🦁 라이온 소식 · 성장 뉴스 모드 (도장 채널 연동 · 0원 기본)",
+                    "🦁 라이온 소식 · 성장 뉴스 모드 (도장 채널 연동 · 편당 ~2원)",
                     size=14,
                     weight=ft.FontWeight.BOLD,
                     color=ft.Colors.TEAL_900,
@@ -5874,7 +5892,7 @@ def build_shorts_studio_tab(
                     color=ft.Colors.BLUE_GREY_900,
                 ),
                 ft.Text(
-                    "• 무료 성우(0원) + 사자 앵커 3초 오프닝(0원) + 아기사자 구독·좋아요 엔딩(0원) + 로컬 요약 카드(0원)로 추가 비용 없이 제작됩니다.",
+                    "• 무료 성우(0원) + 사자 앵커 오프닝(0원) + 아기사자 엔딩(0원) + AI 팩트 요약·카드 대본(편당 ~2원)으로 실속 있게 제작됩니다.",
                     size=12,
                     color=ft.Colors.BLUE_GREY_900,
                 ),
