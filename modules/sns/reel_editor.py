@@ -7728,20 +7728,21 @@ def build_field_reel_storyboard(
                 z_tgt_x = float(loc_rep["zoom_x"])
                 z_tgt_y = float(loc_rep["zoom_y"])
                 rep_var_idx = max(0, inserted_replay_count - 1) % 3
+                rew_pool = ("*득점 장면* 다시보기", "*핵심 순간* 다시보기", "*결정적 순간* 다시보기")
                 if primary_s_type == "head_kick":
-                    rew_cap = "*득점 장면* 다시보기"
+                    rew_cap = rew_pool[rep_var_idx]
                     slow_cap = "*상단 차기 +2점* 다시보기"
                 elif primary_s_type == "crouch_spin_kick":
-                    rew_cap = "*득점 장면* 다시보기"
+                    rew_cap = rew_pool[rep_var_idx]
                     slow_cap = "*앉아 뒤돌려차기 +2점* 다시보기"
                 elif primary_s_type == "throw_score":
-                    rew_cap = "*득점 장면* 다시보기"
+                    rew_cap = rew_pool[rep_var_idx]
                     slow_cap = "*완벽한 넘기기 +2점* 다시보기"
                 elif pts_val >= 2 or is_true_2pt_strike:
-                    rew_cap = ("*득점 장면* 다시보기", "*핵심 순간* 다시보기", "*결정적 순간* 다시보기")[rep_var_idx]
+                    rew_cap = rew_pool[rep_var_idx]
                     slow_cap = ("*결정적 +2점* 다시보기", "*승부를 가른 +2점* 다시보기", "*완벽한 마무리 +2점* 다시보기")[rep_var_idx]
                 else:
-                    rew_cap = "*득점 장면* 다시보기"
+                    rew_cap = rew_pool[rep_var_idx]
                     slow_cap = "*결정적 한 방* 다시보기"
                 # 1) 되돌리기 (Crisp Rewind)
                 scenes.append(

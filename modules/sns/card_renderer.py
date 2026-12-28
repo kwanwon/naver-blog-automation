@@ -1349,9 +1349,18 @@ def render_caption_overlay(
         )
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     norm_theme = theme if theme in _THEME_HIGHLIGHT_COLORS else "action"
+    hook_clean = _clean_render_text(hook_text)
+    top_title = (
+        hook_clean
+        if norm_theme == "news"
+        else (hook_clean or (_clean_render_text(series_name) if scene_index == 0 else ""))
+    )
     is_clean_fullbleed = (not show_top_ticker) and (not show_key_point_banner) and norm_theme != "news"
     if is_clean_fullbleed:
-        _draw_top_vignette(overlay, height_px=340, max_alpha=155, start_y=0)
+        if top_title:
+            _draw_top_vignette(overlay, height_px=340, max_alpha=155, start_y=0)
+        else:
+            _draw_top_vignette(overlay, height_px=180, max_alpha=70, start_y=0)
         _draw_bottom_vignette(overlay, start_y=int(height * 0.65), max_alpha=165)
     else:
         _draw_top_vignette(overlay, height_px=470, max_alpha=205, start_y=36)
@@ -1361,7 +1370,6 @@ def render_caption_overlay(
     if show_progress_bar:
         _draw_progress_bar(draw, width, scene_index, total_scenes)
 
-    hook_clean = _clean_render_text(hook_text)
     if episode_number > 0 and total_episodes > 1:
         ep_badge = f"EP.{episode_number:02d}/{total_episodes:02d}"
     elif episode_number > 0:
@@ -1414,20 +1422,32 @@ def render_caption_overlay(
                 max_bottom_y=340,
             )
     else:
-        top_title = hook_clean or _clean_render_text(series_name)
         if top_title:
             if is_clean_fullbleed:
-                _draw_top_headline_2line(
-                    draw,
-                    top_title,
-                    width=width,
-                    norm_theme=norm_theme,
-                    font_path=font_path,
-                    start_sizes=(88, 80, 72, 64, 56, 48),
-                    top_y_2line=108,
-                    top_y_1line=152,
-                    stroke_width=12,
-                )
+                if scene_index == 0:
+                    _draw_top_headline_2line(
+                        draw,
+                        top_title,
+                        width=width,
+                        norm_theme=norm_theme,
+                        font_path=font_path,
+                        start_sizes=(88, 80, 72, 64, 56, 48),
+                        top_y_2line=108,
+                        top_y_1line=152,
+                        stroke_width=12,
+                    )
+                else:
+                    _draw_top_headline_2line(
+                        draw,
+                        top_title,
+                        width=width,
+                        norm_theme=norm_theme,
+                        font_path=font_path,
+                        start_sizes=(70, 64, 58, 52, 46),
+                        top_y_2line=118,
+                        top_y_1line=154,
+                        stroke_width=10,
+                    )
             else:
                 _draw_top_headline_2line(
                     draw,

@@ -12371,6 +12371,11 @@ class TestShortsEngine(unittest.TestCase):
         self.assertIn("gemini", str(captured.get("model") or "").lower())
         self.assertEqual(captured.get("mime"), "application/json")
         self.assertEqual(len(sb.scenes), 4)
+        self.assertNotIn("안녕하세요", sb.scenes[0].narration)
+        self.assertNotIn("라이온 성장 뉴스입니다", sb.scenes[0].narration)
+        self.assertIn("초등학생 저체력 비율", sb.scenes[0].narration)
+        self.assertFalse(sb.render.show_top_ticker)
+        self.assertEqual(sb.scenes[1].caption_mode, "auto")
         self.assertNotIn("구독", sb.scenes[3].narration)
         self.assertNotIn("좋아요", sb.scenes[3].narration)
         self.assertNotIn("?", sb.scenes[3].narration)
@@ -12382,6 +12387,146 @@ class TestShortsEngine(unittest.TestCase):
             self.assertIn(sp["kind"], ("key_points", "step_guide", "compare_table"))
             self.assertGreaterEqual(len(sp["items"]), 2)
             self.assertNotIn(sp["title"], sp["items"])
+
+        # Offline fallback opening must also avoid stiff newsroom greeting
+        sb_off = plan_dojo_news_shorts(
+            memo="양양초 줄넘기 교실 모집 안내",
+            use_ai=False,
+            use_anchor_opening=False,
+            bgm_path="none",
+        )
+        self.assertNotIn("안녕하세요", sb_off.scenes[0].narration)
+        self.assertNotIn("성장 뉴스입니다", sb_off.scenes[0].narration)
+        self.assertFalse(sb_off.render.show_top_ticker)
+        self.assertEqual(sb_off.scenes[0].caption_mode, "auto")
+
+    def test_dynamic_per_scene_top_headlines_and_no_repetition(self) -> None:
+        import json
+        from unittest.mock import patch
+        from modules.sns.card_renderer import render_caption_overlay
+        from modules.sns.shorts_maker import ShortsMaker
+        from modules.sns.visual_cards import get_visual_card_spec_path
+
+        maker = ShortsMaker()
+        plain_img = _create_synthetic_image(os.path.join(self.tmp_dir, "dyn_plain.jpg"), (900, 1200), (40, 80, 120))
+        vc_dir = os.path.join(self.tmp_dir, "sns_visual_cards_dyn")
+        os.makedirs(vc_dir, exist_ok=True)
+        card_match = os.path.join(vc_dir, "card_match.jpg")
+        card_diff = os.path.join(vc_dir, "card_diff.jpg")
+        _create_synthetic_image(card_match, (1080, 1920), (20, 30, 50))
+        _create_synthetic_image(card_diff, (1080, 1920), (20, 30, 50))
+        with open(get_visual_card_spec_path(card_match), "w", encoding="utf-8") as f:
+            json.dump({"kind": "key_points", "title": "핵심 체력 현황", "items": ["항목1", "항목2"]}, f, ensure_ascii=False)
+        with open(get_visual_card_spec_path(card_diff), "w", encoding="utf-8") as f:
+            json.dump({"kind": "step_guide", "title": "오늘부터 작은 실천", "items": ["항목1", "항목2"]}, f, ensure_ascii=False)
+
+        sb_kids = ShortsStoryboard(
+            theme="kids",
+            series_name="라이온 성장 뉴스",
+            hook_text="초등 체력, 지금 *점검*",
+            scenes=[
+                SceneItem(media_path=plain_img, media_type="image", duration=3.2, caption="오프닝", narration="오프닝 대본입니다.", order=0),
+                SceneItem(media_path=plain_img, media_type="image", duration=4.5, caption="숫자로 보는 *변화*", narration="변화 설명 대본입니다.", order=1),
+                SceneItem(media_path=plain_img, media_type="image", duration=4.5, caption="숫자로 보는 변화", narration="반복 컷 대본입니다.", order=2),
+                SceneItem(media_path=card_match, media_type="image", duration=4.5, caption="핵심 체력 현황", narration="카드 제목 중복 컷입니다.", order=3),
+                SceneItem(media_path=card_diff, media_type="image", duration=4.5, caption="매일 *10분* 습관", narration="다른 제목 카드 컷입니다.", order=4),
+                SceneItem(media_path=plain_img, media_type="image", duration=3.0, caption="구독 좋아요", narration="감사합니다.", order=5),
+            ],
+            render=RenderConfig(show_top_ticker=False, show_key_point_banner=False, full_bleed=True),
+        )
+        self.assertEqual(maker._hook_for_scene(sb_kids, 0, will_use_narration_sub=True), "초등 체력, 지금 *점검*")
+        self.assertEqual(maker._hook_for_scene(sb_kids, 1, will_use_narration_sub=True), "숫자로 보는 *변화*")
+        self.assertEqual(maker._hook_for_scene(sb_kids, 2, will_use_narration_sub=True), "")
+        self.assertEqual(maker._hook_for_scene(sb_kids, 3, will_use_narration_sub=True), "")
+        self.assertEqual(maker._hook_for_scene(sb_kids, 4, will_use_narration_sub=True), "매일 *10분* 습관")
+        self.assertEqual(maker._hook_for_scene(sb_kids, 5, is_subscribe_closing=True, will_use_narration_sub=True), "")
+        # When narration subs are off, avoid duplicating scene.caption at top
+        self.assertEqual(maker._hook_for_scene(sb_kids, 1, will_use_narration_sub=False), "")
+
+        # Empty hook on scene >= 1 must NOT fall back to series_name
+        ov_clean_top = render_caption_overlay(
+            width=1080,
+            height=1920,
+            caption="본문 자막입니다.",
+            hook_text="",
+            series_name="라이온 성장 뉴스",
+            scene_index=2,
+            total_scenes=4,
+            theme="kids",
+            show_top_ticker=False,
+            show_key_point_banner=False,
+            is_narration_sub=True,
+        )
+        top_band_clean = list(ov_clean_top.crop((120, 100, 960, 260)).getchannel("A").getdata())
+        self.assertEqual(max(top_band_clean) < 180, True)
+
+        # Scene 0 with empty hook still falls back to series_name
+        ov_s0_fb = render_caption_overlay(
+            width=1080,
+            height=1920,
+            caption="오프닝 자막",
+            hook_text="",
+            series_name="라이온 성장 뉴스",
+            scene_index=0,
+            total_scenes=4,
+            theme="kids",
+            show_top_ticker=False,
+            show_key_point_banner=False,
+            is_narration_sub=True,
+        )
+        top_band_s0 = list(ov_s0_fb.crop((120, 100, 960, 260)).getchannel("A").getdata())
+        self.assertGreater(sum(1 for a in top_band_s0 if a > 220), 2000)
+
+        # Isolation: news (Fact TV) keeps hook on every scene; reel keeps hook only on scene 0
+        sb_news = ShortsStoryboard(theme="news", hook_text="속보 헤드라인", scenes=sb_kids.scenes[:3])
+        self.assertEqual(maker._hook_for_scene(sb_news, 0), "속보 헤드라인")
+        self.assertEqual(maker._hook_for_scene(sb_news, 2), "속보 헤드라인")
+        sb_reel = ShortsStoryboard(theme="reel", hook_text="홍 이예린 흐름", scenes=sb_kids.scenes[:3])
+        self.assertEqual(maker._hook_for_scene(sb_reel, 0), "홍 이예린 흐름")
+        self.assertEqual(maker._hook_for_scene(sb_reel, 1), "")
+
+        # Multi-replay reel rewind captions must rotate across consecutive replays
+        from modules.sns.reel_editor import build_field_reel_storyboard
+        src_vid = os.path.join(self.tmp_dir, "multi_rep_src.mp4")
+        _create_synthetic_video(src_vid, duration=26.0, size="640x360")
+        cuts_2 = [
+            {
+                "media_path": src_vid, "media_type": "video", "start_sec": 2.0, "end_sec": 5.6, "duration": 3.6,
+                "score": 0.96, "impact_score": 10, "video_duration": 26.0,
+                "points": 2, "is_climax": True, "strike_first": True, "needs_replay": True,
+                "impact_sec": 3.8, "primary_score_type": "head_kick",
+                "caption_hint_ko": "홍선수 상단 차기!", "caption_verified": True, "scorer": "red",
+            },
+            {
+                "media_path": src_vid, "media_type": "video", "start_sec": 12.0, "end_sec": 15.6, "duration": 3.6,
+                "score": 0.95, "impact_score": 9, "video_duration": 26.0,
+                "points": 2, "is_climax": True, "strike_first": True, "needs_replay": True,
+                "impact_sec": 13.8, "primary_score_type": "throw_score",
+                "caption_hint_ko": "홍선수 넘기기!", "caption_verified": True, "scorer": "red",
+            },
+        ]
+        with (
+            patch("modules.sns.reel_editor.direct_reel_video_with_gemini", return_value={"event_category": "sparring_competition", "preset": "action_match", "highlights": [{"start_sec": 2.0, "end_sec": 5.6, "impact_score": 10}], "scene_summary": "홍선수", "finish_time": None}),
+            patch("modules.sns.reel_editor._refine_and_verify_match_highlights", return_value=cuts_2),
+            patch("modules.sns.reel_editor.probe_media", return_value={"duration": 26.0, "is_portrait": False, "width": 1920, "height": 1080, "has_audio": False}),
+            patch("modules.sns.reel_editor._analyze_reel_copy_with_vision", return_value={
+                "preset": "action_match", "hook_text": "홍선수 집중력", "scene_captions": ["", ""],
+                "ending_text": "완승", "title": "홍선수 하이라이트", "caption": "본문",
+                "hashtags": ["합기도", "대련", "라이온합기도", "무도"],
+            }),
+            patch("modules.sns.reel_editor.compute_dynamic_athlete_track", return_value={"track_points": [[0.0, 0.50, 0.54], [2.0, 0.52, 0.54]], "focus_x": 0.51, "focus_y": 0.54}),
+        ):
+            sb_rep = build_field_reel_storyboard(
+                [src_vid], memo="홍선수 하이라이트", preset="action_match",
+                target_duration_sec=28.0, use_ai=True, use_vision=True,
+                include_finish_snapshot=False, focus_athlete="red",
+                show_score_popups=False, enable_impact_zoom=False,
+            )
+        rew_caps = [sc.caption for sc in sb_rep.scenes if sc.reverse]
+        self.assertGreaterEqual(len(rew_caps), 2)
+        self.assertNotEqual(rew_caps[0], rew_caps[1])
+        for rc in rew_caps:
+            self.assertIn("다시보기", rc)
 
 
 if __name__ == "__main__":

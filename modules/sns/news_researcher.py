@@ -2003,6 +2003,25 @@ def _make_dojo_news_card(
     )
 
 
+_STIFF_DOJO_NEWS_GREETING_RE = re.compile(
+    r"^(?:안녕하세요[.!,]?\s*)?(?:(?:양양\s*)?라이온\s*(?:성장\s*)?(?:뉴스|소식)|라이온\s*체육관)\s*입니다[.!,]?\s*"
+)
+_STANDALONE_GREETING_NEWS_RE = re.compile(
+    r"^안녕하세요[.!,]?\s*(?:오늘은\s*)?(?=.*(?:뉴스입니다|소식입니다|전해드립니다))"
+)
+
+
+def _strip_stiff_dojo_news_greeting(text: str, fallback: str) -> str:
+    """Strip robotic newsroom intros while preserving the actual hook sentence."""
+    cleaned = _strip_press_noise(str(text or "")).strip()
+    cleaned = _STIFF_DOJO_NEWS_GREETING_RE.sub("", cleaned).strip()
+    cleaned = _STANDALONE_GREETING_NEWS_RE.sub("", cleaned).strip()
+    cleaned = re.sub(r"^[·,:\-–—]\s*", "", cleaned).strip()
+    if len(cleaned) < 8:
+        return fallback
+    return cleaned
+
+
 def plan_dojo_news_shorts(
     memo: str,
     media_paths: Optional[Sequence[str]] = None,
@@ -2067,11 +2086,17 @@ def plan_dojo_news_shorts(
     pt2 = points[1] if len(points) >= 2 else "규칙적인 신체 활동과 균형 잡힌 식습관이 성장기 기초 체력을 지켜줍니다."
     pt3 = points[2] if len(points) >= 3 else "가정에서도 매일 가벼운 스트레칭과 바른 자세 습관을 함께 실천해 보세요."
 
+    natural_opening_nar = (
+        f"양양 학부모님, {_summarize_short_phrase(p0_title, 18)} 핵심 소식 꼭 챙겨보세요."[:54]
+        if is_local_topic
+        else f"우리 아이를 위해 꼭 알아둘 {_summarize_short_phrase(p0_title, 16)}, 핵심만 짚어볼게요."[:54]
+    )
+
     # Build clean non-repeating offline fallback scenes first
     scenes_draft: List[Dict[str, Any]] = [
         {
             "caption": short_hook,
-            "narration": f"안녕하세요, {resolved_series}입니다. {_summarize_short_phrase(p0_title, 22)} 핵심 내용을 전해드립니다."[:62],
+            "narration": natural_opening_nar,
             "duration": 3.8,
             "card_spec": {
                 "kind": "key_points",
@@ -2144,10 +2169,15 @@ def plan_dojo_news_shorts(
                     "1. 기사에 없는 숫자·기관·사실은 절대 지어내지 마세요. 수치의 높음/낮음·평균 미달 표현을 정확하게 쓰세요.\n"
                     "2. 제목만 되풀이하거나 같은 문장을 컷마다 반복하지 마세요. 언론사명(예: - 굿모닝경제)을 제목·대본·카드에 넣지 마세요.\n"
                     f"3. {framing_rule}\n"
-                    f"4. 컷 0(사자 앵커 오프닝): '안녕하세요, {resolved_series}입니다.'로 시작해 핵심 화두 1문장 (32~50자), 짧은 자막 (8~16자).\n"
-                    "5. 컷 1(핵심 팩트 카드): 기사의 구체적 사실·수치·발표 내용을 설명 (대본 45~78자) + 카드 항목 3개(각 10~26자, 카드 제목과 중복 금지).\n"
-                    "6. 컷 2(세부 내용 카드): 기사 속 원인·배경·세부 현황·일정을 설명 (대본 45~78자) + 카드 항목 2~3개(각 10~26자, 대본과 1:1 일치).\n"
-                    "7. 컷 3(우리 아이 실천 팁 카드): 학부모·아이가 바로 실천할 3가지 포인트 (대본 45~72자, 평서형 따뜻한 마무리, '구독'·'좋아요'·물음표(?) 금지).\n\n"
+                    "4. 컷 0(사자 앵커 오프닝): '안녕하세요, 라이온 성장 뉴스입니다', '~뉴스입니다', '~소식입니다', '전해드립니다' 같은 딱딱한 뉴스 인사는 절대 금지! "
+                    "바로 학부모에게 말을 거는 따뜻하고 자연스러운 1문장 훅(22~42자)으로 시작하세요. "
+                    "(예: '양양 학부모님, 아이와 챙기면 좋은 반가운 소식이에요.' / '우리 아이 체력과 성장, 요즘 어떤 변화가 있을까요?'), 짧은 자막(8~16자).\n"
+                    "5. 컷 1(핵심 팩트 카드): 기사의 구체적 사실·수치·발표 내용을 설명 (대본 45~78자) + 카드 항목 3개(각 10~26자, 카드 제목과 중복 금지). "
+                    "caption은 상단 섹션 제목으로 표시되므로 카드 title과 겹치지 않는 8~16자 핵심 문구(핵심 1단어 *강조* 가능)로 작성하세요.\n"
+                    "6. 컷 2(세부 내용 카드): 기사 속 원인·배경·세부 현황·일정을 설명 (대본 45~78자) + 카드 항목 2~3개(각 10~26자, 대본과 1:1 일치). "
+                    "caption은 카드 title과 겹치지 않는 8~16자 핵심 문구(핵심 1단어 *강조* 가능)로 작성하세요.\n"
+                    "7. 컷 3(우리 아이 실천 팁 카드): 학부모·아이가 바로 실천할 3가지 포인트 (대본 45~72자, 평서형 따뜻한 마무리, '구독'·'좋아요'·물음표(?) 금지). "
+                    "caption은 카드 title과 겹치지 않는 8~16자 핵심 문구(핵심 1단어 *강조* 가능)로 작성하세요.\n\n"
                     "JSON 형식:\n"
                     "{\n"
                     '  "title": "유튜브 쇼츠 제목 (36자 이내, #Shorts 제외)",\n'
@@ -2202,7 +2232,9 @@ def plan_dojo_news_shorts(
                         if cap_ai:
                             scenes_draft[i_s]["caption"] = _summarize_short_phrase(cap_ai, 22)
                         if nar_ai:
-                            if i_s == 3:
+                            if i_s == 0:
+                                nar_ai = _strip_stiff_dojo_news_greeting(nar_ai, natural_opening_nar)
+                            elif i_s == 3:
                                 nar_ai = re.sub(r"[?？]+", ".", nar_ai)
                                 nar_ai = nar_ai.replace("구독", "").replace("좋아요", "").strip()
                                 if nar_ai and nar_ai[-1] not in ".!":
@@ -2281,7 +2313,7 @@ def plan_dojo_news_shorts(
                 motion=motion,
                 keep_original_audio=keep_orig,
                 order=idx,
-                caption_mode="summary",
+                caption_mode="auto",
             )
         )
 
@@ -2336,7 +2368,7 @@ def plan_dojo_news_shorts(
             speech_speed=eff_preset,
             speech_rate=eff_rate,
             full_bleed=True,
-            show_top_ticker=True,
+            show_top_ticker=False,
             show_key_point_banner=False,
             append_subscribe_cta=True,
             bgm_ducking=bgm_duck,

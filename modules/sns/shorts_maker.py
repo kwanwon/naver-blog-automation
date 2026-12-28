@@ -534,8 +534,69 @@ class ShortsMaker:
         # Default (zoom_punch, zoom_in, etc.): smooth zoom-in -> seamlessly zoom-out from exact peak
         return f"z='min(1.13,1.0+0.13*{pp_z})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
 
-    def _hook_for_scene(self, storyboard: ShortsStoryboard, idx: int) -> str:
-        return storyboard.hook_text
+    @staticmethod
+    def _normalize_top_headline_key(text: str) -> str:
+        clean = str(text or "").replace("*", "").strip().lower()
+        return re.sub(r"[\s.,!?:;·\-—~()\[\]\"']+", "", clean)
+
+    @staticmethod
+    def _read_visual_card_title(media_path: str) -> str:
+        if not media_path or not is_visual_card_path(media_path):
+            return ""
+        try:
+            spec_path = get_visual_card_spec_path(media_path)
+            if not spec_path or not os.path.isfile(spec_path):
+                return ""
+            with open(spec_path, "r", encoding="utf-8") as sf:
+                spec = json.load(sf)
+            if isinstance(spec, dict):
+                return str(spec.get("title") or "").strip()
+        except Exception:
+            return ""
+        return ""
+
+    def _hook_for_scene(
+        self,
+        storyboard: ShortsStoryboard,
+        idx: int,
+        scene: Optional[SceneItem] = None,
+        is_subscribe_closing: bool = False,
+        will_use_narration_sub: bool = True,
+    ) -> str:
+        if storyboard.theme == "news":
+            return storyboard.hook_text
+        if storyboard.theme == "reel":
+            return storyboard.hook_text if idx == 0 else ""
+        if is_subscribe_closing:
+            return ""
+        if idx == 0:
+            return storyboard.hook_text
+        if bool(getattr(storyboard.render, "show_key_point_banner", False)):
+            return ""
+        if not will_use_narration_sub:
+            return ""
+        ordered = storyboard.ordered_scenes()
+        cur_scene = scene or (ordered[idx] if 0 <= idx < len(ordered) else None)
+        cand = str(getattr(cur_scene, "caption", "") or "").strip() if cur_scene is not None else ""
+        if not cand or len(cand.replace("*", "").strip()) > 24:
+            return ""
+        cand_key = self._normalize_top_headline_key(cand)
+        hook_key = self._normalize_top_headline_key(storyboard.hook_text)
+        if not cand_key or cand_key == hook_key:
+            return ""
+        if idx >= 2 and idx - 1 < len(ordered):
+            prev_key = self._normalize_top_headline_key(getattr(ordered[idx - 1], "caption", ""))
+            if prev_key and cand_key == prev_key:
+                return ""
+        if cur_scene is not None and is_visual_card_path(cur_scene.media_path):
+            card_title_key = self._normalize_top_headline_key(self._read_visual_card_title(cur_scene.media_path))
+            if card_title_key and (
+                cand_key == card_title_key
+                or (len(cand_key) >= 4 and cand_key in card_title_key)
+                or (len(card_title_key) >= 4 and card_title_key in cand_key)
+            ):
+                return ""
+        return cand
 
     @staticmethod
     def _is_text_evidence_scene(scene: SceneItem) -> bool:
@@ -764,12 +825,20 @@ class ShortsMaker:
             cta_start_seg = 0
         else:
             cta_start_seg = max(0, len(timeline) - 2) if storyboard.theme != "reel" else last_seg
+        will_use_narration_sub = bool(timeline and timeline[0][3])
+        scene_top_hook = self._hook_for_scene(
+            storyboard,
+            idx,
+            scene=scene,
+            is_subscribe_closing=is_subscribe_closing,
+            will_use_narration_sub=will_use_narration_sub,
+        )
         for seg_i, (t0, t1, cap_text, is_narr) in enumerate(timeline):
             overlay_img = render_caption_overlay(
                 width=cfg.width,
                 height=cfg.height,
                 caption=cap_text,
-                hook_text=self._hook_for_scene(storyboard, idx),
+                hook_text=scene_top_hook,
                 scene_index=idx,
                 total_scenes=total_scenes,
                 font_path=cfg.font_path,
