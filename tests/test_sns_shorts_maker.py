@@ -12388,6 +12388,29 @@ class TestShortsEngine(unittest.TestCase):
             self.assertGreaterEqual(len(sp["items"]), 2)
             self.assertNotIn(sp["title"], sp["items"])
 
+        # 6) Yangyang schools preset uses OR syntax and recency sorting drops stale articles
+        from datetime import datetime, timezone
+        from modules.sns.news_researcher import DOJO_NEWS_PRESET_QUERIES, _sort_and_filter_recent_news
+        self.assertIn("양양초 OR 조산초 OR 양양중 OR 양양고", DOJO_NEWS_PRESET_QUERIES)
+        fixed_now = datetime(2026, 12, 28, tzinfo=timezone.utc)
+        mixed_items = [
+            {"title": "2014년 옛날 줄넘기 기사", "pub_date": "Mon, 26 May 2014 03:42:00 GMT"},
+            {"title": "2026년 11월 양양 체육 기사", "pub_date": "Mon, 23 Nov 2026 01:57:00 GMT"},
+            {"title": "날짜 없는 기사", "pub_date": ""},
+            {"title": "2026년 12월 최신 양양초 기사", "pub_date": "Sun, 20 Dec 2026 08:00:00 GMT"},
+        ]
+        sorted_recent = _sort_and_filter_recent_news(mixed_items, max_items=4, now=fixed_now)
+        self.assertEqual(
+            [x["title"] for x in sorted_recent],
+            ["2026년 12월 최신 양양초 기사", "2026년 11월 양양 체육 기사", "날짜 없는 기사"],
+        )
+        all_stale = [
+            {"title": "2015년 기사", "pub_date": "Wed, 18 Feb 2015 00:00:00 GMT"},
+            {"title": "2020년 기사", "pub_date": "Thu, 30 Jan 2020 00:00:00 GMT"},
+        ]
+        fallback_stale = _sort_and_filter_recent_news(all_stale, max_items=2, now=fixed_now)
+        self.assertEqual([x["title"] for x in fallback_stale], ["2020년 기사", "2015년 기사"])
+
         # Offline fallback opening must also avoid stiff newsroom greeting
         sb_off = plan_dojo_news_shorts(
             memo="양양초 줄넘기 교실 모집 안내",

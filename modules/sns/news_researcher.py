@@ -41,7 +41,7 @@ PRESET_NEWS_QUERIES: List[str] = [
 
 DOJO_NEWS_PRESET_QUERIES: List[str] = [
     "양양군 체육회",
-    "양양초 조산초 양양중 양양고",
+    "양양초 OR 조산초 OR 양양중 OR 양양고",
     "양양군 청소년",
     "양양 스포츠",
     "초등학생 체력",
@@ -1675,6 +1675,65 @@ def parse_bing_rss_xml(xml_bytes: bytes, max_items: int = 8) -> List[Dict[str, s
     return items
 
 
+def _sort_and_filter_recent_news(
+    items: List[Dict[str, str]],
+    max_items: int,
+    max_age_days: int = 400,
+    now: Optional[datetime] = None,
+) -> List[Dict[str, str]]:
+    """Sort news newest-first and drop stale articles when recent ones exist."""
+    target_n = max(1, int(max_items or 8))
+    if not items:
+        return []
+    cur_now = now if now is not None else datetime.now(timezone.utc)
+    if cur_now.tzinfo is None:
+        cur_now = cur_now.replace(tzinfo=timezone.utc)
+    else:
+        cur_now = cur_now.astimezone(timezone.utc)
+    now_ts = cur_now.timestamp()
+    max_age_sec = max(1, int(max_age_days)) * 86400.0
+    max_future_sec = 2 * 86400.0
+
+    recent: List[Tuple[float, int, Dict[str, str]]] = []
+    undated: List[Tuple[int, Dict[str, str]]] = []
+    stale: List[Tuple[float, int, Dict[str, str]]] = []
+
+    for idx, it in enumerate(items):
+        raw_date = str(it.get("pub_date") or "").strip()
+        if not raw_date:
+            undated.append((idx, it))
+            continue
+        try:
+            dt = parsedate_to_datetime(raw_date)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            ts = dt.timestamp()
+        except Exception:
+            undated.append((idx, it))
+            continue
+        age_sec = now_ts - ts
+        if age_sec <= max_age_sec and ts <= now_ts + max_future_sec:
+            recent.append((ts, idx, it))
+        elif ts > now_ts + max_future_sec:
+            # Treat absurdly future timestamps as undated rather than pinning them at the top
+            undated.append((idx, it))
+        else:
+            stale.append((ts, idx, it))
+
+    if recent:
+        recent.sort(key=lambda row: (-row[0], row[1]))
+        result = [it for _, _, it in recent]
+        if len(result) < target_n and undated:
+            result.extend(it for _, it in undated)
+        return result[:target_n]
+
+    stale.sort(key=lambda row: (-row[0], row[1]))
+    combined = [it for _, _, it in stale] + [it for _, it in undated]
+    return combined[:target_n]
+
+
 def search_dojo_growth_news(
     query: str,
     max_items: int = 8,
@@ -1683,6 +1742,8 @@ def search_dojo_growth_news(
     """Fetch fresh Korean news with real summaries and direct article URLs (Bing RSS -> Google fallback)."""
     import requests
 
+    target_n = max(1, int(max_items or 8))
+    fetch_n = min(24, max(target_n * 2, 12))
     q = (query or "").strip() or DOJO_NEWS_NATIONAL_QUERIES[0]
     encoded = urllib.parse.quote(q)
     bing_url = f"https://www.bing.com/news/search?q={encoded}&format=rss&mkt=ko-KR&sortby=date"
@@ -1694,14 +1755,15 @@ def search_dojo_growth_news(
             timeout=timeout,
         )
         if resp.ok and resp.content:
-            items = parse_bing_rss_xml(resp.content, max_items=max_items)
+            items = parse_bing_rss_xml(resp.content, max_items=fetch_n)
             if items:
+                items = _sort_and_filter_recent_news(items, max_items=target_n)
                 print(f"[Step 2] [NewsResearcher] 성장 뉴스 검색 완료 (Bing {len(items)}건) (상태: 성공)")
                 return items
     except Exception as bing_err:
         print(f"[Step 2] [NewsResearcher] Bing RSS 건너뜀(Google 폴백): {bing_err}")
 
-    fallback_items = search_hapkido_news(q, max_items=max_items, timeout=timeout)
+    fallback_items = search_hapkido_news(q, max_items=fetch_n, timeout=timeout)
     cleaned_fallback: List[Dict[str, str]] = []
     for it in fallback_items:
         t_clean = _strip_press_noise(it.get("title") or "")
@@ -1717,7 +1779,7 @@ def search_dojo_growth_news(
             "link": str(it.get("link") or "").strip(),
             "summary": s_clean,
         })
-    return cleaned_fallback
+    return _sort_and_filter_recent_news(cleaned_fallback, max_items=target_n)
 
 
 def fetch_article_body_text(

@@ -1774,7 +1774,7 @@ def build_shorts_studio_tab(
                         for it in items:
                             cb = ft.Checkbox(
                                 label=f"[{it['source']}] {it['title']}",
-                                value=(len(found_checks) < 2),
+                                value=(len(found_checks) < (1 if is_dojo_m else 2)),
                             )
                             found_checks.append((cb, it))
                             news_list_col.controls.append(
