@@ -8202,7 +8202,17 @@ def build_field_reel_storyboard(
     )
 
     clean_series = sanitize_reel_copy(series_name, strip_emoji=True)
-    clean_title_ovr = sanitize_reel_copy(title_override, strip_emoji=True)
+    raw_title_ovr = str(title_override or "").strip()
+    if raw_title_ovr:
+        try:
+            from modules.sns.reel_drive_watcher import strip_filename_timestamps
+
+            raw_title_ovr = strip_filename_timestamps(raw_title_ovr)
+        except Exception:
+            pass
+        raw_title_ovr = re.sub(r"하이라이트(?:동?영상|클립)", "하이라이트", raw_title_ovr)
+        raw_title_ovr = re.sub(r"(?:하이라이트\s*){2,}", "하이라이트 ", raw_title_ovr).strip()
+    clean_title_ovr = sanitize_reel_copy(raw_title_ovr, strip_emoji=True)
     base_title = clean_title_ovr or str(copy_info["title"])
     if hero_lost and "승리" in base_title:
         base_title = base_title.replace("승리", "투혼")

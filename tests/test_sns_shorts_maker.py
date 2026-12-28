@@ -12009,6 +12009,50 @@ class TestShortsEngine(unittest.TestCase):
             with Image.open(baby_jpg) as bim:
                 self.assertEqual(bim.size, (1080, 1920))
 
+    def test_reel_filename_strips_camera_timestamps_and_paren_player_typo(self) -> None:
+        from modules.sns.reel_drive_watcher import (
+            parse_reel_filename_metadata,
+            strip_filename_timestamps,
+        )
+
+        # 1) Real failing case: '홍(선수) 이예린 하이라이트영상26-12-27-10-18-29.mp4'
+        m1 = parse_reel_filename_metadata(["/tmp/홍(선수) 이예린 하이라이트영상26-12-27-10-18-29.mp4"])
+        self.assertTrue(m1["has_custom_metadata"])
+        self.assertFalse(m1["needs_custom_setup"])
+        self.assertEqual(m1["focus_athlete"], "red")
+        self.assertEqual(m1["athlete_name"], "이예린")
+        self.assertEqual(m1["division"], "")
+        self.assertEqual(m1["title_hint"], "홍(이예린) 하이라이트")
+
+        # 2) Clean variant: '홍선수 이예린 하이라이트영상26-12-27-10-18-29.mp4'
+        m2 = parse_reel_filename_metadata(["/tmp/홍선수 이예린 하이라이트영상26-12-27-10-18-29.mp4"])
+        self.assertEqual(m2["focus_athlete"], "red")
+        self.assertEqual(m2["athlete_name"], "이예린")
+        self.assertEqual(m2["division"], "")
+        self.assertEqual(m2["title_hint"], "홍(이예린) 하이라이트")
+
+        # 3) Trailing glued copy digit
+        m3 = parse_reel_filename_metadata(["/tmp/홍선수 이예린 하이라이트2.mp4"])
+        self.assertEqual(m3["title_hint"], "홍(이예린) 하이라이트")
+
+        # 4) Compact timestamp + (1) copy suffix while preserving '제107회'
+        m4 = parse_reel_filename_metadata(["/tmp/대통령기 제107회 홍선수 이예린 하이라이트 20261227_101829 (1).mp4"])
+        self.assertEqual(m4["title_hint"], "대통령기 제107회 홍(이예린) 하이라이트")
+
+        # 5) Dojo activity filename with timestamp
+        m5 = parse_reel_filename_metadata(["/tmp/유치부 놀이체육 캠프 2026-12-27-10-18-29.mp4"])
+        self.assertEqual(m5["title_hint"], "유치부 놀이체육 캠프")
+
+        # 6) Pure date/time filename -> needs_custom_setup
+        m6 = parse_reel_filename_metadata(["/tmp/26-12-27-10-18-29.mp4"])
+        self.assertTrue(m6["needs_custom_setup"])
+
+        # 7) Match scores stay intact
+        self.assertEqual(
+            strip_filename_timestamps("홍 이서율의 집중력, 6:0으로 이어진 경기"),
+            "홍 이서율의 집중력, 6:0으로 이어진 경기",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

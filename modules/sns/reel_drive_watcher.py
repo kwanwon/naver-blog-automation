@@ -256,6 +256,47 @@ _NOT_PERSON_NAMES: set[str] = {
     "밴텀급", "페더급", "플라이급", "라이트급", "웰터급", "미들급", "헤비급", "핀급",
 }
 
+_TS_MULTI_DATE_TIME_RE = re.compile(
+    r"(?<!\d)(?:19|20)?\d{2}[\s._\-/](?:0?[1-9]|1[0-2])[\s._\-/](?:0?[1-9]|[12]\d|3[01])"
+    r"(?:[\s._\-T]+(?:[01]?\d|2[0-3])[\s._\-:][0-5]\d(?:[\s._\-:][0-5]\d)?)?(?!\d)"
+)
+_TS_COMPACT_8_RE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])"
+    r"(?:[\s._\-T]?(?:[01]\d|2[0-3])[0-5]\d[0-5]\d)?(?!\d)"
+)
+_TS_COMPACT_6_RE = re.compile(
+    r"(?<!\d)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])"
+    r"(?:[\s._\-T]+(?:[01]\d|2[0-3])[\s._\-:]?[0-5]\d(?:[\s._\-:]?[0-5]\d)?)?(?!\d)"
+)
+_TS_TIME_ONLY_RE = re.compile(
+    r"(?<!\d)(?:[01]?\d|2[0-3])[\s._\-:][0-5]\d[\s._\-:][0-5]\d(?!\d)"
+)
+_TS_LEADING_PREFIX_RE = re.compile(r"^\s*\d{2}[\s_\-]+")
+_TS_TRAILING_PAREN_COPY_RE = re.compile(r"\s*\(\s*\d{1,2}\s*\)\s*$")
+_TS_GLUED_COPY_DIGIT_RE = re.compile(r"(하이라이트|영상|동영상|클립)\d{1,2}(?=$|\s)")
+_TS_TRAILING_BARE_NUM_RE = re.compile(r"(?<=\s)\d{1,2}\s*$")
+_VIDEO_ARTIFACT_TOKENS: set[str] = {
+    "하이라이트영상", "하이라이트동영상", "하이라이트클립", "동영상", "클립", "비디오", "편집본", "완성본", "최종본", "최종",
+}
+
+
+def strip_filename_timestamps(text: str) -> str:
+    """Remove camera/recorder date-time stamps and trailing copy numbers while preserving scores/editions."""
+    s = unicodedata.normalize("NFC", str(text or "")).strip()
+    if not s:
+        return ""
+    s = _TS_MULTI_DATE_TIME_RE.sub(" ", s)
+    s = _TS_COMPACT_8_RE.sub(" ", s)
+    s = _TS_COMPACT_6_RE.sub(" ", s)
+    s = _TS_TIME_ONLY_RE.sub(" ", s)
+    s = _TS_LEADING_PREFIX_RE.sub("", s)
+    s = _TS_TRAILING_PAREN_COPY_RE.sub("", s)
+    s = _TS_GLUED_COPY_DIGIT_RE.sub(r"\1", s)
+    s = re.sub(r"\s+", " ", s).strip(" -_./·")
+    s = _TS_TRAILING_BARE_NUM_RE.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip(" -_./·")
+    return s
+
 
 def _infer_memo_from_filenames(paths: Sequence[str]) -> str:
     """Extract a clean Korean memo hint from meaningful filenames (ignoring generic camera names)."""
@@ -267,6 +308,7 @@ def _infer_memo_from_filenames(paths: Sequence[str]) -> str:
         clean = re.sub(r"[_\-]+", " ", stem).strip()
         for bad, good in _WEIGHT_TYPO_FIXES:
             clean = clean.replace(bad, good)
+        clean = strip_filename_timestamps(clean)
         if len(clean) >= 2 and clean not in hints:
             hints.append(clean)
     return " / ".join(hints[:2])[:80]
@@ -291,6 +333,8 @@ def parse_reel_filename_metadata(paths: Sequence[str]) -> Dict[str, Any]:
 
     # Normalize separators while keeping parentheses intact for 청(이서율) / 홍(이예린)
     text = re.sub(r"[_\-]+", " ", raw_hint)
+    text = strip_filename_timestamps(text)
+    text = re.sub(r"(청|홍)\s*\(\s*(?:선수|코너|측)\s*\)", r"\1선수", text)
     text = re.sub(r"\s+", " ", text).strip()
 
     # 1) Explicit episode count directive (2부작 / 1~2부 / 시리즈 -> 2, 3부작 -> 3)
@@ -363,6 +407,14 @@ def parse_reel_filename_metadata(paths: Sequence[str]) -> Dict[str, Any]:
     for tok in tokens:
         if tok in ("청", "청선수", "청코너", "청측", "홍", "홍선수", "홍코너", "홍측", "하이라이트", "영상", "단편", "시리즈"):
             continue
+        if tok in _VIDEO_ARTIFACT_TOKENS:
+            continue
+        if re.fullmatch(r"하이라이트(?:영상|동영상|클립|본)?\d*", tok):
+            continue
+        if re.fullmatch(r"(?:영상|동영상|클립)\d*", tok):
+            continue
+        if re.fullmatch(r"\d{1,6}", tok):
+            continue
         if re.fullmatch(r"[1-3]부작|1[~,\-·][23]부|1부2부", tok):
             continue
         if re.fullmatch(r"(?:청|홍)(?:선수|코너|측)?\([가-힣]{2,4}(?:선수)?\)?", tok):
@@ -377,7 +429,8 @@ def parse_reel_filename_metadata(paths: Sequence[str]) -> Dict[str, Any]:
             side_ko = "청" if focus_athlete == "blue" else "홍"
             who_tag = f"{side_ko}({athlete_name})" if athlete_name else f"{side_ko}선수"
             has_hl = "하이라이트" in text
-            parts_title = [p for p in (division, who_tag, "하이라이트" if has_hl else "") if p]
+            already_has_hl = "하이라이트" in division or "하이라이트" in who_tag
+            parts_title = [p for p in (division, who_tag, "하이라이트" if (has_hl and not already_has_hl) else "") if p]
             title_hint = " ".join(parts_title).strip()[:48]
             memo = f"{title_hint} (주인공: {side_ko}선수 {athlete_name})".strip()
             return {
