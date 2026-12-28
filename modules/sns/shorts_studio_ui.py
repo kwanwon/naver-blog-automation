@@ -1040,7 +1040,7 @@ def build_shorts_studio_tab(
         text_size=12,
     )
     news_media_summary_txt = ft.Text(
-        "선택된 뉴스 자료가 없습니다. [🔍 합기도 뉴스 자동 검색] 또는 [📂 사건·자료 폴더 분석]을 눌러주세요.",
+        "선택된 자료가 없습니다. [🔍 양양·성장 뉴스 자동 검색] 또는 아래 메모 입력 후 기획하세요.",
         size=12,
         color=ft.Colors.BLUE_GREY_600,
     )
@@ -1052,11 +1052,11 @@ def build_shorts_studio_tab(
         max_lines=6,
         text_size=12,
     )
-    news_progress_bar = ft.ProgressBar(value=0, visible=False, color=ft.Colors.RED_700)
+    news_progress_bar = ft.ProgressBar(value=0, visible=False, color=ft.Colors.TEAL_700)
     news_status_text = ft.Text(
-        "뉴스 전용 공간입니다. 완성 영상은 로컬 폴더에만 저장되며 도장 채널에 자동 업로드되지 않습니다.",
+        "🦁 라이온 성장 뉴스 모드입니다. 0원 오프라인 기획 후 도장 유튜브(라이온체육관)로 발행할 수 있습니다.",
         size=12,
-        color=ft.Colors.BLUE_GREY_700,
+        color=ft.Colors.TEAL_800,
     )
     news_overview_text = ft.Text("", size=13, weight=ft.FontWeight.BOLD, color=ft.Colors.RED_900)
     news_fact_notes_text = ft.Text("", size=11, color=ft.Colors.BLUE_GREY_700)
@@ -1102,9 +1102,9 @@ def build_shorts_studio_tab(
         disabled=True,
     )
     btn_news_open_editor = ft.ElevatedButton(
-        text="📰 뉴스 전용 새 창 에디터",
+        text="🦁 성장 뉴스 새 창 에디터",
         icon=ft.Icons.OPEN_IN_NEW,
-        bgcolor=ft.Colors.RED_700,
+        bgcolor=ft.Colors.TEAL_700,
         color=ft.Colors.WHITE,
         height=38,
         disabled=False,
@@ -1138,9 +1138,12 @@ def build_shorts_studio_tab(
     def _refresh_news_media_summary() -> None:
         paths: List[str] = list(state.get("news_media_paths") or [])
         cdir = str(state.get("case_folder_path") or "").strip()
+        is_dojo_m = _is_dojo_news_mode()
         if not paths and not cdir:
             news_media_summary_txt.value = (
-                "선택된 뉴스 자료가 없습니다. [🔍 합기도 뉴스 자동 검색] 또는 [📂 사건·자료 폴더 분석]을 눌러주세요."
+                "선택된 자료가 없습니다. [🔍 양양·성장 뉴스 자동 검색] 또는 아래 메모 입력 후 기획하세요."
+                if is_dojo_m
+                else "선택된 뉴스 자료가 없습니다. [🔍 합기도 뉴스 자동 검색] 또는 [📂 사건·자료 폴더 분석]을 눌러주세요."
             )
             news_media_summary_txt.color = ft.Colors.BLUE_GREY_600
         else:
@@ -1148,7 +1151,7 @@ def build_shorts_studio_tab(
             vid_cnt = sum(1 for p in paths if os.path.splitext(p)[1].lower() in VIDEO_EXTS)
             folder_note = f"사건 폴더: {os.path.basename(os.path.realpath(cdir))} · " if cdir else ""
             news_media_summary_txt.value = f"✅ {folder_note}뉴스 자료 {len(paths)}개 (사진 {img_cnt}장 · 영상 {vid_cnt}개)"
-            news_media_summary_txt.color = ft.Colors.RED_800
+            news_media_summary_txt.color = ft.Colors.TEAL_800 if is_dojo_m else ft.Colors.RED_800
         _safe_update()
 
     def _apply_picked_news_media(picked: List[str]) -> None:
@@ -1176,17 +1179,48 @@ def build_shorts_studio_tab(
     def _clear_news_workspace(_e=None) -> None:
         state["news_media_paths"] = []
         state["case_folder_path"] = ""
+        state["news_storyboard"] = None
+        state["news_series_storyboards"] = []
+        state["news_draft_ids"] = []
+        state["news_active_series_idx"] = 0
         state["news_episode_outputs"] = {}
         news_memo_field.value = ""
+        news_series_field.value = ""
+        news_hook_field.value = ""
+        news_title_field.value = ""
+        news_overview_text.value = ""
+        news_fact_notes_text.value = ""
+        news_script_preview_text.value = ""
+        news_series_switcher.visible = False
         _sync_news_episode_output_state(0)
         _refresh_news_media_summary()
-        _notify("뉴스 자료 및 메모를 비웠습니다.", ft.Colors.BLUE_GREY_700)
+        _refresh_news_preview()
+        _notify("뉴스 작업 화면과 메모를 초기화했습니다.", ft.Colors.BLUE_GREY_700)
 
     def _sync_news_fields_to_sb() -> Optional[ShortsStoryboard]:
         nsb: Optional[ShortsStoryboard] = state.get("news_storyboard")
         if nsb is None:
             return None
-        nsb.theme = "news"
+        idx_cur = int(state.get("news_active_series_idx") or 0)
+        dids_cur = list(state.get("news_draft_ids") or [])
+        cur_ndid = str(dids_cur[idx_cur] or "").strip() if 0 <= idx_cur < len(dids_cur) else ""
+        live_m = None
+        if cur_ndid:
+            try:
+                live_m = next((d for d in load_draft_queue() if d.get("draft_id") == cur_ndid), None)
+            except Exception:
+                live_m = None
+        if live_m is not None:
+            is_dojo_cur = str(live_m.get("source_type") or "").strip().lower() == "dojo_news"
+        else:
+            is_dojo_cur = _is_dojo_news_mode() and str(getattr(nsb, "theme", "") or "").strip().lower() != "news"
+        if is_dojo_cur:
+            if not nsb.theme or str(nsb.theme).strip().lower() == "news":
+                nsb.theme = "kids"
+            bgm_mood = "kids"
+        else:
+            nsb.theme = "news"
+            bgm_mood = nsb.mood or "news"
         nsb.voice_style = str(news_voice_dd.value or news_default_voice)
         try:
             n_sr = float(news_speech_rate_dd.value or DEFAULT_SPEECH_RATE)
@@ -1199,7 +1233,7 @@ def build_shorts_studio_tab(
             nsb.hook_text = (news_hook_field.value or "").strip()
         if (news_title_field.value or "").strip():
             nsb.title = (news_title_field.value or "").strip()
-        nsb.bgm_path = resolve_bgm_selection(str(news_bgm_dd.value or "auto"), mood=nsb.mood or "news")
+        nsb.bgm_path = resolve_bgm_selection(str(news_bgm_dd.value or "auto"), mood=bgm_mood)
         return nsb
 
     def _refresh_news_preview() -> None:
@@ -2761,12 +2795,18 @@ def build_shorts_studio_tab(
         if nsb is None:
             _notify("먼저 뉴스 기획서를 만들어주세요.", ft.Colors.ORANGE_700)
             return
+        is_dojo_render = str(getattr(nsb, "theme", "") or "").strip().lower() != "news"
         render_idx = int(state.get("news_active_series_idx") or 0)
         news_progress_bar.visible = True
         news_progress_bar.value = None
-        news_status_text.value = "🎬 뉴스 영상 렌더링 중 (로컬 저장 · 도장 자동 업로드 안 함)..."
-        news_status_text.color = ft.Colors.RED_800
-        _set_busy(True, "뉴스 영상 렌더링 중...")
+        news_progress_bar.color = ft.Colors.TEAL_700 if is_dojo_render else ft.Colors.RED_700
+        news_status_text.value = (
+            "🦁 라이온 성장 뉴스 영상 렌더링 중..."
+            if is_dojo_render
+            else "🎬 뉴스 영상 렌더링 중 (로컬 저장 · 도장 자동 업로드 안 함)..."
+        )
+        news_status_text.color = ft.Colors.TEAL_800 if is_dojo_render else ft.Colors.RED_800
+        _set_busy(True, "라이온 성장 뉴스 렌더링 중..." if is_dojo_render else "뉴스 영상 렌더링 중...")
 
         def _worker() -> None:
             try:
@@ -2808,10 +2848,17 @@ def build_shorts_studio_tab(
                     _sync_news_episode_output_state(render_idx)
                 btn_news_copy_meta.disabled = False
                 news_status_text.value = (
-                    f"🎉 뉴스 영상 로컬 저장 완료: {os.path.basename(final_mp4)} (도장 채널 대기함 미등록 · 별도 보관)"
+                    f"🎉 라이온 성장 뉴스 완성: {os.path.basename(final_mp4)} ([🚀 도장 유튜브에 올리기] 또는 대기함에서 발행하세요)"
+                    if is_dojo_render
+                    else f"🎉 뉴스 영상 로컬 저장 완료: {os.path.basename(final_mp4)} (도장 채널 대기함 미등록 · 별도 보관)"
                 )
                 news_status_text.color = ft.Colors.GREEN_800
-                _notify("뉴스 영상 렌더링 완료! (완성 폴더에 별도 저장됨)", ft.Colors.GREEN_700)
+                _notify(
+                    "🦁 라이온 성장 뉴스 렌더링 완료!"
+                    if is_dojo_render
+                    else "뉴스 영상 렌더링 완료! (완성 폴더에 별도 저장됨)",
+                    ft.Colors.GREEN_700,
+                )
             except Exception as ex:
                 news_status_text.value = f"❌ 뉴스 렌더링 오류: {ex}"
                 news_status_text.color = ft.Colors.RED_700
@@ -2871,6 +2918,38 @@ def build_shorts_studio_tab(
                 editor_mode=eff_editor_mode,
             )
             return
+        if _is_dojo_news_mode():
+            dojo_pending = [
+                d
+                for d in live_queue
+                if d.get("status") in ("pending_approval", "scheduled", "failed", "partial_failed")
+                and str(d.get("source_type") or "").strip().lower() == "dojo_news"
+            ]
+            if dojo_pending:
+                launch_shorts_editor_window(
+                    draft_id=str(dojo_pending[0].get("draft_id") or ""),
+                    page=page,
+                    editor_mode="shorts",
+                )
+                return
+            blank_dojo_sb = ShortsStoryboard(
+                mode="semi",
+                theme="kids",
+                voice_style=str(news_voice_dd.value or "female_bright"),
+                series_name=(news_series_field.value or "").strip() or "라이온 성장 뉴스",
+                title="새 라이온 성장 뉴스 #Shorts",
+                hook_text="라이온 성장 뉴스 핵심 훅",
+                thumbnail_title="라이온 성장 *핵심 소식*",
+                ending_cta="양양 아이들의 성장을 함께 응원합니다",
+                hashtags=["양양라이온합기도", "양양군", "아이성장"],
+                scenes=[],
+            )
+            launch_shorts_editor_window(
+                storyboard=blank_dojo_sb,
+                page=page,
+                editor_mode="shorts",
+            )
+            return
         news_pending = [
             d
             for d in live_queue
@@ -2884,7 +2963,7 @@ def build_shorts_studio_tab(
                 editor_mode="news",
             )
             return
-        launch_shorts_editor_window(page=page, editor_mode=("shorts" if _is_dojo_news_mode() else "news"))
+        launch_shorts_editor_window(page=page, editor_mode="news")
 
     def _on_news_copy_meta(_e=None) -> None:
         nsb = _sync_news_fields_to_sb()
@@ -5915,8 +5994,19 @@ def build_shorts_studio_tab(
         btn_news_single_plan.text = "✨ 0원 라이온 성장 뉴스 기획" if is_dojo_m else "✨ 단편 뉴스 기획서 만들기"
         btn_news_render.text = "🎬 이 편 성장 뉴스 만들기" if is_dojo_m else "🎬 이 편 뉴스 영상 만들기 (로컬 저장 · 도장 업로드 안 함)"
         btn_news_render.bgcolor = ft.Colors.TEAL_700 if is_dojo_m else ft.Colors.RED_700
+        btn_news_open_editor.text = "🦁 성장 뉴스 새 창 에디터" if is_dojo_m else "📰 뉴스 전용 새 창 에디터"
+        btn_news_open_editor.bgcolor = ft.Colors.TEAL_700 if is_dojo_m else ft.Colors.RED_700
         btn_news_upload_yt.text = "🚀 도장 유튜브에 올리기" if is_dojo_m else "🚀 뉴스 전용 유튜브에 올리기"
         btn_news_upload_yt.bgcolor = ft.Colors.TEAL_700 if is_dojo_m else ft.Colors.RED_700
+        news_progress_bar.color = ft.Colors.TEAL_700 if is_dojo_m else ft.Colors.RED_700
+        if not state.get("news_storyboard"):
+            news_status_text.value = (
+                "🦁 라이온 성장 뉴스 모드입니다. 0원 오프라인 기획 후 도장 유튜브(라이온체육관)로 발행할 수 있습니다."
+                if is_dojo_m
+                else "뉴스 전용 공간입니다. 완성 영상은 로컬 폴더에만 저장되며 도장 채널에 자동 업로드되지 않습니다."
+            )
+            news_status_text.color = ft.Colors.TEAL_800 if is_dojo_m else ft.Colors.BLUE_GREY_700
+        _refresh_news_media_summary()
         if is_dojo_m and news_voice_dd.value == news_default_voice and "female_bright" in VOICE_PROFILES:
             news_voice_dd.value = "female_bright"
         elif (not is_dojo_m) and news_voice_dd.value == "female_bright":
@@ -5989,7 +6079,7 @@ def build_shorts_studio_tab(
                                         allow_multiple=True,
                                     ),
                                 ),
-                                ft.TextButton("🗑️ 자료 비우기", on_click=_clear_news_workspace),
+                                ft.TextButton("🗑️ 화면 초기화", on_click=_clear_news_workspace),
                             ],
                         ),
                         news_media_summary_txt,

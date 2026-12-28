@@ -792,70 +792,67 @@ def build_shorts_editor_view(
                     }
                 )
 
+    def _make_blank_item_for_mode(mode_name: str) -> Dict[str, Any]:
+        m_val = str(mode_name or "shorts").strip().lower()
+        if m_val == "reel":
+            return {
+                "draft_id": "",
+                "source_type": "field_reel",
+                "preferred_platforms": ["youtube", "instagram", "facebook"],
+                "output_mp4": "",
+                "thumbnail_path": "",
+                "sb": ShortsStoryboard(
+                    mode="auto",
+                    theme="reel",
+                    voice_style="none",
+                    bgm_path="auto",
+                    title="새 현장 릴스 #Reels",
+                    hook_text="",
+                    thumbnail_title="",
+                    ending_cta="",
+                    hashtags=["합기도", "라이온체육관", "릴스"],
+                    scenes=[],
+                ),
+            }
+        if m_val == "news":
+            return {
+                "draft_id": "",
+                "source_type": "news",
+                "output_mp4": "",
+                "thumbnail_path": "",
+                "sb": ShortsStoryboard(
+                    mode="semi",
+                    theme="news",
+                    voice_style="gemini_news" if "gemini_news" in VOICE_PROFILES else "gemini_bright_f",
+                    bgm_path="auto",
+                    title="새 합기도 뉴스 #Shorts",
+                    hook_text="뉴스 핵심 훅 문구",
+                    thumbnail_title="뉴스 *핵심* 제목",
+                    ending_cta="",
+                    hashtags=["합기도", "뉴스", "Shorts"],
+                    scenes=[],
+                ),
+            }
+        return {
+            "draft_id": "",
+            "source_type": "manual",
+            "output_mp4": "",
+            "thumbnail_path": "",
+            "sb": ShortsStoryboard(
+                mode="semi",
+                theme="action",
+                voice_style="gemini_story",
+                title="새 라이온 숏츠 #Shorts",
+                hook_text="여기에 상단 훅 문구 입력",
+                thumbnail_title="커버 *핵심* 문구",
+                ending_cta="궁금한 점은 댓글로 남겨주세요!",
+                hashtags=["합기도", "라이온체육관", "쇼츠"],
+                scenes=[],
+            ),
+        }
+
     if not session_items:
-        if forced_mode == "reel":
-            session_items.append(
-                {
-                    "draft_id": "",
-                    "source_type": "field_reel",
-                    "preferred_platforms": ["youtube", "instagram", "facebook"],
-                    "output_mp4": "",
-                    "thumbnail_path": "",
-                    "sb": ShortsStoryboard(
-                        mode="auto",
-                        theme="reel",
-                        voice_style="none",
-                        bgm_path="auto",
-                        title="새 현장 릴스 #Reels",
-                        hook_text="",
-                        thumbnail_title="",
-                        ending_cta="",
-                        hashtags=["합기도", "라이온체육관", "릴스"],
-                        scenes=[],
-                    ),
-                }
-            )
-        elif forced_mode == "news":
-            session_items.append(
-                {
-                    "draft_id": "",
-                    "source_type": "news",
-                    "output_mp4": "",
-                    "thumbnail_path": "",
-                    "sb": ShortsStoryboard(
-                        mode="semi",
-                        theme="news",
-                        voice_style="gemini_news" if "gemini_news" in VOICE_PROFILES else "gemini_bright_f",
-                        bgm_path="auto",
-                        title="새 합기도 뉴스 #Shorts",
-                        hook_text="뉴스 핵심 훅 문구",
-                        thumbnail_title="뉴스 *핵심* 제목",
-                        ending_cta="",
-                        hashtags=["합기도", "뉴스", "Shorts"],
-                        scenes=[],
-                    ),
-                }
-            )
-        else:
-            session_items.append(
-                {
-                    "draft_id": "",
-                    "source_type": "manual",
-                    "output_mp4": "",
-                    "thumbnail_path": "",
-                    "sb": ShortsStoryboard(
-                        mode="semi",
-                        theme="action",
-                        voice_style="gemini_story",
-                        title="새 라이온 숏츠 #Shorts",
-                        hook_text="여기에 상단 훅 문구 입력",
-                        thumbnail_title="커버 *핵심* 문구",
-                        ending_cta="궁금한 점은 댓글로 남겨주세요!",
-                        hashtags=["합기도", "라이온체육관", "쇼츠"],
-                        scenes=[],
-                    ),
-                }
-            )
+        session_items.append(_make_blank_item_for_mode(forced_mode))
 
     state: Dict[str, Any] = {
         "items": session_items,
@@ -1161,6 +1158,12 @@ def build_shorts_editor_view(
         color=ft.Colors.WHITE,
         height=38,
     )
+    btn_delete_draft = ft.OutlinedButton(
+        "🗑️ 이 편 삭제",
+        icon=ft.Icons.DELETE_OUTLINE,
+        style=ft.ButtonStyle(color=ft.Colors.RED_700),
+        tooltip="현재 초안을 대기함에서 삭제하고 초기화합니다 (마음에 안 들 때 사용)",
+    )
 
     conn = get_connection_status(config_path=config_path)
     cb_yt = ft.Checkbox(label="🎬 유튜브", value=True)
@@ -1410,6 +1413,7 @@ def build_shorts_editor_view(
         btn_schedule_draft.disabled = is_busy
         btn_compress.disabled = is_busy
         btn_reel_ai_rebuild.disabled = is_busy
+        btn_delete_draft.disabled = is_busy
         target_dur_dd.disabled = is_busy
         btn_open_dir.disabled = False
         for sw_btn in ep_switcher_row.controls:
@@ -3046,9 +3050,50 @@ def build_shorts_editor_view(
     btn_compress.on_click = _on_compress_click
     btn_reel_ai_rebuild.on_click = _on_reel_custom_rebuild
 
+    def _on_delete_draft_click(_e=None) -> None:
+        if state.get("busy"):
+            return
+        idx = int(state.get("active_idx") or 0)
+        item = _current_item()
+        cur_mode = _current_mode()
+        did = str(item.get("draft_id") or "").strip()
+        if did:
+            dismiss_draft(did, queue_path=queue_path)
+        items_list = state["items"]
+        if 0 <= idx < len(items_list):
+            items_list.pop(idx)
+        if items_list:
+            state["active_idx"] = max(0, min(idx, len(items_list) - 1))
+            _load_active_episode_into_ui()
+            status_text.value = "🗑️ 현재 편 초안을 삭제했습니다."
+            _notify(page, "🗑️ 현재 편 초안을 삭제했습니다.", ft.Colors.BLUE_GREY_700)
+        else:
+            state["items"] = [_make_blank_item_for_mode(cur_mode)]
+            state["active_idx"] = 0
+            if clean_sfile:
+                try:
+                    with open(clean_sfile, "w", encoding="utf-8") as sf:
+                        json.dump(
+                            {
+                                "editor_mode": cur_mode,
+                                "storyboards": [],
+                                "active_index": 0,
+                            },
+                            sf,
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                except Exception:
+                    pass
+            _load_active_episode_into_ui()
+            status_text.value = "🗑️ 초안을 삭제하고 빈 화면으로 초기화했습니다."
+            _notify(page, "🗑️ 초안을 삭제하고 빈 화면으로 초기화했습니다.", ft.Colors.BLUE_GREY_700)
+        _safe_page_update(page)
+
     btn_save.on_click = _on_save_click
     btn_render.on_click = _on_render_click
     btn_upload.on_click = _on_upload_click
+    btn_delete_draft.on_click = _on_delete_draft_click
 
     top_bar = ft.Container(
         padding=ft.padding.symmetric(horizontal=14, vertical=10),
@@ -3076,6 +3121,7 @@ def build_shorts_editor_view(
                         btn_render,
                         btn_upload,
                         btn_schedule_top,
+                        btn_delete_draft,
                     ],
                 ),
             ],

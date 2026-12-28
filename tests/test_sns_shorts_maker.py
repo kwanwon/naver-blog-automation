@@ -12053,6 +12053,76 @@ class TestShortsEngine(unittest.TestCase):
             "홍 이서율의 집중력, 6:0으로 이어진 경기",
         )
 
+    def test_editor_delete_button_and_dojo_news_isolation(self) -> None:
+        from unittest.mock import MagicMock
+        import flet as ft
+        from modules.sns.blog_to_shorts import enqueue_shorts_draft, load_draft_queue
+        from modules.sns.news_researcher import plan_dojo_news_shorts
+        from modules.sns.shorts_editor_window import build_shorts_editor_view
+
+        # 1) Dojo growth news planner must keep theme="kids" (never Fact TV "news")
+        dojo_sb = plan_dojo_news_shorts(
+            memo="양양군 체육회 어린이 줄넘기 한마당 안내",
+            series_name="라이온 성장 뉴스",
+            use_ai=False,
+            use_anchor_opening=False,
+        )
+        self.assertEqual(dojo_sb.theme, "kids")
+        self.assertNotEqual(dojo_sb.theme, "news")
+
+        # 2) Editor top bar must expose [🗑️ 이 편 삭제] and remove the queued draft on click
+        q_path = os.path.join(self.tmp_dir, "test_editor_delete_queue.json")
+        entry = enqueue_shorts_draft(dojo_sb, source_type="dojo_news", queue_path=q_path)
+        did = str(entry.get("draft_id") or "")
+        self.assertTrue(did)
+        self.assertEqual(len(load_draft_queue(queue_path=q_path)), 1)
+
+        fake_page = MagicMock()
+        fake_page.overlay = []
+        fake_page.open = MagicMock()
+        fake_page.close = MagicMock()
+        fake_page.update = MagicMock()
+
+        view = build_shorts_editor_view(
+            page=fake_page,
+            draft_id=did,
+            queue_path=q_path,
+        )
+
+        def _find_controls(node):
+            yield node
+            for attr in ("content", "controls"):
+                val = getattr(node, attr, None)
+                if val is None:
+                    continue
+                if isinstance(val, list):
+                    for ch in val:
+                        yield from _find_controls(ch)
+                else:
+                    yield from _find_controls(val)
+
+        del_btns = [
+            c for c in _find_controls(view)
+            if isinstance(c, ft.OutlinedButton) and getattr(c, "text", "") == "🗑️ 이 편 삭제"
+        ]
+        self.assertEqual(len(del_btns), 1)
+        del_btns[0].on_click(None)
+        self.assertEqual(load_draft_queue(queue_path=q_path), [])
+
+        # 3) Static isolation guard on shorts_studio_ui.py
+        ui_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "modules",
+            "sns",
+            "shorts_studio_ui.py",
+        )
+        with open(ui_path, "r", encoding="utf-8") as uf:
+            ui_src = uf.read()
+        self.assertIn('str(live_m.get("source_type") or "").strip().lower() == "dojo_news"', ui_src)
+        self.assertIn('if _is_dojo_news_mode():\n            dojo_pending = [', ui_src)
+        self.assertIn('"🗑️ 화면 초기화"', ui_src)
+        self.assertIn('"🦁 성장 뉴스 새 창 에디터"', ui_src)
+
 
 if __name__ == "__main__":
     unittest.main()
