@@ -12123,6 +12123,136 @@ class TestShortsEngine(unittest.TestCase):
         self.assertIn('"🗑️ 화면 초기화"', ui_src)
         self.assertIn('"🦁 성장 뉴스 새 창 에디터"', ui_src)
 
+    def test_dojo_news_daily_auto_generation_and_upload_modes(self) -> None:
+        from datetime import datetime
+        from modules.sns.blog_to_shorts import load_draft_queue
+        from modules.sns.news_researcher import (
+            _is_safe_dojo_news_item,
+            build_daily_dojo_news_draft,
+            maybe_run_daily_dojo_news_draft,
+            save_dojo_news_automation_settings,
+        )
+        from modules.sns.publish_scheduler import default_platforms_for_source_type
+
+        # 1) Default routing: dojo_news -> YouTube only, Fact TV news -> []
+        self.assertEqual(default_platforms_for_source_type("dojo_news"), ["youtube"])
+        self.assertEqual(default_platforms_for_source_type("news"), [])
+
+        # 2) Family-friendly safety filter blocks Fact TV / crime / negative controversy keywords
+        self.assertFalse(_is_safe_dojo_news_item({"title": "합기도 비리 의혹 스포츠윤리센터 조사", "summary": "징계 논의"}))
+        self.assertFalse(_is_safe_dojo_news_item({"title": "전국체전 오심 담합 논란", "summary": "고소 고발"}))
+        self.assertFalse(_is_safe_dojo_news_item({"title": "어린이 등하굣길 사고 발생", "summary": "경찰 조사"}))
+        self.assertTrue(_is_safe_dojo_news_item({"title": "초등학생 키성장 바른자세 줄넘기 습관", "summary": "건강한 운동 안내"}))
+
+        q_path = os.path.join(self.tmp_dir, "dn_queue.json")
+        s_path = os.path.join(self.tmp_dir, "dn_settings.json")
+        st_path = os.path.join(self.tmp_dir, "dn_state.json")
+
+        calls = []
+
+        def _fake_search(query: str, max_items: int = 8):
+            calls.append(query)
+            if "양양" in query:
+                return [
+                    {"title": "양양군 체육회 유소년 줄넘기 교실 모집", "source": "강원일보", "summary": "초등학생 대상 생활체육", "link": "https://example.com/local-1"},
+                ]
+            return [
+                {"title": "합기도 비리 의혹 조사", "source": "테스트", "summary": "윤리센터", "link": "https://example.com/bad-1"},
+                {"title": "어린이 바른자세 키성장 스트레칭 가이드", "source": "헬스조선", "summary": "매일 10분 운동 습관", "link": "https://example.com/nat-1"},
+                {"title": "초등학생 체력 향상을 위한 줄넘기 운동법", "source": "동아일보", "summary": "심폐지구력과 자신감", "link": "https://example.com/nat-2"},
+            ]
+
+        # 3) Skips when disabled
+        save_dojo_news_automation_settings(
+            enabled=False, hour=8, upload_mode="review", use_ai=False, use_anchor=False, settings_path=s_path
+        )
+        self.assertIsNone(
+            maybe_run_daily_dojo_news_draft(
+                now=datetime(2026, 12, 28, 9, 0),
+                queue_path=q_path,
+                settings_path=s_path,
+                state_path=st_path,
+                search_fn=_fake_search,
+            )
+        )
+
+        # 4) Skips before configured hour (07:59 when hour=8)
+        save_dojo_news_automation_settings(enabled=True, hour=8, upload_mode="review", settings_path=s_path)
+        self.assertIsNone(
+            maybe_run_daily_dojo_news_draft(
+                now=datetime(2026, 12, 28, 7, 59),
+                queue_path=q_path,
+                settings_path=s_path,
+                state_path=st_path,
+                search_fn=_fake_search,
+            )
+        )
+
+        # 5) At 08:05 (review mode): creates 1 national dojo_news draft in pending_approval
+        r1 = maybe_run_daily_dojo_news_draft(
+            now=datetime(2026, 12, 28, 8, 5),
+            queue_path=q_path,
+            settings_path=s_path,
+            state_path=st_path,
+            search_fn=_fake_search,
+        )
+        self.assertIsNotNone(r1)
+        self.assertTrue(r1["created"])
+        self.assertFalse(r1["scheduled"])
+        self.assertEqual(r1["bucket"], "national")
+        self.assertEqual(r1["storyboard"].theme, "kids")
+        self.assertEqual(r1["draft"]["source_type"], "dojo_news")
+        self.assertEqual(r1["draft"]["preferred_platforms"], ["youtube"])
+        self.assertEqual(r1["draft"]["status"], "pending_approval")
+        self.assertNotIn("비리", r1["storyboard"].title)
+
+        # 6) Second run same day is skipped
+        self.assertIsNone(
+            maybe_run_daily_dojo_news_draft(
+                now=datetime(2026, 12, 28, 10, 0),
+                queue_path=q_path,
+                settings_path=s_path,
+                state_path=st_path,
+                search_fn=_fake_search,
+            )
+        )
+        self.assertEqual(len(load_draft_queue(queue_path=q_path)), 1)
+
+        # 7) Day 2 & Day 3 test dedup, auto_schedule mode, and 7:3 bucket progression (run_count=2 -> local)
+        save_dojo_news_automation_settings(upload_mode="auto_schedule", settings_path=s_path)
+        r2 = build_daily_dojo_news_draft(
+            force=False,
+            now=datetime(2026, 12, 29, 8, 10),
+            queue_path=q_path,
+            settings_path=s_path,
+            state_path=st_path,
+            search_fn=_fake_search,
+        )
+        self.assertTrue(r2["created"])
+        self.assertTrue(r2["scheduled"])
+        # National items already seen on day 1 -> falls back cleanly to fresh local item!
+        self.assertEqual(r2["bucket"], "local")
+        q_after = load_draft_queue(queue_path=q_path)
+        self.assertEqual(len(q_after), 2)
+        d2 = next(d for d in q_after if d["draft_id"] == r2["draft_id"])
+        self.assertEqual(d2["status"], "scheduled")
+        self.assertEqual(d2["scheduled_platforms"], ["youtube"])
+        self.assertNotIn("youtube_news", d2["scheduled_platforms"])
+
+        # 8) Guard against news_mode_dd variable shadowing regression in shorts_studio_ui.py
+        ui_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "modules",
+            "sns",
+            "shorts_studio_ui.py",
+        )
+        with open(ui_path, "r", encoding="utf-8") as uf:
+            ui_src = uf.read()
+        self.assertIn("news_workspace_mode_dd = ft.Dropdown(", ui_src)
+        self.assertIn("news_workspace_mode_dd.on_change = _apply_news_mode_visibility", ui_src)
+        self.assertIn("sports_fact_policy_box.visible = not is_dojo_m", ui_src)
+        self.assertEqual(ui_src.count("news_mode_dd = ft.Dropdown("), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

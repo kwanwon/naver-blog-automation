@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 import hashlib
 import html
 import inspect
@@ -17,7 +18,7 @@ import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from PIL import Image
 
@@ -46,6 +47,37 @@ DOJO_NEWS_PRESET_QUERIES: List[str] = [
     "초등학생 체력 건강 습관",
     "양양 유소년 스포츠 대회",
 ]
+
+DOJO_NEWS_NATIONAL_QUERIES: List[str] = [
+    "어린이 키성장 바른자세 운동",
+    "어린이 줄넘기 합기도 자전거 안전",
+    "초등학생 체력 건강 습관",
+    "어린이 성장판 스트레칭 수면",
+]
+
+DOJO_NEWS_LOCAL_QUERIES: List[str] = [
+    "양양군 체육회",
+    "양양초 조산초 양양중 양양고",
+    "양양 유소년 스포츠 대회",
+    "양양군 교육 청소년",
+]
+
+_DOJO_NEWS_7_3_PATTERN: Tuple[str, ...] = (
+    "national", "national", "local",
+    "national", "national", "national", "local",
+    "national", "national", "local",
+)
+
+_DOJO_NEWS_BLOCKED_KEYWORDS: Tuple[str, ...] = (
+    "사망", "살인", "폭행", "성폭력", "성추행", "학대", "비리", "구속", "징역",
+    "기소", "검찰", "경찰", "사고", "화재", "추락", "부고", "별세", "탄핵",
+    "정당", "선거", "의원", "공천", "음주운전", "마약", "도박", "사기", "횡령",
+    "소송", "고소", "고발", "징계", "윤리센터", "오심", "담합", "파면",
+)
+
+_DOJO_NEWS_AUTO_LOCK = threading.Lock()
+_DOJO_NEWS_FAIL_COOLDOWN_SEC = 1800
+_DOJO_NEWS_LAST_FAIL_TS: Dict[str, float] = {}
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _PHONE_RE = re.compile(r"01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}")
@@ -1915,3 +1947,360 @@ def plan_dojo_news_shorts(
             bgm_ducking=bgm_duck,
         ),
     )
+
+
+def _is_safe_dojo_news_item(item: Dict[str, str]) -> bool:
+    """Return True only for wholesome, family-friendly articles suitable for the dojo channel."""
+    if not isinstance(item, dict):
+        return False
+    title = _nfc(item.get("title") or "").strip()
+    if len(title) < 6:
+        return False
+    summary = _nfc(item.get("summary") or "").strip()
+    blob = f"{title} {summary}"
+    for kw in _DOJO_NEWS_BLOCKED_KEYWORDS:
+        if kw in blob:
+            return False
+    return True
+
+
+def _dojo_news_item_key(item: Dict[str, str]) -> str:
+    title = re.sub(r"\s+", " ", _nfc(item.get("title") or "").strip().lower())
+    link = str(item.get("link") or "").strip().lower()
+    if title:
+        return f"t:{title[:90]}"
+    return f"l:{link[:160]}"
+
+
+def _get_dojo_news_state_path(state_path: Optional[str] = None) -> str:
+    if state_path:
+        return os.path.abspath(state_path)
+    from utils.path_utils import get_config_dir
+
+    return os.path.join(get_config_dir(), "sns_dojo_news_state.json")
+
+
+def _load_dojo_news_state(state_path: Optional[str] = None) -> Dict[str, Any]:
+    path = _get_dojo_news_state_path(state_path)
+    default_state: Dict[str, Any] = {
+        "last_auto_date": "",
+        "last_run_at": "",
+        "run_count": 0,
+        "national_idx": 0,
+        "local_idx": 0,
+        "seen_keys": [],
+    }
+    if not os.path.isfile(path):
+        return default_state
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            default_state.update(raw)
+            if not isinstance(default_state.get("seen_keys"), list):
+                default_state["seen_keys"] = []
+    except Exception:
+        pass
+    return default_state
+
+
+def _save_dojo_news_state(data: Dict[str, Any], state_path: Optional[str] = None) -> None:
+    path = _get_dojo_news_state_path(state_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def get_dojo_news_automation_settings(settings_path: Optional[str] = None) -> Dict[str, Any]:
+    """Return daily morning auto-generation & upload mode settings for Lion Dojo Growth News."""
+    from modules.sns.two_track_automator import load_sns_automation_settings
+
+    data = load_sns_automation_settings(settings_path=settings_path)
+    if "dojo_news_auto_enabled" in data:
+        enabled = bool(data.get("dojo_news_auto_enabled"))
+    elif settings_path is None:
+        try:
+            from modules.sns.token_store import is_news_tab_unlocked_on_machine
+
+            enabled = bool(is_news_tab_unlocked_on_machine())
+        except Exception:
+            enabled = False
+    else:
+        enabled = False
+
+    try:
+        hour = max(6, min(12, int(data.get("dojo_news_auto_hour", 8) if data.get("dojo_news_auto_hour") is not None else 8)))
+    except (TypeError, ValueError):
+        hour = 8
+
+    raw_mode = str(data.get("dojo_news_upload_mode") or "review").strip().lower()
+    upload_mode = raw_mode if raw_mode in ("review", "auto_schedule") else "review"
+
+    return {
+        "enabled": enabled,
+        "hour": hour,
+        "upload_mode": upload_mode,
+        "auto_open_editor": bool(data.get("dojo_news_auto_open_editor", True)),
+        "voice_style": str(data.get("dojo_news_voice_style") or "female_bright").strip() or "female_bright",
+        "use_ai": bool(data.get("dojo_news_use_ai", False)),
+        "use_anchor": bool(data.get("dojo_news_use_anchor", True)),
+    }
+
+
+def save_dojo_news_automation_settings(
+    *,
+    enabled: Optional[bool] = None,
+    hour: Optional[int] = None,
+    upload_mode: Optional[str] = None,
+    auto_open_editor: Optional[bool] = None,
+    voice_style: Optional[str] = None,
+    use_ai: Optional[bool] = None,
+    use_anchor: Optional[bool] = None,
+    settings_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Persist daily morning auto-generation & upload settings for Lion Dojo Growth News."""
+    from modules.sns.two_track_automator import update_sns_automation_settings
+
+    updates: Dict[str, Any] = {}
+    if enabled is not None:
+        updates["dojo_news_auto_enabled"] = bool(enabled)
+    if hour is not None:
+        updates["dojo_news_auto_hour"] = max(6, min(12, int(hour)))
+    if upload_mode is not None:
+        clean_mode = str(upload_mode).strip().lower()
+        if clean_mode not in ("review", "auto_schedule"):
+            raise ValueError(f"지원하지 않는 성장 뉴스 업로드 모드입니다: {upload_mode}")
+        updates["dojo_news_upload_mode"] = clean_mode
+    if auto_open_editor is not None:
+        updates["dojo_news_auto_open_editor"] = bool(auto_open_editor)
+    if voice_style is not None and str(voice_style).strip():
+        updates["dojo_news_voice_style"] = str(voice_style).strip()
+    if use_ai is not None:
+        updates["dojo_news_use_ai"] = bool(use_ai)
+    if use_anchor is not None:
+        updates["dojo_news_use_anchor"] = bool(use_anchor)
+    if updates:
+        update_sns_automation_settings(updates, settings_path=settings_path)
+    return get_dojo_news_automation_settings(settings_path=settings_path)
+
+
+def build_daily_dojo_news_draft(
+    *,
+    force: bool = False,
+    now: Optional[datetime] = None,
+    queue_path: Optional[str] = None,
+    settings_path: Optional[str] = None,
+    state_path: Optional[str] = None,
+    search_fn: Optional[Callable[[str, int], List[Dict[str, str]]]] = None,
+) -> Dict[str, Any]:
+    """Fetch 1-2 fresh family-friendly articles (7:3 national/local rotation) and enqueue a dojo_news draft."""
+    from modules.sns.blog_to_shorts import enqueue_shorts_draft
+    from modules.sns.two_track_automator import get_shorts_speech_rate
+
+    cur_now = now if now is not None else datetime.now()
+    if cur_now.tzinfo is not None:
+        cur_now = cur_now.astimezone().replace(tzinfo=None)
+    today_str = cur_now.strftime("%Y-%m-%d")
+    resolved_state_path = _get_dojo_news_state_path(state_path)
+
+    with _DOJO_NEWS_AUTO_LOCK:
+        st = _load_dojo_news_state(resolved_state_path)
+        if (not force) and str(st.get("last_auto_date") or "") == today_str:
+            return {"created": False, "reason": "already_generated_today", "date": today_str}
+
+        cfg = get_dojo_news_automation_settings(settings_path=settings_path)
+        run_count = max(0, int(st.get("run_count") or 0))
+        nat_idx = max(0, int(st.get("national_idx") or 0))
+        loc_idx = max(0, int(st.get("local_idx") or 0))
+        seen_list = [str(k) for k in (st.get("seen_keys") or []) if str(k).strip()]
+        seen_set = set(seen_list)
+
+        primary_bucket = _DOJO_NEWS_7_3_PATTERN[run_count % len(_DOJO_NEWS_7_3_PATTERN)]
+        secondary_bucket = "local" if primary_bucket == "national" else "national"
+
+        fetcher = search_fn or search_hapkido_news
+        picked_items: List[Dict[str, str]] = []
+        used_bucket = ""
+        used_query = ""
+        new_nat_idx = nat_idx
+        new_loc_idx = loc_idx
+
+        for bucket in (primary_bucket, secondary_bucket):
+            pool = DOJO_NEWS_NATIONAL_QUERIES if bucket == "national" else DOJO_NEWS_LOCAL_QUERIES
+            start_i = nat_idx if bucket == "national" else loc_idx
+            for offset in range(len(pool)):
+                q_idx = (start_i + offset) % len(pool)
+                query = pool[q_idx]
+                try:
+                    raw_items = list(fetcher(query, 8) or [])
+                except Exception as fetch_err:
+                    print(f"[Step 2] [NewsResearcher] 성장 뉴스 검색 건너뜀 ({query}): {fetch_err}")
+                    continue
+                fresh_safe: List[Dict[str, str]] = []
+                for it in raw_items:
+                    if not _is_safe_dojo_news_item(it):
+                        continue
+                    ikey = _dojo_news_item_key(it)
+                    if ikey in seen_set:
+                        continue
+                    if any(_dojo_news_item_key(x) == ikey for x in fresh_safe):
+                        continue
+                    fresh_safe.append(it)
+                    if len(fresh_safe) >= 2:
+                        break
+                if fresh_safe:
+                    picked_items = fresh_safe
+                    used_bucket = bucket
+                    used_query = query
+                    if bucket == "national":
+                        new_nat_idx = (q_idx + 1) % len(pool)
+                    else:
+                        new_loc_idx = (q_idx + 1) % len(pool)
+                    break
+            if picked_items:
+                break
+
+        if not picked_items:
+            return {"created": False, "reason": "no_fresh_safe_articles", "date": today_str}
+
+        memo_lines = [
+            f"- [{it.get('source') or '언론 보도'}] {it.get('title') or ''}: {it.get('summary') or ''}"
+            for it in picked_items
+        ]
+        memo = "\n".join(memo_lines)[:1800]
+        series_name = "양양 라이온 소식" if used_bucket == "local" else "라이온 성장 뉴스"
+        speech_rate = get_shorts_speech_rate(settings_path=settings_path)
+
+        sb = plan_dojo_news_shorts(
+            memo=memo,
+            series_name=series_name,
+            voice_style=cfg["voice_style"],
+            speech_rate=speech_rate,
+            bgm_path="auto",
+            use_ai=bool(cfg["use_ai"]),
+            use_anchor_opening=bool(cfg["use_anchor"]),
+        )
+        entry = enqueue_shorts_draft(
+            sb,
+            source_type="dojo_news",
+            queue_path=queue_path,
+            extra_fields={
+                "preferred_platforms": ["youtube"],
+                "auto_generated": not force,
+                "dojo_news_bucket": used_bucket,
+                "dojo_news_query": used_query,
+            },
+        )
+        did = str(entry.get("draft_id") or "")
+
+        scheduled = False
+        scheduled_at = ""
+        if cfg["upload_mode"] == "auto_schedule" and did:
+            try:
+                from modules.sns.publish_scheduler import schedule_drafts_in_order
+
+                sched_res = schedule_drafts_in_order(
+                    draft_ids=[did],
+                    platforms=["youtube"],
+                    youtube_privacy="public",
+                    queue_path=queue_path,
+                    settings_path=settings_path,
+                    start_daemon=(queue_path is None),
+                    now=cur_now,
+                )
+                if sched_res:
+                    scheduled = True
+                    scheduled_at = str(sched_res[0].get("scheduled_publish_at") or "")
+                    entry["status"] = "scheduled"
+                    entry["scheduled_publish_at"] = scheduled_at
+            except Exception as sched_err:
+                print(f"[Step 2] [NewsResearcher] 성장 뉴스 자동 예약 건너뜀: {sched_err}")
+
+        for it in picked_items:
+            ikey = _dojo_news_item_key(it)
+            if ikey not in seen_set:
+                seen_list.append(ikey)
+                seen_set.add(ikey)
+        st["seen_keys"] = seen_list[-120:]
+        st["run_count"] = run_count + 1
+        st["national_idx"] = new_nat_idx
+        st["local_idx"] = new_loc_idx
+        st["last_run_at"] = cur_now.strftime("%Y-%m-%dT%H:%M:%S")
+        if not force:
+            st["last_auto_date"] = today_str
+        _save_dojo_news_state(st, resolved_state_path)
+        _DOJO_NEWS_LAST_FAIL_TS.pop(resolved_state_path, None)
+
+        print(
+            f"[Step 3] [NewsResearcher] 라이온 성장 뉴스 초안 생성 완료 "
+            f"(bucket={used_bucket}, query={used_query}, draft={did}, scheduled={scheduled}) (상태: 성공)"
+        )
+        return {
+            "created": True,
+            "draft": entry,
+            "draft_id": did,
+            "storyboard": sb,
+            "bucket": used_bucket,
+            "query": used_query,
+            "items": picked_items,
+            "scheduled": scheduled,
+            "scheduled_publish_at": scheduled_at,
+            "date": today_str,
+        }
+
+
+def maybe_run_daily_dojo_news_draft(
+    now: Optional[datetime] = None,
+    queue_path: Optional[str] = None,
+    settings_path: Optional[str] = None,
+    state_path: Optional[str] = None,
+    search_fn: Optional[Callable[[str, int], List[Dict[str, str]]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Run daily morning auto-generation for Lion Dojo Growth News once per day after configured hour."""
+    cfg = get_dojo_news_automation_settings(settings_path=settings_path)
+    if not cfg.get("enabled", False):
+        return None
+    cur_now = now if now is not None else datetime.now()
+    if cur_now.tzinfo is not None:
+        cur_now = cur_now.astimezone().replace(tzinfo=None)
+    if cur_now.hour < int(cfg.get("hour", 8)):
+        return None
+
+    resolved_state_path = _get_dojo_news_state_path(state_path)
+    today_str = cur_now.strftime("%Y-%m-%d")
+    st = _load_dojo_news_state(resolved_state_path)
+    if str(st.get("last_auto_date") or "") == today_str:
+        return None
+
+    now_ts = time.time()
+    last_fail_ts = float(_DOJO_NEWS_LAST_FAIL_TS.get(resolved_state_path, 0.0) or 0.0)
+    if last_fail_ts > 0.0 and (now_ts - last_fail_ts) < _DOJO_NEWS_FAIL_COOLDOWN_SEC:
+        return None
+
+    try:
+        res = build_daily_dojo_news_draft(
+            force=False,
+            now=cur_now,
+            queue_path=queue_path,
+            settings_path=settings_path,
+            state_path=resolved_state_path,
+            search_fn=search_fn,
+        )
+        if not res.get("created"):
+            _DOJO_NEWS_LAST_FAIL_TS[resolved_state_path] = now_ts
+            return None
+        return res
+    except Exception as ex:
+        _DOJO_NEWS_LAST_FAIL_TS[resolved_state_path] = now_ts
+        print(f"[Step 2] [NewsResearcher] 매일 아침 성장 뉴스 자동 생성 오류(30분 뒤 재시도): {ex}")
+        return None

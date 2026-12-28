@@ -68,9 +68,12 @@ from modules.sns.news_researcher import (
     DOJO_NEWS_PRESET_QUERIES,
     PRESET_NEWS_QUERIES,
     anonymize_storyboard,
+    build_daily_dojo_news_draft,
+    get_dojo_news_automation_settings,
     load_case_folder,
     plan_case_storyline,
     plan_dojo_news_shorts,
+    save_dojo_news_automation_settings,
     search_hapkido_news,
 )
 from modules.sns.publish_scheduler import (
@@ -975,7 +978,8 @@ def build_shorts_studio_tab(
 
     # --- Dedicated News Workspace Controls (Sub-tab 3: Dojo Growth News 0-won default / Sports Fact TV isolated) ---
     news_default_voice = "gemini_news" if "gemini_news" in VOICE_PROFILES else default_voice
-    news_mode_dd = ft.Dropdown(
+    _init_dn_cfg = get_dojo_news_automation_settings()
+    news_workspace_mode_dd = ft.Dropdown(
         label="뉴스 모드 선택",
         value="dojo_news",
         width=360,
@@ -988,15 +992,17 @@ def build_shorts_studio_tab(
     )
 
     def _is_dojo_news_mode() -> bool:
-        return str(news_mode_dd.value or "dojo_news").strip().lower() == "dojo_news"
+        return str(news_workspace_mode_dd.value or "dojo_news").strip().lower() == "dojo_news"
 
     dojo_news_anchor_cb = ft.Checkbox(
         label="🦁 사자 앵커 3초 오프닝 자동 넣기 (0원 · sns_motion_clips/앵커)",
-        value=True,
+        value=bool(_init_dn_cfg.get("use_anchor", True)),
+        on_change=lambda e: save_dojo_news_automation_settings(use_anchor=bool(dojo_news_anchor_cb.value)),
     )
     dojo_news_use_ai_cb = ft.Checkbox(
         label="🤖 AI 대본 다듬기 (편당 ~5원 · 끄면 완전 0원)",
-        value=False,
+        value=bool(_init_dn_cfg.get("use_ai", False)),
+        on_change=lambda e: save_dojo_news_automation_settings(use_ai=bool(dojo_news_use_ai_cb.value)),
     )
     news_series_field = ft.TextField(
         label="뉴스 시리즈 이름 (선택)",
@@ -1008,6 +1014,10 @@ def build_shorts_studio_tab(
     def _on_news_voice_change(_e=None) -> None:
         if not _is_dojo_news_mode():
             return
+        try:
+            save_dojo_news_automation_settings(voice_style=str(news_voice_dd.value or "female_bright"))
+        except Exception:
+            pass
         nsb: Optional[ShortsStoryboard] = state.get("news_storyboard")
         if nsb is not None and nsb.theme not in ("news", "reel"):
             nsb.voice_style = str(news_voice_dd.value or nsb.voice_style)
@@ -1022,9 +1032,10 @@ def build_shorts_studio_tab(
             except Exception:
                 pass
 
+    _init_dn_voice = str(_init_dn_cfg.get("voice_style") or "female_bright").strip()
     news_voice_dd = ft.Dropdown(
         label="뉴스 성우 목소리",
-        value="female_bright" if "female_bright" in VOICE_PROFILES else news_default_voice,
+        value=_init_dn_voice if _init_dn_voice in VOICE_PROFILES else ("female_bright" if "female_bright" in VOICE_PROFILES else news_default_voice),
         width=280,
         dense=True,
         options=[ft.dropdown.Option(k, lbl) for k, lbl in _VOICE_OPTIONS],
@@ -2697,24 +2708,40 @@ def build_shorts_studio_tab(
                     state["news_active_series_idx"] = 0
                     state["news_storyboard"] = sb
                     state["news_episode_outputs"] = {}
-                    n_ent = enqueue_shorts_draft(sb, source_type="dojo_news")
+                    n_ent = enqueue_shorts_draft(
+                        sb,
+                        source_type="dojo_news",
+                        extra_fields={"preferred_platforms": ["youtube"]},
+                    )
                     n_did = str(n_ent.get("draft_id") or "")
                     state["news_draft_ids"] = [n_did] if n_did else []
                     for cid_n in state["news_draft_ids"]:
                         state["seen_auto_popup_ids"].add(cid_n)
                     mark_draft_popup_shown(state["news_draft_ids"])
+                    dn_cfg = get_dojo_news_automation_settings()
+                    auto_dn_sched = []
+                    if dn_cfg.get("upload_mode") == "auto_schedule" and state.get("yt_connected") and n_did:
+                        auto_dn_sched = schedule_drafts_in_order(
+                            draft_ids=[n_did],
+                            platforms=["youtube"],
+                            youtube_privacy="public",
+                        )
                     news_overview_text.value = f"🦁 라이온 성장 뉴스 기획 완료 ({len(sb.scenes)}컷 · {'AI 다듬기' if dojo_news_use_ai_cb.value else '0원 오프라인'})"
                     _select_news_episode(0, skip_sync=True)
                     _render_draft_queue()
-                    news_status_text.value = "✅ 라이온 성장 뉴스 기획 완료! [🎬 이 편 뉴스 영상 만들기] 또는 도장 에디터에서 확인하세요."
+                    if auto_dn_sched:
+                        news_status_text.value = "✅ 라이온 성장 뉴스 기획 완료 & 도장 유튜브 자동 예약 등록!"
+                        _notify("🦁 라이온 성장 뉴스 도장 유튜브 자동 예약 완료!", ft.Colors.TEAL_700)
+                    else:
+                        news_status_text.value = "✅ 라이온 성장 뉴스 기획 완료! [🎬 이 편 성장 뉴스 만들기] 또는 도장 에디터에서 확인하세요."
+                        _notify("🦁 라이온 성장 뉴스 기획서 준비 완료!", ft.Colors.TEAL_700)
+                        if dn_cfg.get("auto_open_editor", True) and run_bg_tasks and n_did:
+                            launch_shorts_editor_window(
+                                draft_id=n_did,
+                                page=page,
+                                editor_mode="shorts",
+                            )
                     news_status_text.color = ft.Colors.GREEN_800
-                    _notify("🦁 라이온 성장 뉴스 기획서 준비 완료!", ft.Colors.TEAL_700)
-                    if run_bg_tasks and n_did:
-                        launch_shorts_editor_window(
-                            draft_id=n_did,
-                            page=page,
-                            editor_mode="shorts",
-                        )
                     return
 
                 sb = build_storyboard(
@@ -5980,11 +6007,163 @@ def build_shorts_studio_tab(
         controls=[dojo_news_anchor_cb, dojo_news_use_ai_cb],
     )
 
+    dojo_news_auto_sw = ft.Switch(
+        label="🌅 매일 아침 자동 생성 ON (끄면 내가 직접 생성만)",
+        value=bool(_init_dn_cfg.get("enabled", False)),
+    )
+    dojo_news_hour_dd = ft.Dropdown(
+        label="아침 자동 생성 시간",
+        width=155,
+        dense=True,
+        text_size=12,
+        value=str(int(_init_dn_cfg.get("hour", 8))),
+        options=[ft.dropdown.Option(str(h), f"매일 아침 {h:02d}시") for h in range(6, 13)],
+    )
+    dojo_news_upload_mode_dd = ft.Dropdown(
+        label="성장 뉴스 업로드 방식",
+        width=260,
+        dense=True,
+        text_size=12,
+        value=str(_init_dn_cfg.get("upload_mode") or "review"),
+        options=[
+            ft.dropdown.Option("review", "👁️ 확인 후 내가 직접 업로드 (추천)"),
+            ft.dropdown.Option("auto_schedule", "🤖 검수 없이 도장 유튜브 자동 예약"),
+        ],
+    )
+    dojo_news_autopopup_sw = ft.Switch(
+        label="🪟 아침 초안 생성 시 편집창 자동 열기",
+        value=bool(_init_dn_cfg.get("auto_open_editor", True)),
+    )
+
+    def _on_dojo_news_auto_cfg_change(_e=None) -> None:
+        saved = save_dojo_news_automation_settings(
+            enabled=bool(dojo_news_auto_sw.value),
+            hour=int(dojo_news_hour_dd.value or 8),
+            upload_mode=str(dojo_news_upload_mode_dd.value or "review"),
+            auto_open_editor=bool(dojo_news_autopopup_sw.value),
+            use_ai=bool(dojo_news_use_ai_cb.value),
+            use_anchor=bool(dojo_news_anchor_cb.value),
+        )
+        en_lbl = f"매일 아침 {saved['hour']:02d}시 자동 생성 ON" if saved["enabled"] else "직접 생성 모드"
+        up_lbl = "도장 유튜브 자동 예약" if saved["upload_mode"] == "auto_schedule" else "확인 후 직접 업로드"
+        _notify(f"🦁 성장 뉴스 설정 저장: {en_lbl} · {up_lbl}", ft.Colors.TEAL_700)
+
+    dojo_news_auto_sw.on_change = _on_dojo_news_auto_cfg_change
+    dojo_news_hour_dd.on_change = _on_dojo_news_auto_cfg_change
+    dojo_news_upload_mode_dd.on_change = _on_dojo_news_auto_cfg_change
+    dojo_news_autopopup_sw.on_change = _on_dojo_news_auto_cfg_change
+
+    def _on_run_dojo_news_auto_now(_e=None) -> None:
+        if _guard_busy():
+            return
+        news_progress_bar.visible = True
+        news_progress_bar.value = None
+        news_progress_bar.color = ft.Colors.TEAL_700
+        news_status_text.value = "🦁 오늘의 라이온 성장 뉴스 기사를 자동 수집·기획 중 (0원)..."
+        news_status_text.color = ft.Colors.TEAL_800
+        _set_busy(True, "오늘 성장 뉴스 자동 생성 중...")
+
+        def _bg_dn() -> None:
+            try:
+                res = build_daily_dojo_news_draft(force=True)
+                if not res.get("created"):
+                    reason = str(res.get("reason") or "새 안전한 기사를 찾지 못했습니다")
+                    news_status_text.value = f"⚠️ 성장 뉴스 자동 생성 건너뜀 ({reason}). 아래에서 키워드로 직접 검색해 보세요."
+                    news_status_text.color = ft.Colors.ORANGE_800
+                    _notify("새 안전한 성장 뉴스 기사가 없어 건너뛰었습니다.", ft.Colors.ORANGE_700)
+                    return
+                sb = res.get("storyboard")
+                did = str(res.get("draft_id") or "")
+                picked_items = list(res.get("items") or [])
+                first_title = str(picked_items[0].get("title") or "") if picked_items else ""
+                bucket_lbl = "양양 지역 소식" if res.get("bucket") == "local" else "전국 성장 정보"
+                if sb is not None:
+                    state["news_series_storyboards"] = [sb]
+                    state["news_active_series_idx"] = 0
+                    state["news_storyboard"] = sb
+                    state["news_episode_outputs"] = {}
+                state["news_draft_ids"] = [did] if did else []
+                if did:
+                    state["seen_auto_popup_ids"].add(did)
+                    mark_draft_popup_shown([did])
+                news_overview_text.value = f"🦁 자동 생성 완료 ({bucket_lbl} · {res.get('query') or ''})"
+                _select_news_episode(0, skip_sync=True)
+                _render_draft_queue()
+                if res.get("scheduled"):
+                    slot_s = str(res.get("scheduled_publish_at") or "")[5:16].replace("T", " ")
+                    news_status_text.value = f"✅ [{bucket_lbl}] '{first_title[:36]}' 자동 생성 & 도장 유튜브 예약({slot_s}) 완료!"
+                    _notify("🦁 성장 뉴스 자동 생성 & 자동 예약 완료!", ft.Colors.TEAL_700)
+                else:
+                    news_status_text.value = f"✅ [{bucket_lbl}] '{first_title[:36]}' 초안 생성 완료! 확인 후 업로드하거나 삭제하세요."
+                    _notify("🦁 오늘 성장 뉴스 초안 1편 준비 완료!", ft.Colors.TEAL_700)
+                    if bool(dojo_news_autopopup_sw.value) and run_bg_tasks and did:
+                        launch_shorts_editor_window(
+                            draft_id=did,
+                            page=page,
+                            editor_mode="shorts",
+                        )
+                news_status_text.color = ft.Colors.GREEN_800
+            except Exception as ex:
+                news_status_text.value = f"❌ 성장 뉴스 자동 생성 오류: {ex}"
+                news_status_text.color = ft.Colors.RED_700
+                _notify(f"성장 뉴스 자동 생성 오류: {ex}", ft.Colors.RED_700)
+            finally:
+                news_progress_bar.visible = False
+                _set_busy(False)
+
+        threading.Thread(target=_bg_dn, daemon=True).start()
+
+    btn_dojo_news_auto_now = ft.ElevatedButton(
+        text="🦁 오늘 성장 뉴스 지금 1편 자동 생성",
+        icon=ft.Icons.AUTO_AWESOME,
+        bgcolor=ft.Colors.TEAL_700,
+        color=ft.Colors.WHITE,
+        height=38,
+        on_click=_on_run_dojo_news_auto_now,
+    )
+    dojo_news_auto_card = _build_section_card(
+        "🌅 라이온 성장 뉴스 자동 생성 · 업로드 방식",
+        "매일 아침 7:3 비율(전국 아이 성장정보 70% + 양양 체육·학교 소식 30%)로 0원 초안을 알아서 만들어 둡니다.",
+        ft.Column(
+            spacing=8,
+            controls=[
+                ft.Row(
+                    spacing=10,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[dojo_news_auto_sw, dojo_news_hour_dd, dojo_news_upload_mode_dd],
+                ),
+                ft.Row(
+                    spacing=10,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[dojo_news_autopopup_sw, btn_dojo_news_auto_now],
+                ),
+            ],
+        ),
+    )
+    dojo_news_auto_card.visible = True
+    sports_fact_policy_box = ft.Column(
+        visible=False,
+        spacing=6,
+        controls=[
+            ft.Divider(height=6, color=ft.Colors.RED_100),
+            ft.Row(
+                spacing=10,
+                wrap=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[news_autosched_tab_sw, news_autopopup_tab_sw],
+            ),
+        ],
+    )
+
     def _apply_news_mode_visibility(_e=None) -> None:
         is_dojo_m = _is_dojo_news_mode()
         dojo_news_header_box.visible = is_dojo_m
+        dojo_news_auto_card.visible = is_dojo_m
         sports_fact_header_box.visible = not is_dojo_m
         sports_fact_queue_card.visible = not is_dojo_m
+        sports_fact_policy_box.visible = not is_dojo_m
         dojo_news_opts_row.visible = is_dojo_m
         anonymize_checkbox.visible = not is_dojo_m
         transcribe_audio_checkbox.visible = not is_dojo_m
@@ -6013,7 +6192,7 @@ def build_shorts_studio_tab(
             news_voice_dd.value = news_default_voice
         _safe_update()
 
-    news_mode_dd.on_change = _apply_news_mode_visibility
+    news_workspace_mode_dd.on_change = _apply_news_mode_visibility
     anonymize_checkbox.visible = False
     transcribe_audio_checkbox.visible = False
     btn_storyline_plan.visible = False
@@ -6038,7 +6217,7 @@ def build_shorts_studio_tab(
                     wrap=True,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
-                        news_mode_dd,
+                        news_workspace_mode_dd,
                         ft.OutlinedButton(
                             text="📂 완성 영상 폴더",
                             icon=ft.Icons.FOLDER_OPEN,
@@ -6049,6 +6228,7 @@ def build_shorts_studio_tab(
                 ),
             ),
             dojo_news_header_box,
+            dojo_news_auto_card,
             sports_fact_header_box,
             _build_section_card(
                 "📰 뉴스 · 자료 수집 & 기획",
@@ -6118,13 +6298,7 @@ def build_shorts_studio_tab(
                         ),
                         news_progress_bar,
                         news_status_text,
-                        ft.Divider(height=6, color=ft.Colors.RED_100),
-                        ft.Row(
-                            spacing=10,
-                            wrap=True,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                            controls=[news_autosched_tab_sw, news_autopopup_tab_sw],
-                        ),
+                        sports_fact_policy_box,
                     ],
                 ),
             ),
@@ -6586,6 +6760,18 @@ def build_shorts_studio_tab(
                                         if not state.get("news_unlocked"):
                                             continue
                                         tr_key = "news"
+                                    elif src_v == "dojo_news":
+                                        dn_cfg = get_dojo_news_automation_settings()
+                                        if dn_cfg.get("upload_mode") == "review" and dn_cfg.get("auto_open_editor", True):
+                                            mark_draft_popup_shown([did_v])
+                                            _notify("🪟 새 [라이온 성장 뉴스] 초안이 도착해 편집창을 엽니다!", ft.Colors.TEAL_700)
+                                            launch_shorts_editor_window(
+                                                draft_id=did_v,
+                                                page=pg,
+                                                editor_mode="shorts",
+                                            )
+                                            opened_one = True
+                                        continue
                                     elif src_v in ("blog", "band_daily"):
                                         tr_key = "shorts"
                                     else:

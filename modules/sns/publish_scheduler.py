@@ -509,7 +509,7 @@ def default_platforms_for_source_type(
     st = str(source_type or "").strip().lower()
     if st == "news":
         return []
-    if st in ("blog", ""):
+    if st in ("blog", "dojo_news", ""):
         desired = ["youtube"]
     else:
         desired = ["youtube", "instagram", "facebook"]
@@ -1335,6 +1335,12 @@ def ensure_sns_publish_daemon_started(poll_interval_sec: float = 60.0) -> bool:
                 from modules.sns.reel_drive_watcher import maybe_process_reel_drive_folder
 
                 maybe_process_reel_drive_folder()
+            except Exception:
+                pass
+            try:
+                from modules.sns.news_researcher import maybe_run_daily_dojo_news_draft
+
+                maybe_run_daily_dojo_news_draft()
             except Exception:
                 pass
             try:
