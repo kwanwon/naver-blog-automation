@@ -12595,6 +12595,176 @@ class TestShortsEngine(unittest.TestCase):
         for rc in rew_caps:
             self.assertIn("다시보기", rc)
 
+    def test_dojo_news_card_narration_sync_and_press_noise_safety(self) -> None:
+        import json
+        from unittest.mock import patch
+        from modules.sns.news_researcher import (
+            _is_card_aligned_with_narration,
+            _strip_press_noise,
+            plan_dojo_news_shorts,
+        )
+        from modules.sns.visual_cards import get_visual_card_spec_path
+
+        # 1) _strip_press_noise strips real outlets while preserving middle-dot titles & tight hyphens
+        self.assertEqual(_strip_press_noise("양양군체육회 줄넘기 교실 - 강원일보"), "양양군체육회 줄넘기 교실")
+        self.assertEqual(_strip_press_noise("서핑 프로그램 성과 - 굿모닝경제"), "서핑 프로그램 성과")
+        self.assertEqual(_strip_press_noise("키 성장 골든타임 on MSN"), "키 성장 골든타임")
+        self.assertEqual(_strip_press_noise("성장·체력 연결점"), "성장·체력 연결점")
+        self.assertEqual(_strip_press_noise("구체적 내용·배경"), "구체적 내용·배경")
+        self.assertEqual(_strip_press_noise("초등 13.9%·중등 14.9%"), "초등 13.9%·중등 14.9%")
+        self.assertEqual(_strip_press_noise("1년에 8-10cm"), "1년에 8-10cm")
+
+        base_article = {
+            "title": "키 성장 골든타임 잡아라...1년에 8~10cm",
+            "source": "부산파이낸셜뉴스",
+            "pub_date": "Thu, 24 Dec 2026 07:00:00 GMT",
+            "body": (
+                "사춘기 급성장기에는 1년에 8~10cm 자란다. 하지만 이 시기는 2~3년에 불과하다. "
+                "2025년 성장호르몬 주사 처방량이 226만 개를 넘었다. "
+                "교육부 조사에서 초등학생 운동 비율은 63.9%, 고등학생은 29.1%로 줄었다."
+            ),
+        }
+        missing_card_scenes = {
+            "title": "우리 아이 1년에 8cm 크는 골든타임",
+            "hook_text": "키 성장 골든타임",
+            "thumbnail_title": "키 성장 *골든타임*",
+            "scenes": [
+                {"caption": "사춘기 급성장기", "narration": "사춘기 급성장기에는 1년에 8~10cm 자라지만 2~3년에 불과해요."},
+                {"caption": "성장호르몬 처방 증가", "narration": "2025년 성장호르몬 주사 처방량이 226만 개를 넘어 빠르게 늘고 있어요."},
+                {"caption": "운동 비율 급감", "narration": "숨찬 운동 학생이 초등 63.9%에서 고등 29.1%로 크게 줄었어요."},
+                {"caption": "성장판 닫히는 시기", "narration": "중학교 2학년에 성장판이 닫히는 아이가 늘어 조기 확인이 필요해요."},
+                {"caption": "사춘기 전후 비교", "narration": "사춘기 전에는 연 5~6cm 크다가 급성장기 이후 연 1cm 안팎으로 줄어요."},
+                {"caption": "가정 실천 팁", "narration": "6개월마다 키를 기록하고, 뼈나이 검사와 충분한 수면을 챙겨주세요."},
+            ],
+        }
+
+        # 2) Case A: schema is passed & missing cards trigger one-shot repair call
+        calls_a = []
+
+        def _fake_gemini_repair_ok(parts, gemini_key, **kw):
+            calls_a.append(kw.get("response_schema"))
+            if len(calls_a) == 1:
+                return json.dumps(missing_card_scenes, ensure_ascii=False)
+            return json.dumps({
+                "cards": [
+                    {"scene_index": 1, "kind": "key_points", "kicker": "핵심 팩트", "title": "처방량 급증", "items": ["성장호르몬 주사 처방 증가", "2025년 226만 개 돌파"]},
+                    {"scene_index": 2, "kind": "key_points", "kicker": "운동 현황", "title": "학교급별 운동 감소", "items": ["초등학생 63.9% 운동", "고등학생 29.1%로 감소"]},
+                    {"scene_index": 3, "kind": "key_points", "kicker": "성장판 주의", "title": "성장판 닫히는 시기", "items": ["중학교 2학년 폐쇄 사례 증가", "조기 확인으로 시기 지키기"]},
+                    {"scene_index": 4, "kind": "key_points", "kicker": "속도 변화", "title": "시기별 키 성장", "items": ["사춘기 전 연 5~6cm", "급성장기 이후 연 1cm"]},
+                    {"scene_index": 5, "kind": "step_guide", "kicker": "실천 팁", "title": "가정 관리 3가지", "items": ["6개월마다 키 기록하기", "뼈나이 검사로 확인", "충분한 수면 챙기기"]},
+                ]
+            }, ensure_ascii=False)
+
+        with (
+            patch("modules.sns.news_researcher._resolve_api_keys", return_value=("fake_gem", "")),
+            patch("modules.sns.news_researcher._gemini_generate_content", side_effect=_fake_gemini_repair_ok),
+            patch("modules.sns.visual_cards.get_visual_cards_dir", return_value=self.tmp_dir),
+        ):
+            sb_a = plan_dojo_news_shorts(
+                memo="키 성장 골든타임",
+                article_meta=base_article,
+                use_ai=True,
+                use_anchor_opening=False,
+                bgm_path="none",
+            )
+        self.assertEqual(len(calls_a), 2)
+        self.assertIsNotNone(calls_a[0])
+        self.assertIn("card", calls_a[0]["properties"]["scenes"]["items"]["required"])
+        self.assertIsNotNone(calls_a[1])
+        self.assertIn("cards", calls_a[1]["required"])
+        for i in range(1, 6):
+            with open(get_visual_card_spec_path(sb_a.scenes[i].media_path), "r", encoding="utf-8") as sf:
+                sp = json.load(sf)
+            self.assertTrue(_is_card_aligned_with_narration(sp, sb_a.scenes[i].narration, sb_a.scenes[i].caption))
+            self.assertNotEqual(sp["title"], "주요 소식 요약")
+            self.assertNotIn("매일 10분 가벼운 스트레칭", sp["items"])
+
+        # 3) Case B: repair call fails -> deterministic fallback derives cards strictly from each cut's narration
+        calls_b = []
+
+        def _fake_gemini_repair_fail(parts, gemini_key, **kw):
+            calls_b.append(1)
+            if len(calls_b) == 1:
+                return json.dumps(missing_card_scenes, ensure_ascii=False)
+            raise RuntimeError("temporary repair failure")
+
+        with (
+            patch("modules.sns.news_researcher._resolve_api_keys", return_value=("fake_gem", "")),
+            patch("modules.sns.news_researcher._gemini_generate_content", side_effect=_fake_gemini_repair_fail),
+            patch("modules.sns.visual_cards.get_visual_cards_dir", return_value=self.tmp_dir),
+        ):
+            sb_b = plan_dojo_news_shorts(
+                memo="키 성장 골든타임",
+                article_meta=base_article,
+                use_ai=True,
+                use_anchor_opening=False,
+                bgm_path="none",
+            )
+        for i in range(1, 6):
+            with open(get_visual_card_spec_path(sb_b.scenes[i].media_path), "r", encoding="utf-8") as sf:
+                sp = json.load(sf)
+            self.assertTrue(_is_card_aligned_with_narration(sp, sb_b.scenes[i].narration, sb_b.scenes[i].caption))
+            self.assertNotEqual(sp["title"], "주요 소식 요약")
+            self.assertNotIn("매일 10분 가벼운 스트레칭", sp["items"])
+
+        # 4) Misaligned card returned by AI is caught and replaced so it matches narration
+        misaligned_payload = {
+            "title": "우리 아이 1년에 8cm 크는 골든타임",
+            "hook_text": "키 성장 골든타임",
+            "thumbnail_title": "키 성장 *골든타임*",
+            "scenes": [
+                {"caption": "사춘기 급성장기", "narration": "사춘기 급성장기에는 1년에 8~10cm 자라지만 2~3년에 불과해요."},
+                {
+                    "caption": "성장호르몬 처방 증가",
+                    "narration": "2025년 성장호르몬 주사 처방량이 226만 개를 넘어 빠르게 늘고 있어요.",
+                    "card": {"kind": "key_points", "kicker": "핵심 팩트", "title": "전혀 다른 내용", "items": ["양양 서핑 축제 개막", "해양 레저 안전 점검"]},
+                },
+                {
+                    "caption": "운동 비율 급감",
+                    "narration": "숨찬 운동 학생이 초등 63.9%에서 고등 29.1%로 크게 줄었어요.",
+                    "card": {"kind": "key_points", "kicker": "운동 실태", "title": "운동 비율 감소", "items": ["초등학생 63.9% 운동", "고등학생 29.1%로 하락"]},
+                },
+                {
+                    "caption": "성장판 닫히는 시기",
+                    "narration": "중학교 2학년에 성장판이 닫히는 아이가 늘어 조기 확인이 필요해요.",
+                    "card": {"kind": "key_points", "kicker": "성장판", "title": "성장판 조기 폐쇄", "items": ["중학교 2학년 폐쇄 증가", "조기 확인으로 시기 관리"]},
+                },
+                {
+                    "caption": "가정 실천 팁",
+                    "narration": "6개월마다 키를 기록하고, 뼈나이 검사와 충분한 수면을 챙겨주세요.",
+                    "card": {"kind": "step_guide", "kicker": "실천 팁", "title": "가정 관리 팁", "items": ["6개월마다 키 기록", "뼈나이 검사 및 수면"]},
+                },
+            ],
+        }
+        calls_c = []
+
+        def _fake_gemini_misaligned(parts, gemini_key, **kw):
+            calls_c.append(1)
+            if len(calls_c) == 1:
+                return json.dumps(misaligned_payload, ensure_ascii=False)
+            return json.dumps({
+                "cards": [
+                    {"scene_index": 1, "kind": "key_points", "kicker": "핵심 팩트", "title": "성장호르몬 처방 증가", "items": ["2025년 처방 226만 개", "주사 처방량 빠른 증가"]},
+                ]
+            }, ensure_ascii=False)
+
+        with (
+            patch("modules.sns.news_researcher._resolve_api_keys", return_value=("fake_gem", "")),
+            patch("modules.sns.news_researcher._gemini_generate_content", side_effect=_fake_gemini_misaligned),
+            patch("modules.sns.visual_cards.get_visual_cards_dir", return_value=self.tmp_dir),
+        ):
+            sb_c = plan_dojo_news_shorts(
+                memo="키 성장 골든타임",
+                article_meta=base_article,
+                use_ai=True,
+                use_anchor_opening=False,
+                bgm_path="none",
+            )
+        with open(get_visual_card_spec_path(sb_c.scenes[1].media_path), "r", encoding="utf-8") as sf:
+            sp1 = json.load(sf)
+        self.assertIn("226만 개", " ".join(sp1["items"]))
+        self.assertNotIn("서핑", sp1["title"] + " ".join(sp1["items"]))
+
 
 if __name__ == "__main__":
     unittest.main()

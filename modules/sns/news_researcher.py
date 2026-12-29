@@ -241,6 +241,7 @@ def _gemini_generate_content(
     temperature: float = 0.2,
     max_output_tokens: int = 8192,
     response_mime_type: Optional[str] = None,
+    response_schema: Optional[Dict[str, Any]] = None,
     timeout: int = 120,
     system_instruction: str = "",
     thinking_level: str = "low",
@@ -258,6 +259,7 @@ def _gemini_generate_content(
         max_output_tokens=max_output_tokens,
         thinking_level=thinking_level,
         response_mime_type=response_mime_type or "",
+        response_schema=response_schema,
         timeout=timeout,
     )
 
@@ -1613,7 +1615,13 @@ def _strip_press_noise(text: str) -> str:
     s = re.sub(r"^\([가-힣A-Za-z\s]{1,12}=[가-힣A-Za-z\s]{1,16}\)\s*[가-힣]{2,5}\s*기자\s*=\s*", "", s)
     s = re.sub(r"^[가-힣A-Za-z]{2,14}\s*기자\s*=\s*", "", s)
     s = re.sub(r"^\[[^\]]{1,18}\]\s*", "", s)
-    s = re.sub(r"\s*[-–—|·]\s*[가-힣A-Za-z0-9\s]{2,14}(?:신문|일보|경제|뉴스|타임즈|투데이|통신|방송|미디어|저널|매거진|헤럴드|닷컴|TV)?$", "", s)
+    s = re.sub(
+        r"\s+[-–—|]\s+[가-힣A-Za-z0-9\s]{1,18}"
+        r"(?:신문|일보|경제|뉴스|타임즈|투데이|통신|방송|미디어|저널|매거진|헤럴드|닷컴|데일리|포스트|프레스|이코노미|스포츠|TV|YTN|KBS|MBC|SBS|JTBC|MBN|MSN|연합뉴스|뉴시스|뉴스1|뉴스핌|이데일리|노컷뉴스|한겨레|경향|오마이뉴스|머니투데이|파이낸셜뉴스)\s*$",
+        "",
+        s,
+    )
+    s = re.sub(r"\s+on\s+MSN\s*$", "", s, flags=re.IGNORECASE)
     s = re.sub(r"\s+", " ", s).strip(" :-–—|·")
     return s
 
@@ -2165,6 +2173,165 @@ def _strip_stiff_dojo_news_greeting(text: str, fallback: str) -> str:
     return cleaned
 
 
+_DOJO_NEWS_RESPONSE_SCHEMA: Dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "title": {"type": "STRING"},
+        "hook_text": {"type": "STRING"},
+        "thumbnail_title": {"type": "STRING"},
+        "scenes": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "caption": {"type": "STRING"},
+                    "narration": {"type": "STRING"},
+                    "card": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "kind": {"type": "STRING", "enum": ["key_points", "step_guide"]},
+                            "kicker": {"type": "STRING"},
+                            "title": {"type": "STRING"},
+                            "items": {
+                                "type": "ARRAY",
+                                "items": {"type": "STRING"},
+                            },
+                        },
+                        "required": ["kind", "kicker", "title", "items"],
+                    },
+                },
+                "required": ["caption", "narration", "card"],
+            },
+        },
+    },
+    "required": ["title", "hook_text", "thumbnail_title", "scenes"],
+}
+
+_DOJO_NEWS_CARD_REPAIR_SCHEMA: Dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "cards": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "scene_index": {"type": "INTEGER"},
+                    "kind": {"type": "STRING", "enum": ["key_points", "step_guide"]},
+                    "kicker": {"type": "STRING"},
+                    "title": {"type": "STRING"},
+                    "items": {
+                        "type": "ARRAY",
+                        "items": {"type": "STRING"},
+                    },
+                },
+                "required": ["scene_index", "kind", "kicker", "title", "items"],
+            },
+        },
+    },
+    "required": ["cards"],
+}
+
+_DOJO_ALIGNMENT_STOPWORDS = frozenset({
+    "우리", "아이", "아이들", "부모", "학부모", "핵심", "내용", "정리", "요약",
+    "포인트", "실천", "습관", "건강", "성장", "운동", "도움", "중요", "필요",
+    "확인", "오늘", "매일", "통해", "대한", "위해", "있는", "하는", "되는",
+    "합니다", "해요", "있어요", "됩니다", "세요", "보세요",
+})
+
+
+def _extract_alignment_tokens(text: str) -> set[str]:
+    """Extract normalized numeric and Korean/alphanumeric content tokens for card-narration alignment checks."""
+    cleaned = _nfc(text or "").lower()
+    raw_tokens = re.findall(r"\d+(?:\.\d+)?|[가-힣a-z]{2,}", cleaned)
+    tokens: set[str] = set()
+    for tok in raw_tokens:
+        if tok in _DOJO_ALIGNMENT_STOPWORDS:
+            continue
+        if re.fullmatch(r"[가-힣]{3,}", tok):
+            stem = re.sub(r"(?:에서|으로|까지|부터|은|는|이|가|을|를|의|에|로|과|와|도|만)$", "", tok)
+            if len(stem) >= 2:
+                tok = stem
+        if tok in _DOJO_ALIGNMENT_STOPWORDS or len(tok) < 1:
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?", tok) or len(tok) >= 2:
+            tokens.add(tok)
+    return tokens
+
+
+def _is_card_aligned_with_narration(
+    card_spec: Dict[str, Any],
+    narration: str,
+    caption: str = "",
+) -> bool:
+    """Return True when a card has >= 2 items and shares meaningful facts/tokens with its scene narration."""
+    if not isinstance(card_spec, dict):
+        return False
+    items = [str(it or "").strip() for it in (card_spec.get("items") or []) if str(it or "").strip()]
+    if len(items) < 2:
+        return False
+    nar_tokens = _extract_alignment_tokens(f"{caption} {narration}")
+    if len(nar_tokens) <= 1:
+        return True
+    card_tokens = _extract_alignment_tokens(f"{card_spec.get('title') or ''} {' '.join(items)}")
+    if not card_tokens:
+        return False
+    if nar_tokens & card_tokens:
+        return True
+    for nt in nar_tokens:
+        if len(nt) < 2:
+            continue
+        for ct in card_tokens:
+            if len(ct) >= 2 and (nt in ct or ct in nt):
+                return True
+    return False
+
+
+def _derive_card_spec_from_narration(
+    narration: str,
+    caption: str,
+    default_kicker: str = "핵심 정리",
+    default_kind: str = "key_points",
+) -> Dict[str, Any]:
+    """Deterministically build a card spec strictly from one cut's own narration as a final safety net."""
+    clean_nar = re.sub(r"\s+", " ", _strip_press_noise(str(narration or ""))).strip(" .·,-")
+    parts: List[str] = []
+    for sent in re.split(r"(?<=[.!?])\s+", clean_nar):
+        sent = sent.strip(" .·,-")
+        if not sent:
+            continue
+        sub = [
+            p.strip(" .·,-")
+            for p in re.split(r"(?:\s+(?:그리고|하지만|또한|특히)\s+|,\s*)", sent)
+            if p.strip(" .·,-")
+        ]
+        parts.extend(sub if sub else [sent])
+    if len(parts) < 2 and clean_nar:
+        words = clean_nar.split()
+        if len(words) >= 4:
+            mid = len(words) // 2
+            parts = [" ".join(words[:mid]), " ".join(words[mid:])]
+        else:
+            clause_splits = [
+                p.strip(" .·,-")
+                for p in re.split(r"\s+(?:위해|통해|따르면|때문에|보다|다가|면서|으며|지만)\s+", clean_nar)
+                if len(p.strip(" .·,-")) >= 4
+            ]
+            if len(clause_splits) >= 2:
+                parts = clause_splits
+    items = [_summarize_short_phrase(p, max_chars=28) for p in parts if len(p) >= 4][:3]
+    if len(items) < 2 and clean_nar:
+        first = _summarize_short_phrase(clean_nar, max_chars=26)
+        second = _summarize_short_phrase(caption or default_kicker, max_chars=22)
+        items = [x for x in (first, second) if x]
+    raw_spec = {
+        "kind": default_kind if default_kind in ("key_points", "step_guide") else "key_points",
+        "kicker": default_kicker or "핵심 정리",
+        "title": _summarize_short_phrase(caption or default_kicker or "핵심 정리", max_chars=18),
+        "items": items,
+    }
+    return _normalize_dojo_card_spec(raw_spec, fallback_title=caption or default_kicker)
+
+
 def plan_dojo_news_shorts(
     memo: str,
     media_paths: Optional[Sequence[str]] = None,
@@ -2335,6 +2502,8 @@ def plan_dojo_news_shorts(
                     "1. 절대 한 줄짜리 뻔한 요약으로 때우지 말고, 기사 본문에 나온 구체적 수치·기관·대상·기간·프로그램 내용·배경·효과를 컷마다 서로 다른 정보로 풍부하게 풀어 쓰세요.\n"
                     "2. 기사에 없는 숫자·기관·사실은 절대 지어내지 마세요. 수치의 높음/낮음·평균 미달 표현을 정확하게 쓰세요.\n"
                     "3. 제목만 되풀이하거나 같은 문장을 컷마다 반복하지 마세요. 언론사명(예: - 굿모닝경제)을 제목·대본·카드에 넣지 마세요.\n"
+                    "3-1. 모든 컷(1~5)에는 반드시 `card` 객체를 빠짐없이 넣고, 해당 컷의 `card.title`·`card.items`는 오직 그 컷의 `narration`에서 말한 사실·수치·실천법만 1:1로 요약하세요. 다른 컷 내용이나 뻔한 문구를 카드에 넣지 마세요.\n"
+                    "3-2. 숫자는 한글 발음(예: 팔에서 십, 육십삼점구) 대신 아라비아 숫자(예: 8~10cm, 63.9%, 226만 개, 중학교 2학년)로 깔끔하게 표기하세요.\n"
                     f"4. {framing_rule}\n"
                     "5. 컷 0(사자 앵커 오프닝, ~3초): '안녕하세요, 라이온 성장 뉴스입니다', '~뉴스입니다', '~소식입니다', '전해드립니다' 같은 딱딱한 뉴스 인사는 절대 금지! "
                     "바로 학부모에게 말을 거는 따뜻하고 자연스러운 1문장 훅(24~38자)으로 시작하세요. 짧은 자막(8~15자).\n"
@@ -2369,6 +2538,7 @@ def plan_dojo_news_shorts(
                             temperature=0.3,
                             max_output_tokens=3072,
                             response_mime_type="application/json",
+                            response_schema=_DOJO_NEWS_RESPONSE_SCHEMA,
                             timeout=45,
                         )
                     except Exception as gem_err:
@@ -2379,6 +2549,7 @@ def plan_dojo_news_shorts(
                         model=get_ai_model("fast"),
                         messages=[{"role": "user", "content": prompt}],
                         temperature=0.3,
+                        response_format={"type": "json_object"},
                     )
                 parsed = json.loads(_strip_json_fences(raw_ai or "{}"))
                 ai_scenes = parsed.get("scenes") if isinstance(parsed, dict) else None
@@ -2393,6 +2564,7 @@ def plan_dojo_news_shorts(
                         thumb_title = raw_th[:24]
                     last_ai_idx = len(ai_scenes) - 1
                     final_scenes_draft: List[Dict[str, Any]] = []
+                    has_aligned_card: List[bool] = []
                     for i_s, ai_sc in enumerate(ai_scenes):
                         base_idx = i_s if i_s < len(scenes_draft) else len(scenes_draft) - 1
                         slot = dict(scenes_draft[base_idx])
@@ -2400,6 +2572,7 @@ def plan_dojo_news_shorts(
                             slot["card_spec"] = dict(slot["card_spec"])
                         if not isinstance(ai_sc, dict):
                             final_scenes_draft.append(slot)
+                            has_aligned_card.append(i_s == 0)
                             continue
                         cap_ai = _strip_press_noise(str(ai_sc.get("caption") or "")).strip()
                         nar_ai = _strip_press_noise(str(ai_sc.get("narration") or "")).strip()
@@ -2415,12 +2588,92 @@ def plan_dojo_news_shorts(
                                     nar_ai = f"{nar_ai}."
                             slot["narration"] = nar_ai[:150]
                         card_ai = ai_sc.get("card")
+                        aligned = False
                         if isinstance(card_ai, dict):
-                            slot["card_spec"] = _normalize_dojo_card_spec(
+                            norm_card = _normalize_dojo_card_spec(
                                 card_ai,
                                 fallback_title=slot["caption"],
                             )
+                            if i_s == 0 or _is_card_aligned_with_narration(
+                                norm_card, slot["narration"], slot["caption"]
+                            ):
+                                slot["card_spec"] = norm_card
+                                aligned = True
                         final_scenes_draft.append(slot)
+                        has_aligned_card.append(True if i_s == 0 else aligned)
+
+                    missing_idxs = [i for i in range(1, len(final_scenes_draft)) if not has_aligned_card[i]]
+                    if missing_idxs:
+                        repair_lines = [
+                            f"- scene_index={i} | caption={final_scenes_draft[i]['caption']} | narration={final_scenes_draft[i]['narration']}"
+                            for i in missing_idxs
+                        ]
+                        repair_prompt = (
+                            "아래 숏츠 장면 각각의 `narration` 내용과 정확히 1:1로 일치하는 인포그래픽 카드 JSON을 작성하세요.\n"
+                            "규칙: 각 카드의 `title`(14자 이내)과 `items`(2~3개, 각 10~26자)는 오직 해당 scene_index의 narration에 나온 사실·수치·실천법만 요약하세요. 다른 장면 내용이나 일반 문구는 금지합니다.\n"
+                            f"마지막 장면(scene_index={last_ai_idx})은 kind='step_guide', 나머지는 kind='key_points'로 작성하세요.\n\n"
+                            + "\n".join(repair_lines)
+                        )
+                        try:
+                            raw_repair = ""
+                            if gemini_key:
+                                try:
+                                    raw_repair = _gemini_generate_content(
+                                        parts=[{"text": repair_prompt}],
+                                        gemini_key=gemini_key,
+                                        model=get_gemini_model(),
+                                        temperature=0.2,
+                                        max_output_tokens=1536,
+                                        response_mime_type="application/json",
+                                        response_schema=_DOJO_NEWS_CARD_REPAIR_SCHEMA,
+                                        timeout=30,
+                                    )
+                                except Exception as rep_gem_err:
+                                    print(f"[Step 2] [NewsResearcher] 성장 뉴스 카드 보정(Gemini) 실패: {rep_gem_err}")
+                            if (not raw_repair) and openai_key:
+                                raw_repair = Config.call_openai_chat_rest(
+                                    api_key=openai_key,
+                                    model=get_ai_model("fast"),
+                                    messages=[{"role": "user", "content": repair_prompt}],
+                                    temperature=0.2,
+                                    response_format={"type": "json_object"},
+                                )
+                            rep_parsed = json.loads(_strip_json_fences(raw_repair or "{}"))
+                            rep_cards = rep_parsed.get("cards") if isinstance(rep_parsed, dict) else None
+                            if isinstance(rep_cards, list):
+                                missing_set = set(missing_idxs)
+                                for rc in rep_cards:
+                                    if not isinstance(rc, dict):
+                                        continue
+                                    try:
+                                        r_idx = int(rc.get("scene_index"))
+                                    except (TypeError, ValueError):
+                                        continue
+                                    if r_idx not in missing_set:
+                                        continue
+                                    r_slot = final_scenes_draft[r_idx]
+                                    norm_rc = _normalize_dojo_card_spec(
+                                        rc,
+                                        fallback_title=r_slot["caption"],
+                                    )
+                                    if _is_card_aligned_with_narration(
+                                        norm_rc, r_slot["narration"], r_slot["caption"]
+                                    ):
+                                        r_slot["card_spec"] = norm_rc
+                                        has_aligned_card[r_idx] = True
+                        except Exception as rep_err:
+                            print(f"[Step 2] [NewsResearcher] 성장 뉴스 카드 보정 건너뜀(대본 기반 자동 생성): {rep_err}")
+
+                    for i in range(1, len(final_scenes_draft)):
+                        if not has_aligned_card[i]:
+                            f_slot = final_scenes_draft[i]
+                            cur_kicker = str((f_slot.get("card_spec") or {}).get("kicker") or "핵심 정리")
+                            f_slot["card_spec"] = _derive_card_spec_from_narration(
+                                f_slot["narration"],
+                                f_slot["caption"],
+                                default_kicker=cur_kicker,
+                                default_kind="step_guide" if i == last_ai_idx else "key_points",
+                            )
                     scenes_draft = final_scenes_draft
             except Exception as ai_err:
                 print(f"[Step 2] [NewsResearcher] 라이온 성장 뉴스 AI 작성 건너뜀(오프라인 폴백): {ai_err}")
