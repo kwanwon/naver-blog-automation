@@ -12336,13 +12336,23 @@ class TestShortsEngine(unittest.TestCase):
                     {"caption": "초등 체력 점검", "narration": "안녕하세요, 라이온 성장 뉴스입니다. 초등학생 저체력 비율 소식 전해드립니다."},
                     {
                         "caption": "저체력 비율 17.56%",
-                        "narration": "교육부 체력평가 결과 충북 초등학생의 4, 5등급 저체력 비율이 17.56%로 집계됐습니다.",
+                        "narration": "교육부 체력평가 결과 충북 초등학생의 4, 5등급 저체력 비율이 17.56%로 집계됐습니다. 꾸준한 관리가 필요한 시점입니다.",
                         "card": {"kind": "key_points", "kicker": "핵심 팩트", "title": "학생 체력평가 결과", "items": ["초등 저체력 17.56%", "중학생 저체력 16.7%", "고등학생 저체력 21.1%"]},
                     },
                     {
                         "caption": "전국 평균도 역대 최고",
-                        "narration": "전국 학생 저체력 비율도 16.9%로 역대 최고치를 기록해 꾸준한 운동 습관이 중요해졌습니다.",
-                        "card": {"kind": "key_points", "kicker": "세부 내용", "title": "전국 체력 추이", "items": ["전국 평균 16.9% 기록", "초등 13.9%·중등 14.9%", "고등학생은 21.5% 해당"]},
+                        "narration": "전국 학생 저체력 비율도 16.9%로 역대 최고치를 기록했습니다. 특히 학년이 올라갈수록 체력 저하가 뚜렷해졌습니다.",
+                        "card": {"kind": "key_points", "kicker": "구체적 내용", "title": "전국 체력 추이", "items": ["전국 평균 16.9% 기록", "초등 13.9%·중등 14.9%", "고등학생은 21.5% 해당"]},
+                    },
+                    {
+                        "caption": "체력 저하 원인 분석",
+                        "narration": "야외 신체 활동 시간이 줄고 스마트폰·학습 앉기 시간이 늘어나면서 기초 체력과 근지구력이 함께 낮아진 것으로 나타났습니다.",
+                        "card": {"kind": "key_points", "kicker": "변화·배경", "title": "체력 저하 주요 원인", "items": ["야외 활동 시간 감소", "좌식 생활·스마트폰 증가", "기초 근지구력 약화"]},
+                    },
+                    {
+                        "caption": "성장기 체력 관리 의미",
+                        "narration": "초등 시기의 기초 체력은 키 성장뿐 아니라 바른 자세와 집중력, 자신감까지 함께 지켜주는 중요한 바탕이 됩니다.",
+                        "card": {"kind": "key_points", "kicker": "우리 아이 포인트", "title": "어릴 때 운동 효과", "items": ["키 성장·바른 자세 도움", "수업 집중력과 자신감 상승"]},
                     },
                     {
                         "caption": "매일 10분 운동 실천",
@@ -12370,16 +12380,20 @@ class TestShortsEngine(unittest.TestCase):
         self.assertIn("text", captured["parts"][0])
         self.assertIn("gemini", str(captured.get("model") or "").lower())
         self.assertEqual(captured.get("mime"), "application/json")
-        self.assertEqual(len(sb.scenes), 4)
+        self.assertEqual(len(sb.scenes), 6)
+        self.assertEqual(sb.render.target_duration_sec, 40.0)
+        self.assertGreaterEqual(sb.render.max_total_duration, 50.0)
+        est_total_dur = sum(float(sc.duration or 0.0) for sc in sb.scenes) + (3.0 if sb.render.append_subscribe_cta else 0.0)
+        self.assertGreaterEqual(est_total_dur, 34.0)
         self.assertNotIn("안녕하세요", sb.scenes[0].narration)
         self.assertNotIn("라이온 성장 뉴스입니다", sb.scenes[0].narration)
         self.assertIn("초등학생 저체력 비율", sb.scenes[0].narration)
         self.assertFalse(sb.render.show_top_ticker)
         self.assertEqual(sb.scenes[1].caption_mode, "auto")
-        self.assertNotIn("구독", sb.scenes[3].narration)
-        self.assertNotIn("좋아요", sb.scenes[3].narration)
-        self.assertNotIn("?", sb.scenes[3].narration)
-        for s_i in (1, 2, 3):
+        self.assertNotIn("구독", sb.scenes[5].narration)
+        self.assertNotIn("좋아요", sb.scenes[5].narration)
+        self.assertNotIn("?", sb.scenes[5].narration)
+        for s_i in (1, 2, 3, 4, 5):
             spec_p = get_visual_card_spec_path(sb.scenes[s_i].media_path)
             self.assertTrue(os.path.isfile(spec_p))
             with open(spec_p, "r", encoding="utf-8") as sf:
@@ -12388,9 +12402,15 @@ class TestShortsEngine(unittest.TestCase):
             self.assertGreaterEqual(len(sp["items"]), 2)
             self.assertNotIn(sp["title"], sp["items"])
 
-        # 6) Yangyang schools preset uses OR syntax and recency sorting drops stale articles
+        # 6) Yangyang schools preset uses OR syntax, recency sorting drops stale articles, direct press beats MSN
         from datetime import datetime, timezone
-        from modules.sns.news_researcher import DOJO_NEWS_PRESET_QUERIES, _sort_and_filter_recent_news
+        from unittest.mock import MagicMock
+        from modules.sns.news_researcher import (
+            DOJO_NEWS_PRESET_QUERIES,
+            _prioritize_fetchable_news_sources,
+            _sort_and_filter_recent_news,
+            fetch_article_body_text,
+        )
         self.assertIn("양양초 OR 조산초 OR 양양중 OR 양양고", DOJO_NEWS_PRESET_QUERIES)
         fixed_now = datetime(2026, 12, 28, tzinfo=timezone.utc)
         mixed_items = [
@@ -12410,6 +12430,30 @@ class TestShortsEngine(unittest.TestCase):
         ]
         fallback_stale = _sort_and_filter_recent_news(all_stale, max_items=2, now=fixed_now)
         self.assertEqual([x["title"] for x in fallback_stale], ["2020년 기사", "2015년 기사"])
+
+        prio = _prioritize_fetchable_news_sources([
+            {"title": "A", "source": "스포츠조선 on MSN", "link": "https://www.msn.com/ko-kr/news/other/a"},
+            {"title": "B", "source": "강원일보", "link": "https://kwnews.co.kr/article/1"},
+            {"title": "C", "source": "강원도민일보", "link": "https://www.kado.net/news/1"},
+        ])
+        self.assertEqual([x["source"] for x in prio], ["강원일보", "강원도민일보", "스포츠조선 on MSN"])
+
+        # Single short <p> inside #articleContent still extracts full multi-line body text
+        fake_html = (
+            '<html><body><div id="articleContent">'
+            '<p>양양군체육회와 양양군서핑협회가 올해 진행한 특화 프로그램 공동 평가를 마쳤습니다.</p>'
+            '이번 사업은 지역 주민과 유소년이 안전하게 해양 스포츠를 체험할 수 있도록 전문 강사진과 장비를 연계해 운영됐습니다.\n'
+            '상반기와 하반기 총 12차례에 걸쳐 초등학생과 학부모를 포함한 320여 명이 참여해 높은 만족도를 기록했습니다.\n'
+            '양양군체육회는 내년에도 지역 학교와 협력해 생활체육 참여 기회를 넓히고 안전 교육을 강화할 계획입니다.\n'
+            '특히 계절별 실내외 체육 프로그램을 균형 있게 배치해 아이들의 기초 체력과 협동심 성장을 지원할 예정입니다.'
+            '</div></body></html>'
+        )
+        fake_resp = MagicMock(ok=True, text=fake_html, apparent_encoding="utf-8")
+        with patch("requests.get", return_value=fake_resp):
+            extracted_long = fetch_article_body_text("https://www.seoul.co.kr/news/life/2026/11/23/test", _allow_fallback_search=False)
+        self.assertGreater(len(extracted_long), 260)
+        self.assertIn("320여 명이 참여해", extracted_long)
+        self.assertIn("안전 교육을 강화할 계획", extracted_long)
 
         # Offline fallback opening must also avoid stiff newsroom greeting
         sb_off = plan_dojo_news_shorts(

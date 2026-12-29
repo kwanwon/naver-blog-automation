@@ -1193,6 +1193,7 @@ def build_shorts_studio_tab(
         state["news_media_paths"] = []
         state["case_folder_path"] = ""
         state["news_storyboard"] = None
+        state["selected_dojo_article"] = None
         state["news_series_storyboards"] = []
         state["news_draft_ids"] = []
         state["news_active_series_idx"] = 0
@@ -1814,15 +1815,19 @@ def build_shorts_studio_tab(
                 _safe_update()
 
                 def _bg_apply() -> None:
-                    body_txt = fetch_article_body_text(chosen.get("link") or "")
+                    body_txt = fetch_article_body_text(
+                        chosen.get("link") or "",
+                        title_hint=chosen.get("title") or "",
+                    )
+                    state["selected_dojo_article"] = {**chosen, "body": body_txt}
                     content_txt = (body_txt or chosen.get("summary") or "").strip()
                     news_memo_field.value = f"[{chosen.get('source') or '뉴스 보도'}] {chosen.get('title') or ''}\n{content_txt}"[:2400]
                     _close_dialog(dlg)
                     _safe_update()
-                    if body_txt:
-                        _notify(f"기사 본문까지 반영했습니다! ({len(body_txt)}자)", ft.Colors.TEAL_700)
+                    if len(body_txt) >= 200:
+                        _notify(f"기사 본문까지 반영했습니다! ({len(body_txt)}자 · 40초 알찬 기획 가능)", ft.Colors.TEAL_700)
                     else:
-                        _notify("기사 요약을 메모에 반영했습니다!", ft.Colors.TEAL_700)
+                        _notify("⚠️ 이 링크는 짧은 요약만 추출됐습니다. 다른 언론사 기사를 고르면 더 알차집니다.", ft.Colors.ORANGE_700)
 
                 threading.Thread(target=_bg_apply, daemon=True).start()
                 return
@@ -2712,16 +2717,24 @@ def build_shorts_studio_tab(
         def _worker() -> None:
             try:
                 if is_dojo_m:
+                    sel_art = state.get("selected_dojo_article") if isinstance(state.get("selected_dojo_article"), dict) else None
+                    sel_title_key = str((sel_art or {}).get("title") or "").strip()[:12]
+                    matched_meta = sel_art if (sel_art and sel_title_key and sel_title_key in memo_val) else None
+                    is_local_flag = ("양양" in memo_val) or ("양양" in (news_series_field.value or ""))
                     sb = plan_dojo_news_shorts(
                         memo=memo_val,
                         media_paths=paths,
-                        series_name=(news_series_field.value or "").strip() or "라이온 성장 뉴스",
+                        series_name=(news_series_field.value or "").strip() or ("양양 라이온 소식" if is_local_flag else "라이온 성장 뉴스"),
                         voice_style=str(news_voice_dd.value or "female_bright"),
                         speech_rate=float(news_speech_rate_dd.value or DEFAULT_SPEECH_RATE),
                         bgm_path=str(news_bgm_dd.value or "auto"),
                         use_ai=bool(dojo_news_use_ai_cb.value),
                         use_anchor_opening=bool(dojo_news_anchor_cb.value),
+                        target_duration_sec=40.0,
+                        article_meta=matched_meta,
+                        is_local_topic=is_local_flag,
                     )
+                    est_sec = int(round(sum(float(s.duration or 0.0) for s in sb.scenes) + (3.0 if sb.render.append_subscribe_cta else 0.0)))
                     state["news_series_storyboards"] = [sb]
                     state["news_active_series_idx"] = 0
                     state["news_storyboard"] = sb
@@ -2744,7 +2757,7 @@ def build_shorts_studio_tab(
                             platforms=["youtube"],
                             youtube_privacy="public",
                         )
-                    news_overview_text.value = f"🦁 라이온 성장 뉴스 기획 완료 ({len(sb.scenes)}컷 · {'AI 다듬기' if dojo_news_use_ai_cb.value else '0원 오프라인'})"
+                    news_overview_text.value = f"🦁 라이온 성장 뉴스 기획 완료 ({len(sb.scenes)}컷 · 약 {est_sec}초 · {'AI 다듬기' if dojo_news_use_ai_cb.value else '0원 오프라인'})"
                     _select_news_episode(0, skip_sync=True)
                     _render_draft_queue()
                     if auto_dn_sched:
@@ -6104,7 +6117,16 @@ def build_shorts_studio_tab(
                 if did:
                     state["seen_auto_popup_ids"].add(did)
                     mark_draft_popup_shown([did])
-                news_overview_text.value = f"🦁 자동 생성 완료 ({bucket_lbl} · {res.get('query') or ''})"
+                est_sec = (
+                    int(round(sum(float(s.duration or 0.0) for s in sb.scenes) + (3.0 if sb.render.append_subscribe_cta else 0.0)))
+                    if sb is not None
+                    else 0
+                )
+                news_overview_text.value = (
+                    f"🦁 자동 생성 완료 ({bucket_lbl} · {res.get('query') or ''} · {len(sb.scenes)}컷 · 약 {est_sec}초)"
+                    if sb is not None
+                    else f"🦁 자동 생성 완료 ({bucket_lbl} · {res.get('query') or ''})"
+                )
                 _select_news_episode(0, skip_sync=True)
                 _render_draft_queue()
                 if res.get("scheduled"):
