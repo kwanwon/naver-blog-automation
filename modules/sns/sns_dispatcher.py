@@ -251,6 +251,7 @@ def publish_video_to_platforms(
     diversify_tags: bool = True,
     source_type: str = "",
     thumb_offset_ms: int = 0,
+    first_comment: str = "",
 ) -> Dict[str, Any]:
     """Publish a 9:16 MP4 video across selected SNS platforms with per-platform error isolation."""
     if not video_path or not os.path.isfile(video_path):
@@ -305,15 +306,19 @@ def publish_video_to_platforms(
         _emit_progress(idx - 1, total_cnt, f"🚀 [{idx}/{total_cnt}] {lbl} 업로드 중... (파일 전송·처리 대기)")
         try:
             if plat == "youtube":
-                res = upload_youtube_short(
-                    video_path=video_path,
-                    title=title,
-                    description=caption_full,
-                    tags=clean_tags,
-                    privacy_status=youtube_privacy,
-                    thumbnail_path=thumbnail_path,
-                    config_path=config_path,
-                )
+                yt_kwargs: Dict[str, Any] = {
+                    "video_path": video_path,
+                    "title": title,
+                    "description": caption_full,
+                    "tags": clean_tags,
+                    "privacy_status": youtube_privacy,
+                    "thumbnail_path": thumbnail_path,
+                    "config_path": config_path,
+                }
+                fc_clean = str(first_comment or "").strip()
+                if fc_clean and not is_news_publish:
+                    yt_kwargs["first_comment"] = fc_clean
+                res = upload_youtube_short(**yt_kwargs)
             elif plat == "youtube_news":
                 res = upload_youtube_short(
                     video_path=video_path,
@@ -452,17 +457,21 @@ def publish_portal_media_to_sns(
     thumb_cand = f"{os.path.splitext(rendered_path)[0]}_thumb.jpg"
     thumb_jpg = thumb_cand if os.path.isfile(thumb_cand) else ""
 
-    pub_res = publish_video_to_platforms(
-        video_path=rendered_path,
-        platforms=platforms,
-        title=sb.title or sb.hook_text or "라이온 합기도 숏츠 #Shorts",
-        description=sb.description,
-        hashtags=sb.hashtags,
-        thumbnail_path=thumb_jpg,
-        youtube_privacy=youtube_privacy,
-        config_path=config_path,
-        thumb_offset_ms=int(getattr(sb, "thumbnail_offset_ms", 0) or 0),
-    )
+    pub_portal_kwargs: Dict[str, Any] = {
+        "video_path": rendered_path,
+        "platforms": platforms,
+        "title": sb.title or sb.hook_text or "라이온 합기도 숏츠 #Shorts",
+        "description": sb.description,
+        "hashtags": sb.hashtags,
+        "thumbnail_path": thumb_jpg,
+        "youtube_privacy": youtube_privacy,
+        "config_path": config_path,
+        "thumb_offset_ms": int(getattr(sb, "thumbnail_offset_ms", 0) or 0),
+    }
+    fc_portal = str(getattr(sb, "first_comment", "") or "").strip()
+    if fc_portal and str(getattr(sb, "theme", "") or "").strip().lower() != "news":
+        pub_portal_kwargs["first_comment"] = fc_portal
+    pub_res = publish_video_to_platforms(**pub_portal_kwargs)
     return (
         list(pub_res["succeeded"]),
         list(pub_res["failed"]),

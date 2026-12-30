@@ -186,6 +186,7 @@ def upload_youtube_short(
     config_path: Optional[str] = None,
     service: Any = None,
     account: str = "dojang",
+    first_comment: str = "",
 ) -> Dict[str, Any]:
     """Upload a 9:16 MP4 video as a YouTube Short with optional custom thumbnail."""
     if not video_path or not os.path.isfile(video_path):
@@ -253,14 +254,27 @@ def upload_youtube_short(
                     except Exception:
                         pass
 
+    fc_txt = str(first_comment or "").strip()
+    fc_posted: Optional[bool] = None
+    if fc_txt and str(account or "dojang").strip().lower() != "news":
+        try:
+            post_youtube_top_comment(video_id, fc_txt, service=yt, account=account)
+            fc_posted = True
+        except Exception as cmt_ex:
+            fc_posted = False
+            print(f"[Step 2] [YouTubeAPI] 첫 댓글 등록 건너뜀: {cmt_ex}")
+
     short_url = f"https://www.youtube.com/shorts/{video_id}"
     print(f"[Step 3] [YouTubeAPI] 유튜브 숏츠 업로드 완료 -> {short_url} (상태: 성공)")
-    return {
+    out_res: Dict[str, Any] = {
         "platform": "youtube",
         "video_id": video_id,
         "url": short_url,
         "privacy_status": norm_privacy,
     }
+    if fc_posted is not None:
+        out_res["first_comment_posted"] = fc_posted
+    return out_res
 
 
 def fetch_youtube_comments(
@@ -351,6 +365,43 @@ def fetch_youtube_comments(
 
     print(f"[Step 2] [YouTubeAPI] 댓글 {len(results)}건 조회 완료 (상태: 성공)")
     return results
+
+
+def post_youtube_top_comment(
+    video_id: str,
+    comment_text: str,
+    config_path: Optional[str] = None,
+    service: Any = None,
+    account: str = "dojang",
+) -> Dict[str, Any]:
+    """Post a top-level comment on a YouTube video (used for engagement Q&A hooks on dojo Shorts)."""
+    vid = str(video_id or "").strip()
+    txt = str(comment_text or "").strip()
+    if not vid or not txt:
+        raise ValueError("영상 ID와 댓글 내용이 필요합니다.")
+    if str(account or "dojang").strip().lower() == "news":
+        raise ValueError("뉴스 채널에는 자동 첫 댓글을 등록하지 않습니다.")
+    yt = service if service is not None else _build_youtube_service(config_path=config_path, account=account)
+    print(f"[Step 1] [YouTubeAPI] 첫 댓글 등록 시도 ({vid}) (상태: 시도)")
+    resp = (
+        yt.commentThreads()
+        .insert(
+            part="snippet",
+            body={
+                "snippet": {
+                    "videoId": vid,
+                    "topLevelComment": {
+                        "snippet": {
+                            "textOriginal": txt,
+                        }
+                    },
+                }
+            },
+        )
+        .execute()
+    )
+    print(f"[Step 2] [YouTubeAPI] 첫 댓글 등록 완료 ({vid}) (상태: 성공)")
+    return {"platform": "youtube", "comment_id": str((resp or {}).get("id") or ""), "ok": True}
 
 
 def reply_youtube_comment(

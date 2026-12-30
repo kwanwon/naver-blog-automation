@@ -441,6 +441,7 @@ class ShortsStoryboard:
     source_note: str = ""
     title: str = ""
     description: str = ""
+    first_comment: str = ""
     hashtags: List[str] = field(default_factory=list)
     mood: str = "energetic"
     bgm_path: str = ""
@@ -468,6 +469,7 @@ class ShortsStoryboard:
         self.source_note = _safe_str(self.source_note).strip()
         self.title = _safe_str(self.title).strip()
         self.description = _safe_str(self.description).strip()
+        self.first_comment = _safe_str(self.first_comment).strip()
         self.hashtags = [str(tag).strip().lstrip("#") for tag in (self.hashtags or []) if str(tag).strip()]
         self.mood = self.mood if self.mood in VALID_MOODS else "energetic"
         self.bgm_path = _safe_str(self.bgm_path).strip()
@@ -498,6 +500,7 @@ class ShortsStoryboard:
             "source_note": self.source_note,
             "title": self.title,
             "description": self.description,
+            "first_comment": self.first_comment,
             "hashtags": list(self.hashtags),
             "mood": self.mood,
             "bgm_path": self.bgm_path,
@@ -539,6 +542,7 @@ class ShortsStoryboard:
             source_note=_safe_str(data.get("source_note"), ""),
             title=_safe_str(data.get("title"), ""),
             description=_safe_str(data.get("description"), ""),
+            first_comment=_safe_str(data.get("first_comment"), ""),
             hashtags=tags_list,
             mood=_safe_str(data.get("mood"), "energetic"),
             bgm_path=_safe_str(data.get("bgm_path"), ""),

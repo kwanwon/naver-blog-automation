@@ -1435,6 +1435,9 @@ def approve_and_publish_draft(
         t_off_ms = int(getattr(sb, "thumbnail_offset_ms", 0) or 0)
         if t_off_ms > 0:
             pub_kwargs["thumb_offset_ms"] = t_off_ms
+        fc_txt = str(getattr(sb, "first_comment", "") or "").strip()
+        if fc_txt and str(target.get("source_type") or "").strip().lower() != "news":
+            pub_kwargs["first_comment"] = fc_txt
         if on_progress is not None:
             pub_kwargs["on_progress"] = on_progress
         if history_path:

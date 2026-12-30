@@ -13490,6 +13490,174 @@ class TestShortsEngine(unittest.TestCase):
         self.assertNotIn("+2점", fo_cap)
         self.assertNotIn("적중", fo_cap)
 
+    def test_viral_sparring_title_hapkido_insider_qa_and_auto_first_comment(self):
+        """Verify click-worthy sparring titles, authentic Hapkido rule/timing Q&A, and dojo-only auto first comment."""
+        from unittest.mock import MagicMock, patch
+        from modules.sns.models import SceneItem, ShortsStoryboard
+        from modules.sns.reel_editor import (
+            _compose_viral_sparring_title,
+            _pick_sparring_engagement_question,
+            build_field_reel_storyboard,
+        )
+        from modules.sns.sns_dispatcher import publish_video_to_platforms
+        from modules.sns.storage_cleanup import extract_athlete_name_for_archive
+        from modules.sns.youtube_uploader import upload_youtube_short
+
+        # 1) ShortsStoryboard.first_comment round-trip
+        sb_rt = ShortsStoryboard.from_dict(
+            ShortsStoryboard(
+                mode="auto",
+                theme="reel",
+                title="머리 위로 찍힌 한 방, 합기도 상단 들어찍기 (홍 이서율)",
+                first_comment="합기도 대련에서 한 번의 공격으로 3점이 나오는 순간, 언제일까요?",
+                scenes=[SceneItem(media_path="a.mp4", media_type="video", duration=2.0)],
+            ).to_dict()
+        )
+        self.assertIn("3점", sb_rt.first_comment)
+
+        # 2) Viral title keeps athlete name extractable & avoids raw filename title
+        t_viral = _compose_viral_sparring_title(
+            ai_title="홍(이서율) 하이라이트",
+            title_override="홍(이서율) 하이라이트",
+            hook_text="날카로운 발끝",
+            best_tech="head_kick",
+            is_axe=True,
+        )
+        self.assertIn("상단 들어찍기", t_viral)
+        self.assertIn("(홍 이서율)", t_viral)
+        self.assertEqual(extract_athlete_name_for_archive(title=t_viral, source_type="drive_reel"), "이서율")
+
+        # 3) Engagement Q&A rejects childish '이 발차기 몇 점일까요?' / MMA / ad words and returns real Hapkido Q&A
+        q_bad = _pick_sparring_engagement_question(
+            candidate="이 발차기 몇 점일까요? 구독 좋아요!",
+            best_tech="head_kick",
+            is_axe=True,
+        )
+        self.assertNotIn("몇 점일까요", q_bad)
+        self.assertNotIn("구독", q_bad)
+        self.assertTrue(("?" in q_bad) or ("까요" in q_bad) or ("나요" in q_bad))
+
+        q_good = _pick_sparring_engagement_question(
+            candidate="합기도 대련에서 카운터 충격 +1점으로 3점이 인정되는 조건, 실전에서 경험해 보셨나요?",
+            best_tech="head_kick",
+            is_axe=True,
+        )
+        self.assertIn("카운터 충격 +1점", q_good)
+
+        # 4) upload_youtube_short posts first_comment on dojo account (non-fatal on error) & skips news account
+        vid_p = os.path.join(self.tmp_dir, "yt_fc_test.mp4")
+        with open(vid_p, "wb") as f:
+            f.write(b"\x00\x00\x00\x18ftypmp42")
+
+        mock_yt = MagicMock()
+        mock_req = MagicMock()
+        mock_req.next_chunk.return_value = (None, {"id": "VID_FC_1"})
+        mock_yt.videos.return_value.insert.return_value = mock_req
+        mock_yt.commentThreads.return_value.insert.return_value.execute.return_value = {"id": "CMT_1"}
+
+        with patch("googleapiclient.http.MediaFileUpload", return_value=MagicMock(stream=lambda: None)):
+            res_ok = upload_youtube_short(
+                video_path=vid_p,
+                title=t_viral,
+                description="설명",
+                service=mock_yt,
+                account="dojang",
+                first_comment=q_good,
+            )
+        self.assertIs(res_ok.get("first_comment_posted"), True)
+        mock_yt.commentThreads.return_value.insert.assert_called_once()
+
+        # Comment failure MUST NOT fail upload
+        mock_yt_err = MagicMock()
+        mock_req_err = MagicMock()
+        mock_req_err.next_chunk.return_value = (None, {"id": "VID_FC_2"})
+        mock_yt_err.videos.return_value.insert.return_value = mock_req_err
+        mock_yt_err.commentThreads.return_value.insert.return_value.execute.side_effect = RuntimeError("comments disabled")
+        with patch("googleapiclient.http.MediaFileUpload", return_value=MagicMock(stream=lambda: None)):
+            res_soft = upload_youtube_short(
+                video_path=vid_p,
+                title=t_viral,
+                description="설명",
+                service=mock_yt_err,
+                account="dojang",
+                first_comment=q_good,
+            )
+        self.assertEqual(res_soft["video_id"], "VID_FC_2")
+        self.assertIs(res_soft.get("first_comment_posted"), False)
+
+        # News account MUST NEVER post auto first_comment
+        mock_yt_news = MagicMock()
+        mock_req_news = MagicMock()
+        mock_req_news.next_chunk.return_value = (None, {"id": "VID_NEWS_1"})
+        mock_yt_news.videos.return_value.insert.return_value = mock_req_news
+        with patch("googleapiclient.http.MediaFileUpload", return_value=MagicMock(stream=lambda: None)):
+            res_news = upload_youtube_short(
+                video_path=vid_p,
+                title="뉴스 제목",
+                description="뉴스 설명",
+                service=mock_yt_news,
+                account="news",
+                first_comment=q_good,
+            )
+        self.assertNotIn("first_comment_posted", res_news)
+        mock_yt_news.commentThreads.return_value.insert.assert_not_called()
+
+        # Dispatcher passes first_comment for dojo youtube & skips for news
+        with patch("modules.sns.sns_dispatcher.upload_youtube_short", return_value={"platform": "youtube", "url": "u"}) as m_up:
+            publish_video_to_platforms(
+                video_path=vid_p,
+                platforms=["youtube"],
+                title=t_viral,
+                description="설명",
+                first_comment=q_good,
+                record_history=False,
+                diversify_tags=False,
+            )
+            self.assertEqual(m_up.call_args.kwargs.get("first_comment"), q_good)
+        with patch("modules.sns.sns_dispatcher.upload_youtube_short", return_value={"platform": "youtube_news", "url": "u"}) as m_up_n:
+            publish_video_to_platforms(
+                video_path=vid_p,
+                platforms=["youtube_news"],
+                title="뉴스",
+                description="설명",
+                first_comment=q_good,
+                source_type="news",
+                record_history=False,
+                diversify_tags=False,
+            )
+            self.assertNotIn("first_comment", m_up_n.call_args.kwargs)
+
+        # 5) build_field_reel_storyboard attaches viral title + description Q&A + first_comment when AI sparring runs
+        axe_cut = [{
+            "media_path": vid_p, "media_type": "video",
+            "start_sec": 147.2, "end_sec": 150.2, "duration": 3.0,
+            "score": 1.0, "impact_score": 10, "video_duration": 166.0,
+            "points": 2, "sb_confirmed_hero_pts": 2, "max_single_strike_pts": 2,
+            "primary_strike_type": "head_kick", "action_tag": "head_kick",
+            "impact_sec": 148.92, "needs_replay": True, "is_climax": True, "is_ceremony": False,
+            "caption_hint_ko": "홍 이서율 상단 들어찍기!", "caption_verified": True, "scorer": "red",
+        }]
+        with (
+            patch("modules.sns.reel_editor.direct_reel_video_with_gemini", return_value={"event_category": "sparring_competition", "preset": "action_match", "highlights": axe_cut, "scene_summary": "홍 이서율", "finish_time": None}),
+            patch("modules.sns.reel_editor._refine_and_verify_match_highlights", return_value=axe_cut),
+            patch("modules.sns.reel_editor.probe_media", return_value={"duration": 166.0, "is_portrait": False, "width": 1280, "height": 720, "has_audio": False}),
+            patch("modules.sns.reel_editor._analyze_reel_copy_with_vision", return_value={"preset": "action_match", "hook_text": "빈틈 0.2초의 승부", "thumbnail_title": "발이 *머리 위로*... 들어갈까?!", "thumbnail_subtitle": "끝까지 확인!", "scene_captions": ["들어찍기 적중!"], "ending_text": "완승", "title": "홍(이서율) 하이라이트", "engagement_comment": "이 발차기 몇 점일까요?", "caption": "현장 기록입니다.", "hashtags": ["합기도", "대련", "라이온합기도", "무도"]}),
+            patch("modules.sns.reel_editor.compute_dynamic_athlete_track", return_value={"track_points": [[0.0, 0.4, 0.52], [2.0, 0.4, 0.52]], "focus_x": 0.4, "focus_y": 0.52}),
+            patch("modules.sns.reel_editor.pick_climax_thumbnail_frame_with_vision", return_value=148.92),
+        ):
+            sb_v = build_field_reel_storyboard(
+                [vid_p], memo="홍(이서율) 하이라이트", preset="action_match",
+                title_override="홍(이서율) 하이라이트",
+                target_duration_sec=28.0, use_ai=True, use_vision=True,
+                include_finish_snapshot=False, focus_athlete="red",
+                show_score_popups=False, enable_impact_zoom=False,
+            )
+        self.assertIn("상단 들어찍기", sb_v.title)
+        self.assertIn("(홍 이서율)", sb_v.title)
+        self.assertTrue(sb_v.first_comment)
+        self.assertNotIn("몇 점일까요", sb_v.first_comment)
+        self.assertIn(sb_v.first_comment, sb_v.description)
+
     def test_gemini_first_core_top_tier_routing_zero_openai_calls(self):
         """With both Gemini and OpenAI keys active, Gemini-first routing hits exact Core-Top-Tier models and makes 0 OpenAI calls."""
         import json as _json

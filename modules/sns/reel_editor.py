@@ -7543,6 +7543,179 @@ def _pick_varied_reel_hook(
     return sanitize_reel_copy(pool[seed % len(pool)], strip_emoji=True, event_category=event_category)[:22]
 
 
+    return sanitize_reel_copy(pool[seed % len(pool)], strip_emoji=True, event_category=event_category)[:22]
+
+
+_SPARRING_ENGAGEMENT_POOLS: Dict[str, Tuple[str, ...]] = {
+    "rules_3pt_counter": (
+        "합기도 대련에서 한 번의 공격으로 3점이 나오는 순간, 언제일까요? (힌트: 카운터 충격 가산점!) 아시는 분 댓글로 나눠주세요.",
+        "합기도 대련 규정에서 카운터로 큰 충격을 주면 기본 점수에 +1점이 더해지는 거 알고 계셨나요? 실제 경기에서 본 경험 있나요?",
+        "상대를 잡고 차면 경고, 먼저 놓으면서 차면 인정! 대련 규정 중 가장 헷갈리는 판정 포인트는 무엇이라고 생각하시나요?",
+    ),
+    "axe_kick": (
+        "들어찍기는 언제 차야 가드를 넘길 수 있을까요? 상대 스텝이 멈추는 찰나, 여러분만의 들어찍기 타이밍 노하우가 있나요?",
+        "합기도 대련에서 상단 들어찍기를 성공시키려면 거리와 시선 중 무엇이 더 중요할까요? 지도자·선수분들 의견 들려주세요.",
+    ),
+    "head_kick": (
+        "근접전에서 상단 차기(+2점) 각도를 만들 때 어떤 페이크 동작을 쓰시나요? 실전에서 통했던 연결 조합이 궁금합니다.",
+        "합기도 대련에서 상단 차기(+2점)를 허용하지 않으려면 가드 높이와 백스텝 중 무엇이 먼저일까요?",
+    ),
+    "throw_score": (
+        "방족술 넘기기(+2점)는 힘으로 드는 것보다 타이밍이 핵심이죠. 상대가 발을 뻗는 순간 어떤 포인트를 가장 먼저 보시나요?",
+        "넘기기가 성공으로 인정되려면 착지까지 중심을 잡아야 합니다. 실전에서 가장 안정적인 마무리 자세는 어떤 걸까요?",
+    ),
+    "crouch_spin_kick": (
+        "앉아 뒤돌려차기는 상대가 넘어지거나 손을 바닥에 짚어야 +2점으로 인정됩니다. 피할 때 어떤 대응이 가장 빠를까요?",
+        "낮게 파고드는 앉아 뒤돌려차기 타이밍, 미리 읽는 노하우가 있다면 댓글로 공유해 주세요.",
+    ),
+    "evasion_body": (
+        "점수가 팽팽할 때는 공격보다 스텝으로 거리를 지키는 운영이 승부를 가르기도 하죠. 실전에서 중요하게 보는 경기 운영 팁이 있나요?",
+        "몸통 발차기 이후 상대의 2점 카운터를 막으려면 다음 동작을 어떻게 가져가는 게 좋을까요?",
+    ),
+}
+
+_BANNED_ENGAGEMENT_PATTERNS: Tuple[str, ...] = (
+    "이 발차기 몇 점",
+    "몇 점일까요",
+    "구독",
+    "좋아요",
+    "알림 설정",
+    "학부모",
+    "상담",
+    "원생",
+    "등록",
+    "테이크다운",
+    "태클",
+    "암바",
+    "초크",
+    "KO",
+)
+
+
+def _load_recent_reel_comments(limit: int = 8) -> List[str]:
+    """Read recent reel first_comment/engagement lines to avoid consecutive repetition."""
+    out: List[str] = []
+    cfg_dir = os.path.join(get_app_data_dir(), "config")
+    for fn in ("sns_draft_queue.json", "sns_upload_history.json"):
+        path = os.path.join(cfg_dir, fn)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            rows = data if isinstance(data, list) else (data.get("history") or data.get("drafts") or [])
+            for row in rows[:20]:
+                if not isinstance(row, dict):
+                    continue
+                sb_d = row.get("storyboard") if isinstance(row.get("storyboard"), dict) else {}
+                fc = str(sb_d.get("first_comment") or row.get("first_comment") or "").strip()
+                if fc and fc not in out:
+                    out.append(fc)
+                if len(out) >= limit:
+                    return out
+        except Exception:
+            continue
+    return out
+
+
+def _pick_sparring_engagement_question(
+    candidate: str = "",
+    best_tech: str = "",
+    is_axe: bool = False,
+    recent_comments: Sequence[str] = (),
+    memo: str = "",
+) -> str:
+    """Validate AI-written Hapkido rule/technique Q&A or rotate an authentic insider fallback."""
+    recent_keys = {_norm_reel_ending_key(r) for r in (recent_comments or []) if r}
+    clean_cand = sanitize_reel_copy(str(candidate or "").replace("*", ""), strip_emoji=True, event_category="sparring_competition")
+    has_question = ("?" in clean_cand) or any(k in clean_cand for k in ("까요", "나요", "신가요", "어떨까요", "의견"))
+    has_banned = any(b in clean_cand for b in _BANNED_ENGAGEMENT_PATTERNS)
+    if (
+        18 <= len(clean_cand) <= 105
+        and has_question
+        and (not has_banned)
+        and (_norm_reel_ending_key(clean_cand) not in recent_keys)
+    ):
+        return clean_cand
+
+    bt = str(best_tech or "").strip().lower()
+    tech_key = "axe_kick" if (bt == "head_kick" and is_axe) else (bt if bt in _SPARRING_ENGAGEMENT_POOLS else "evasion_body")
+    combined_pool = list(_SPARRING_ENGAGEMENT_POOLS["rules_3pt_counter"]) + list(_SPARRING_ENGAGEMENT_POOLS[tech_key])
+    seed = sum(ord(ch) for ch in f"{memo}:{tech_key}:{len(recent_comments)}")
+    for offset in range(len(combined_pool)):
+        pick = combined_pool[(seed + offset) % len(combined_pool)]
+        if _norm_reel_ending_key(pick) not in recent_keys:
+            return pick
+    return combined_pool[seed % len(combined_pool)]
+
+
+def _extract_athlete_badge_from_title_override(title_override: str) -> str:
+    """Extract compact '(홍 이서율)' style label from raw title_override like '홍(이서율) 하이라이트'."""
+    raw = str(title_override or "").strip()
+    if not raw:
+        return ""
+    raw = re.sub(r"하이라이트(?:동?영상|클립)?", "", raw).strip()
+    raw = re.sub(r"(홍|청)\s*\(\s*([가-힣]{2,4})\s*\)", r"\1 \2", raw)
+    raw = re.sub(r"\s{2,}", " ", raw).strip(" -_·()")
+    if len(raw) > 18:
+        m = re.search(r"(홍|청)\s+[가-힣]{2,4}", raw)
+        if m:
+            raw = m.group(0)
+    return raw
+
+
+def _compose_viral_sparring_title(
+    ai_title: str,
+    title_override: str,
+    hook_text: str = "",
+    best_tech: str = "",
+    is_axe: bool = False,
+    hero_lost: bool = False,
+) -> str:
+    """Build a click-worthy scene/curiosity SNS title with compact athlete tag at the end."""
+    badge = _extract_athlete_badge_from_title_override(title_override)
+    core_name = ""
+    m_name = re.search(r"([가-힣]{2,4})$", badge)
+    if m_name and m_name.group(1) not in ("홍선수", "청선수", "결승", "예선", "대회", "대련"):
+        core_name = m_name.group(1)
+
+    t_clean = sanitize_reel_copy(str(ai_title or "").replace("#Shorts", "").replace("*", ""), strip_emoji=True, event_category="sparring_competition")
+    t_clean = re.sub(r"\b\d{1,2}\s*:\s*\d{1,2}\b", "", t_clean)
+    t_clean = re.sub(r"(?:완승|역전승|콜드승|승리)\b", "명승부" if hero_lost else "", t_clean)
+    t_clean = re.sub(r"하이라이트(?:동?영상|클립)?", "", t_clean)
+    t_clean = re.sub(r"\s{2,}", " ", t_clean).strip(" -_·()")
+
+    raw_ovr_low = re.sub(r"\s+", "", str(title_override or "").lower())
+    t_low = re.sub(r"\s+", "", t_clean.lower())
+    is_generic_or_raw = (
+        len(t_clean) < 10
+        or t_low == raw_ovr_low
+        or t_clean.startswith("매트 위의 결정적 한 수")
+        or any(bad in t_clean for bad in _BANNED_ENGAGEMENT_PATTERNS)
+    )
+    if is_generic_or_raw:
+        bt = str(best_tech or "").strip().lower()
+        if bt == "head_kick" and is_axe:
+            t_clean = "머리 위로 찍힌 한 방, 합기도 상단 들어찍기"
+        elif bt == "head_kick":
+            t_clean = "빈틈 0.2초, 상단 차기로 뒤집은 합기도 대련"
+        elif bt == "throw_score":
+            t_clean = "중심을 무너뜨린 방족술 넘기기, 합기도 대련"
+        elif bt == "crouch_spin_kick":
+            t_clean = "낮게 파고든 앉아 뒤돌려차기, 합기도 대련"
+        else:
+            hk = sanitize_reel_copy(str(hook_text or "").replace("*", ""), strip_emoji=True, event_category="sparring_competition")
+            t_clean = f"{hk}, 합기도 대련" if hk and len(hk) >= 6 else "눈 깜짝할 새 터진 합기도 실전 대련"
+
+    if badge and ((not core_name) or (core_name not in t_clean)):
+        suffix = f" ({badge})"
+        max_head = max(12, 58 - len(suffix))
+        if len(t_clean) > max_head:
+            t_clean = t_clean[:max_head].rstrip(" ,·-")
+        return f"{t_clean}{suffix}"
+    return t_clean[:58]
+
+
 _SCENE_CAPTION_ROTATION: Dict[str, Tuple[str, ...]] = {
     "body_kick": (
         "빈틈 찌른 몸통 정타!",
@@ -8108,6 +8281,7 @@ def _fallback_reel_copy(
             recent_endings=recent_endings,
             event_category=event_category,
         ),
+        "engagement_comment": "",
         "title": sanitize_reel_copy(clean_memo or spec["fallback_title"], strip_emoji=True),
         "caption": sanitize_reel_copy(spec["fallback_feed_caption"], strip_emoji=False),
         "hashtags": [t for t in spec["fallback_hashtags"] if "학부모" not in t],
@@ -8215,7 +8389,8 @@ def _analyze_reel_copy_with_vision(
         f"   - hook_text: 영상 첫 2초 시선 고정 1줄 (8~16자, thumbnail_title 및 scene_captions[0]과 단어·표현이 겹치지 않게). '득점 흐름', '흐름을 잡다', '집중력이 만든' 같은 뻔한 클리셰 절대 금지.{recent_hooks_note}\n"
         "   - scene_captions: 정확히 컷 수와 같은 길이 배열. 각 0~14자. '홍 OOO 몸통 발차기!'처럼 선수명+기술명만 단순 반복하지 말고, 선취점/빈틈 공략/카운터/결정타/쐐기골처럼 경기 전개에 따라 리듬감 있고 다르게 작성해라. 1점 body_kick을 '상단'이나 '+2점'으로 부풀리지 말고, 몸통 차기 자막에는 '+1점'이나 '1점' 같은 점수 표기를 쓰지 마라(점수 표기는 결정적 +2점 하이라이트에만 사용). 확실히 검증된 기술명만 써라. 액션이 돋보여야 할 1컷은 빈 문자열 \"\"로 비워 화면이 숨 쉬게 해도 된다. '다시보기', '리플레이', '되돌리기', '되감기', '슬로우' 같은 재방송·편집 용어는 절대 쓰지 마라 (다시보기 자막은 시스템이 슬로우 리플레이 컷에만 자동 부착함).\n"
         f"   - ending_text: 마지막 1.5초 시그니처 1줄 (10~18자). 이번 영상의 실제 경기·수련 분위기를 담아 매번 새롭게 작성해라(똑같은 문구 반복 금지, 유치한 표현 금지).{recent_endings_note}\n"
-        "   - title: 릴스 제목 1줄 (#Shorts 붙이지 마라)\n"
+        "   - title: 시청자가 클릭할 수밖에 없는 장면·호기심 중심 제목 1줄 (14~32자, #Shorts 붙이지 마라). '홍(이서율) 하이라이트' 같은 파일명 제목·점수 스포일러(9:4/완승/승리)·상대 비하·MMA 용어 절대 금지! (예: '머리 위로 찍힌 한 방, 합기도 상단 들어찍기', '중심을 무너뜨린 방족술 넘기기 순간')\n"
+        "   - engagement_comment: 대련 규정·운영·기술 타이밍으로 진짜 소통을 부르는 질문 1~2문장 (20~85자). 예: '합기도 대련에서 한 번의 공격으로 3점이 나오는 순간(카운터 충격 +1점) 아시나요?', '들어찍기는 언제 차야 가드를 넘길 수 있을까요? 여러분만의 타이밍 노하우가 궁금합니다.' — '이 발차기 몇 점일까요?' 같은 단순/유치한 질문·구독/좋아요 구걸·학부모/홍보 멘트 절대 금지!\n"
         "   - caption: 인스타/페북 피드 본문 2~3줄 (지도자가 현장의 에너지와 결정적 순간을 담백하게 기록하는 톤)\n"
         "   - hashtags: 6~8개 한국어 태그 (# 제외, '학부모'·'테이크다운' 포함 금지)"
     )
@@ -8230,10 +8405,11 @@ def _analyze_reel_copy_with_vision(
             "scene_captions": {"type": "ARRAY", "items": {"type": "STRING"}},
             "ending_text": {"type": "STRING"},
             "title": {"type": "STRING"},
+            "engagement_comment": {"type": "STRING"},
             "caption": {"type": "STRING"},
             "hashtags": {"type": "ARRAY", "items": {"type": "STRING"}},
         },
-        "required": ["preset", "hook_text", "thumbnail_title", "thumbnail_subtitle", "scene_captions", "ending_text", "title", "caption", "hashtags"],
+        "required": ["preset", "hook_text", "thumbnail_title", "thumbnail_subtitle", "scene_captions", "ending_text", "title", "engagement_comment", "caption", "hashtags"],
     }
 
     parts: List[Dict[str, Any]] = []
@@ -8344,6 +8520,7 @@ def _analyze_reel_copy_with_vision(
             event_category=san_cat,
         )
         title = sanitize_reel_copy(str(parsed.get("title") or "").replace("#Shorts", ""), strip_emoji=True, event_category=san_cat) or fb_for_preset["title"]
+        eng_cmt = sanitize_reel_copy(str(parsed.get("engagement_comment") or "").replace("*", ""), strip_emoji=True, event_category=san_cat)
         feed_cap = sanitize_reel_copy(str(parsed.get("caption") or ""), strip_emoji=False, event_category=san_cat) or fb_for_preset["caption"]
 
         raw_caps = parsed.get("scene_captions")
@@ -8373,7 +8550,8 @@ def _analyze_reel_copy_with_vision(
             "thumbnail_subtitle": thumb_subtitle[:22],
             "scene_captions": caps,
             "ending_text": ending[:24],
-            "title": title[:48],
+            "engagement_comment": eng_cmt[:105],
+            "title": title[:58],
             "caption": feed_cap,
             "hashtags": clean_tags[:8],
         }
@@ -9970,15 +10148,6 @@ def build_field_reel_storyboard(
         raw_title_ovr = re.sub(r"하이라이트(?:동?영상|클립)", "하이라이트", raw_title_ovr)
         raw_title_ovr = re.sub(r"(?:하이라이트\s*){2,}", "하이라이트 ", raw_title_ovr).strip()
     clean_title_ovr = sanitize_reel_copy(raw_title_ovr, strip_emoji=True)
-    base_title = clean_title_ovr or str(copy_info["title"])
-    if hero_lost and "승리" in base_title:
-        base_title = base_title.replace("승리", "투혼")
-    if total_episodes > 1 and episode_number > 0:
-        eff_series = clean_series or base_title
-        eff_title = f"{eff_series} {episode_number}부"
-    else:
-        eff_series = clean_series
-        eff_title = base_title
 
     raw_hook_val = str(copy_info.get("hook_text") or "")
     best_tech_for_hook = ""
@@ -10017,6 +10186,39 @@ def build_field_reel_storyboard(
         if (any(cl in raw_hook_val for cl in _STALE_HOOK_CLICHES) or s0_overlaps_hook)
         else raw_hook_val
     )
+
+    if use_ai and is_sparring_reel and is_auto_mode:
+        base_title = _compose_viral_sparring_title(
+            ai_title=str(copy_info.get("title") or ""),
+            title_override=clean_title_ovr,
+            hook_text=eff_hook_text,
+            best_tech=best_tech_for_hook,
+            is_axe=best_is_axe,
+            hero_lost=hero_lost,
+        )
+    else:
+        base_title = clean_title_ovr or str(copy_info["title"])
+    if hero_lost and "승리" in base_title:
+        base_title = base_title.replace("승리", "투혼")
+    if total_episodes > 1 and episode_number > 0:
+        eff_series = clean_series or base_title
+        eff_title = f"{eff_series} {episode_number}부"
+    else:
+        eff_series = clean_series
+        eff_title = base_title
+
+    eff_first_comment = ""
+    eff_description = str(copy_info.get("caption") or "").strip()
+    if is_sparring_reel:
+        eff_first_comment = _pick_sparring_engagement_question(
+            candidate=str(copy_info.get("engagement_comment") or ""),
+            best_tech=best_tech_for_hook,
+            is_axe=best_is_axe,
+            recent_comments=_load_recent_reel_comments(limit=8),
+            memo=eff_memo,
+        )
+        if eff_first_comment and eff_first_comment not in eff_description:
+            eff_description = f"{eff_description}\n\n💬 {eff_first_comment}".strip()
     raw_thumb_title = str(copy_info.get("thumbnail_title") or eff_hook_text).strip() or eff_hook_text
     raw_thumb_sub = str(copy_info.get("thumbnail_subtitle") or "").strip()
     if is_tournament_blur:
@@ -10122,7 +10324,8 @@ def build_field_reel_storyboard(
         thumbnail_subtitle=eff_thumb_sub,
         ending_cta=eff_ending_text,
         title=eff_title,
-        description=str(copy_info["caption"]),
+        description=eff_description,
+        first_comment=eff_first_comment,
         hashtags=list(copy_info["hashtags"]),
         mood=str(spec["mood"]),
         bgm_path=resolved_bgm_path,
