@@ -705,7 +705,7 @@ class GPTHandler:
                 logger.info(f"{model_name} 한도 초과로 스킵")
                 continue
 
-            provider = Config.AI_MODELS.get(model_name, {}).get("provider", "openai")
+            provider = "gemini" if "gemini" in str(model_name or "").lower() else Config.AI_MODELS.get(model_name, {}).get("provider", "openai")
             logger.info(f"모델 시도 {step+1}/{total}: {model_name} ({provider})")
             try:
                 if provider == "openai":
@@ -1669,11 +1669,11 @@ class GPTHandler:
             if not self._check_daily_limit(model_name):
                 continue
 
-            provider = Config.AI_MODELS.get(model_name, {}).get("provider", "openai")
+            provider = "gemini" if "gemini" in str(model_name or "").lower() else Config.AI_MODELS.get(model_name, {}).get("provider", "openai")
             
             try:
                 if provider == "openai":
-                    effort = "medium" if model_name == Config.get_model("high") else ("none" if max_tokens <= 400 else "low")
+                    effort = "medium" if model_name == Config.get_openai_model("high") else ("none" if max_tokens <= 400 else "low")
                     content = Config.call_openai_chat_sdk(
                         client=self.openai_client,
                         model=model_name,

@@ -442,46 +442,60 @@ def select_third_party_face_ids(
     }
 
     raw_txt = ""
-    # Option A: OpenAI gpt-6-luna (non-training by default) primary when caller didn't force a Gemini-only key
-    if not forced_gem_key and openai_key:
-        try:
-            raw_txt = Config.call_openai_chat_rest(
-                api_key=openai_key,
-                model=get_ai_model("fast"),
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"}},
-                        ],
-                    }
-                ],
-                max_tokens=200,
-                temperature=0.0,
-                reasoning_effort="none",
-                response_format={"type": "json_object"},
-                prompt_cache_key="lion_privacy_blur",
-                timeout=30,
-            )
-        except Exception as oai_err:
-            print(f"[Warn] [PrivacyBlur] OpenAI 비전 판별 실패, Gemini 폴백 시도: {oai_err}")
 
-    if not raw_txt and key:
-        raw_txt = Config.call_gemini_rest(
+    def _blur_gem() -> str:
+        return Config.call_gemini_rest(
             api_key=key,
-            model=model_name,
+            model=Config.get_gemini_model_for_tier("fast"),
             user_parts=[
                 {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
                 {"text": prompt},
             ],
             temperature=0.0,
-            max_output_tokens=400,
+            max_output_tokens=512,
             thinking_level="minimal",
             response_mime_type="application/json",
             response_schema=response_schema,
             timeout=30,
         )
+
+    def _blur_oai() -> str:
+        return Config.call_openai_chat_rest(
+            api_key=openai_key,
+            model=Config.get_openai_model("fast"),
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"}},
+                    ],
+                }
+            ],
+            max_tokens=200,
+            temperature=0.0,
+            reasoning_effort="none",
+            response_format={"type": "json_object"},
+            prompt_cache_key="lion_privacy_blur",
+            timeout=30,
+        )
+
+    if forced_gem_key or Config.prefer_gemini():
+        if key:
+            try:
+                raw_txt = _blur_gem()
+            except Exception as gem_err:
+                print(f"[Warn] [PrivacyBlur] Gemini 비전 판별 실패, OpenAI 폴백 확인: {gem_err}")
+        if not raw_txt and not forced_gem_key and openai_key:
+            raw_txt = _blur_oai()
+    else:
+        if not forced_gem_key and openai_key:
+            try:
+                raw_txt = _blur_oai()
+            except Exception as oai_err:
+                print(f"[Warn] [PrivacyBlur] OpenAI 비전 판별 실패, Gemini 폴백 시도: {oai_err}")
+        if not raw_txt and key:
+            raw_txt = _blur_gem()
 
     if not raw_txt:
         raise RuntimeError("Vision API returned empty response for privacy face selection")

@@ -401,7 +401,7 @@ def _classify_with_gemini(
 ) -> Optional[Dict[str, Any]]:
     from config.config import Config
 
-    model_name = get_gemini_model()
+    model_name = Config.get_gemini_model_for_tier("fast")
     prompt = _build_comment_ai_prompt(
         text,
         author,
@@ -449,7 +449,7 @@ def _classify_with_openai(
     try:
         raw = Config.call_openai_chat_rest(
             api_key=openai_key,
-            model=get_ai_model("fast"),
+            model=Config.get_openai_model("fast"),
             messages=[{"role": "user", "content": prompt}],
             max_tokens=300,
             temperature=0.65,
@@ -504,31 +504,55 @@ def classify_comment(
 
     has_red_kw = any(kw in clean for kw in RED_KEYWORDS)
 
-    # 2. AI pass (Option A: OpenAI gpt-6-luna fast primary, Gemini 3.5 Flash-Lite fallback)
+    # 2. AI pass (Core-Top-Tier: Gemini fast primary, OpenAI fast fallback)
     if use_ai:
+        from config.config import Config
+
         gem_key, openai_key = _resolve_api_keys()
         hint_prio = "red" if has_red_kw else ""
         ai_res: Optional[Dict[str, Any]] = None
-        if openai_key:
-            ai_res = _classify_with_openai(
-                clean,
-                author,
-                platform,
-                openai_key,
-                video_title=video_title,
-                recent_replies=recent_replies,
-                hint_priority=hint_prio,
-            )
-        if ai_res is None and gem_key:
-            ai_res = _classify_with_gemini(
-                clean,
-                author,
-                platform,
-                gem_key,
-                video_title=video_title,
-                recent_replies=recent_replies,
-                hint_priority=hint_prio,
-            )
+        if Config.prefer_gemini():
+            if gem_key:
+                ai_res = _classify_with_gemini(
+                    clean,
+                    author,
+                    platform,
+                    gem_key,
+                    video_title=video_title,
+                    recent_replies=recent_replies,
+                    hint_priority=hint_prio,
+                )
+            if ai_res is None and openai_key:
+                ai_res = _classify_with_openai(
+                    clean,
+                    author,
+                    platform,
+                    openai_key,
+                    video_title=video_title,
+                    recent_replies=recent_replies,
+                    hint_priority=hint_prio,
+                )
+        else:
+            if openai_key:
+                ai_res = _classify_with_openai(
+                    clean,
+                    author,
+                    platform,
+                    openai_key,
+                    video_title=video_title,
+                    recent_replies=recent_replies,
+                    hint_priority=hint_prio,
+                )
+            if ai_res is None and gem_key:
+                ai_res = _classify_with_gemini(
+                    clean,
+                    author,
+                    platform,
+                    gem_key,
+                    video_title=video_title,
+                    recent_replies=recent_replies,
+                    hint_priority=hint_prio,
+                )
         if ai_res:
             prio = ai_res["priority"]
             if prio == "yellow":

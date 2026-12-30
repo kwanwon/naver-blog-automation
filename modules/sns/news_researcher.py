@@ -1005,30 +1005,12 @@ def audit_series_facts(
 
         try:
             raw = ""
-            if openai_key:
-                try:
-                    raw = Config.call_openai_chat_rest(
-                        api_key=openai_key,
-                        model=get_ai_model("high"),
-                        messages=[
-                            {"role": "system", "content": system_source_prefix},
-                            {"role": "user", "content": prompt},
-                        ],
-                        max_tokens=16384,
-                        temperature=0.1,
-                        reasoning_effort="medium",
-                        response_format={"type": "json_object"},
-                        prompt_cache_key=cache_key,
-                        timeout=120,
-                    )
-                except Exception as oai_err:
-                    print(f"[Step 2] [NewsResearcher] OpenAI 2차 팩트 감사 실패(Gemini Helium 폴백): {oai_err}")
 
-            if not raw and gemini_key:
-                raw = _gemini_generate_content(
+            def _audit_gem() -> str:
+                return _gemini_generate_content(
                     parts=[{"text": prompt}],
                     gemini_key=gemini_key,
-                    model=get_ai_model("high_fallback"),
+                    model=Config.get_gemini_model_for_tier("high"),
                     temperature=0.1,
                     max_output_tokens=16384,
                     response_mime_type="application/json",
@@ -1036,6 +1018,39 @@ def audit_series_facts(
                     system_instruction=system_source_prefix,
                     thinking_level="medium",
                 )
+
+            def _audit_oai() -> str:
+                return Config.call_openai_chat_rest(
+                    api_key=openai_key,
+                    model=Config.get_openai_model("high"),
+                    messages=[
+                        {"role": "system", "content": system_source_prefix},
+                        {"role": "user", "content": prompt},
+                    ],
+                    max_tokens=16384,
+                    temperature=0.1,
+                    reasoning_effort="medium",
+                    response_format={"type": "json_object"},
+                    prompt_cache_key=cache_key,
+                    timeout=120,
+                )
+
+            if Config.prefer_gemini():
+                if gemini_key:
+                    try:
+                        raw = _audit_gem()
+                    except Exception as gem_err:
+                        print(f"[Step 2] [NewsResearcher] Gemini 2차 팩트 감사 실패(OpenAI 폴백 확인): {gem_err}")
+                if not raw and openai_key:
+                    raw = _audit_oai()
+            else:
+                if openai_key:
+                    try:
+                        raw = _audit_oai()
+                    except Exception as oai_err:
+                        print(f"[Step 2] [NewsResearcher] OpenAI 2차 팩트 감사 실패(Gemini 폴백): {oai_err}")
+                if not raw and gemini_key:
+                    raw = _audit_gem()
             if not raw:
                 raise RuntimeError("No AI response for Pass-2 audit.")
             parsed = json.loads(_strip_json_fences(raw))
@@ -1300,30 +1315,12 @@ def plan_case_storyline(
         from modules.sns.sns_copywriter import get_ai_model
 
         raw_plan = ""
-        if openai_key:
-            try:
-                raw_plan = Config.call_openai_chat_rest(
-                    api_key=openai_key,
-                    model=get_ai_model("high"),
-                    messages=[
-                        {"role": "system", "content": system_source_prefix},
-                        {"role": "user", "content": prompt},
-                    ],
-                    max_tokens=16384,
-                    temperature=0.2,
-                    reasoning_effort="medium",
-                    response_format={"type": "json_object"},
-                    prompt_cache_key=cache_key,
-                    timeout=120,
-                )
-            except Exception as oai_err:
-                print(f"[Step 2] [NewsResearcher] OpenAI Pass-1 기획 실패(Gemini Helium 폴백): {oai_err}")
 
-        if not raw_plan and gemini_key:
-            raw_plan = _gemini_generate_content(
+        def _plan_gem() -> str:
+            return _gemini_generate_content(
                 parts=[{"text": prompt}],
                 gemini_key=gemini_key,
-                model=get_ai_model("high_fallback"),
+                model=Config.get_gemini_model_for_tier("high"),
                 temperature=0.2,
                 max_output_tokens=16384,
                 response_mime_type="application/json",
@@ -1331,6 +1328,39 @@ def plan_case_storyline(
                 system_instruction=system_source_prefix,
                 thinking_level="medium",
             )
+
+        def _plan_oai() -> str:
+            return Config.call_openai_chat_rest(
+                api_key=openai_key,
+                model=Config.get_openai_model("high"),
+                messages=[
+                    {"role": "system", "content": system_source_prefix},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=16384,
+                temperature=0.2,
+                reasoning_effort="medium",
+                response_format={"type": "json_object"},
+                prompt_cache_key=cache_key,
+                timeout=120,
+            )
+
+        if Config.prefer_gemini():
+            if gemini_key:
+                try:
+                    raw_plan = _plan_gem()
+                except Exception as gem_err:
+                    print(f"[Step 2] [NewsResearcher] Gemini Pass-1 기획 실패(OpenAI 폴백 확인): {gem_err}")
+            if not raw_plan and openai_key:
+                raw_plan = _plan_oai()
+        else:
+            if openai_key:
+                try:
+                    raw_plan = _plan_oai()
+                except Exception as oai_err:
+                    print(f"[Step 2] [NewsResearcher] OpenAI Pass-1 기획 실패(Gemini 폴백): {oai_err}")
+            if not raw_plan and gemini_key:
+                raw_plan = _plan_gem()
         if not raw_plan:
             raise ValueError("No AI response for Pass-1 storyline output.")
         parsed = json.loads(_strip_json_fences(raw_plan))
@@ -2534,7 +2564,7 @@ def plan_dojo_news_shorts(
                         raw_ai = _gemini_generate_content(
                             parts=[{"text": prompt}],
                             gemini_key=gemini_key,
-                            model=get_gemini_model(),
+                            model=Config.get_gemini_model_for_tier("main"),
                             temperature=0.3,
                             max_output_tokens=3072,
                             response_mime_type="application/json",
@@ -2546,7 +2576,7 @@ def plan_dojo_news_shorts(
                 if (not raw_ai) and openai_key:
                     raw_ai = Config.call_openai_chat_rest(
                         api_key=openai_key,
-                        model=get_ai_model("fast"),
+                        model=Config.get_openai_model("fast"),
                         messages=[{"role": "user", "content": prompt}],
                         temperature=0.3,
                         response_format={"type": "json_object"},
@@ -2621,7 +2651,7 @@ def plan_dojo_news_shorts(
                                     raw_repair = _gemini_generate_content(
                                         parts=[{"text": repair_prompt}],
                                         gemini_key=gemini_key,
-                                        model=get_gemini_model(),
+                                        model=Config.get_gemini_model_for_tier("main"),
                                         temperature=0.2,
                                         max_output_tokens=1536,
                                         response_mime_type="application/json",
@@ -2633,7 +2663,7 @@ def plan_dojo_news_shorts(
                             if (not raw_repair) and openai_key:
                                 raw_repair = Config.call_openai_chat_rest(
                                     api_key=openai_key,
-                                    model=get_ai_model("fast"),
+                                    model=Config.get_openai_model("fast"),
                                     messages=[{"role": "user", "content": repair_prompt}],
                                     temperature=0.2,
                                     response_format={"type": "json_object"},

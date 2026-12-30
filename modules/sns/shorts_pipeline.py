@@ -774,41 +774,57 @@ def _ai_compress_scenes(
     from config.config import Config
     from modules.sns.sns_copywriter import get_ai_model
 
-    raw = ""
-    if openai_key_eff:
-        try:
-            raw = Config.call_openai_chat_rest(
-                api_key=openai_key_eff,
-                model=get_ai_model("fast"),
-                messages=[
-                    {"role": "system", "content": "순수 JSON만 출력하세요."},
-                    {"role": "user", "content": prompt},
-                ],
-                max_tokens=2000,
-                temperature=0.55,
-                reasoning_effort="none",
-                response_format={"type": "json_object"},
-                prompt_cache_key="lion_shorts_compress",
-                timeout=30,
-            )
-        except Exception as oai_err:
-            print(f"[Step 2] [ShortsPipeline] OpenAI 대본 압축 실패(Gemini 폴백): {oai_err}")
+    def _run_gem() -> str:
+        return Config.call_gemini_rest(
+            api_key=gemini_key or gemini_key_eff,
+            model=Config.get_gemini_model_for_tier("fast"),
+            user_parts=[{"text": prompt}],
+            temperature=0.55,
+            max_output_tokens=2000,
+            thinking_level="minimal",
+            response_mime_type="application/json",
+            timeout=30,
+        )
 
-    if not raw and (gemini_key or gemini_key_eff):
-        model_name = get_gemini_model()
-        try:
-            raw = Config.call_gemini_rest(
-                api_key=gemini_key or gemini_key_eff,
-                model=model_name,
-                user_parts=[{"text": prompt}],
-                temperature=0.55,
-                max_output_tokens=2000,
-                thinking_level="minimal",
-                response_mime_type="application/json",
-                timeout=30,
-            )
-        except Exception as gem_err:
-            print(f"[Step 2] [ShortsPipeline] Gemini 대본 압축 오류: {gem_err}")
+    def _run_oai() -> str:
+        return Config.call_openai_chat_rest(
+            api_key=openai_key_eff,
+            model=Config.get_openai_model("fast"),
+            messages=[
+                {"role": "system", "content": "순수 JSON만 출력하세요."},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=2000,
+            temperature=0.55,
+            reasoning_effort="none",
+            response_format={"type": "json_object"},
+            prompt_cache_key="lion_shorts_compress",
+            timeout=30,
+        )
+
+    raw = ""
+    if Config.prefer_gemini():
+        if gemini_key or gemini_key_eff:
+            try:
+                raw = _run_gem()
+            except Exception as gem_err:
+                print(f"[Step 2] [ShortsPipeline] Gemini 대본 압축 실패(OpenAI 폴백 확인): {gem_err}")
+        if not raw and openai_key_eff:
+            try:
+                raw = _run_oai()
+            except Exception as oai_err:
+                print(f"[Step 2] [ShortsPipeline] OpenAI 대본 압축 오류: {oai_err}")
+    else:
+        if openai_key_eff:
+            try:
+                raw = _run_oai()
+            except Exception as oai_err:
+                print(f"[Step 2] [ShortsPipeline] OpenAI 대본 압축 실패(Gemini 폴백): {oai_err}")
+        if not raw and (gemini_key or gemini_key_eff):
+            try:
+                raw = _run_gem()
+            except Exception as gem_err:
+                print(f"[Step 2] [ShortsPipeline] Gemini 대본 압축 오류: {gem_err}")
 
     try:
         if not raw:

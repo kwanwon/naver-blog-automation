@@ -133,30 +133,13 @@ class AIGenerator:
 
         try:
             result_text = ""
-            # Option A primary: OpenAI gpt-6-luna (low effort + prompt caching)
-            if openai_key:
-                try:
-                    result_text = Config.call_openai_chat_rest(
-                        api_key=openai_key,
-                        model=Config.get_model("main"),
-                        messages=[
-                            {"role": "system", "content": system_message},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        max_tokens=4096,
-                        temperature=0.7,
-                        reasoning_effort="low",
-                        prompt_cache_key="lion_news_blog",
-                        timeout=60,
-                    )
-                except Exception as oai_err:
-                    print(f"[Warn] [AIGenerator] OpenAI primary failed, falling back to Gemini: {oai_err}")
 
-            # Option A fallback: Gemini 3.5 Flash-Lite (replaces retired gemini-1.5-flash)
-            if not result_text and gemini_key:
-                result_text = Config.call_gemini_rest(
+            def _try_gemini() -> str:
+                if not gemini_key:
+                    return ""
+                return Config.call_gemini_rest(
                     api_key=gemini_key,
-                    model=Config.get_model("fallback_gemini"),
+                    model=Config.get_gemini_model_for_tier("main"),
                     user_parts=[{"text": user_prompt}],
                     system_instruction=system_message,
                     temperature=0.7,
@@ -164,6 +147,38 @@ class AIGenerator:
                     thinking_level="minimal",
                     timeout=60,
                 )
+
+            def _try_openai() -> str:
+                if not openai_key:
+                    return ""
+                return Config.call_openai_chat_rest(
+                    api_key=openai_key,
+                    model=Config.get_openai_model("main"),
+                    messages=[
+                        {"role": "system", "content": system_message},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    max_tokens=4096,
+                    temperature=0.7,
+                    reasoning_effort="low",
+                    prompt_cache_key="lion_news_blog",
+                    timeout=60,
+                )
+
+            if Config.prefer_gemini():
+                try:
+                    result_text = _try_gemini()
+                except Exception as gem_err:
+                    print(f"[Warn] [AIGenerator] Gemini primary failed, falling back to OpenAI: {gem_err}")
+                if not result_text and openai_key:
+                    result_text = _try_openai()
+            else:
+                try:
+                    result_text = _try_openai()
+                except Exception as oai_err:
+                    print(f"[Warn] [AIGenerator] OpenAI primary failed, falling back to Gemini: {oai_err}")
+                if not result_text and gemini_key:
+                    result_text = _try_gemini()
 
             if not result_text:
                 raise ValueError("AI returned empty response.")

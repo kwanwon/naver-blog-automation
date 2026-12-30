@@ -62,20 +62,31 @@ class Config:
         base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         return os.path.join(base_dir, rel_path)
 
-    # Option A central AI model routing (all IDs configurable via .env)
+    # Core-Top-Tier Gemini-first central AI model routing (all IDs configurable via .env)
     _TIER_ENV_DEFAULTS = {
-        "fast": ("AI_MODEL_FAST", "gpt-6-luna"),
-        "main": ("AI_MODEL_MAIN", "gpt-6-luna"),
-        "high": ("AI_MODEL_HIGH", "gpt-6.1-terra"),
+        "fast": ("AI_MODEL_FAST", "gemini-3.5-flash-lite"),
+        "main": ("AI_MODEL_MAIN", "gemini-4-helium"),
+        "high": ("AI_MODEL_HIGH", "gemini-4-carbon"),
         "fallback_gemini": ("AI_MODEL_FALLBACK_GEMINI", "gemini-3.5-flash-lite"),
-        "high_fallback": ("AI_MODEL_HIGH_FALLBACK", "gemini-helium"),
-        "video": ("AI_MODEL_VIDEO", "gemini-3.5-flash-lite"),
+        "high_fallback": ("AI_MODEL_HIGH_FALLBACK", "gemini-4-carbon"),
+        "video": ("AI_MODEL_VIDEO", "gemini-4-helium"),
         "audio": ("AI_MODEL_AUDIO", "gemini-3.5-flash-lite"),
         "audio_fallback": ("AI_MODEL_AUDIO_FALLBACK", "whisper-1"),
         "image": ("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-lite-image"),
         "tts_primary": ("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts"),
         "tts_fallback": ("AI_MODEL_TTS_FALLBACK", "gemini-3.8-flash-tts"),
+        "openai_fast": ("AI_MODEL_OPENAI_FAST", "gpt-6-luna"),
+        "openai_main": ("AI_MODEL_OPENAI_MAIN", "gpt-6-luna"),
+        "openai_high": ("AI_MODEL_OPENAI_HIGH", "gpt-6.1-terra"),
     }
+
+    _NO_MINIMAL_THINKING_TOKENS = (
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-3.1-pro",
+        "gemini-3.8-flash",
+        "gemini-3-pro",
+    )
 
     _LEGACY_GEMINI_TO_FALLBACK = {
         "gemini-1.5-flash",
@@ -141,10 +152,23 @@ class Config:
         return default
 
     @staticmethod
+    def is_gemini_model(model_name: str) -> bool:
+        return "gemini" in str(model_name or "").strip().lower()
+
+    @staticmethod
+    def get_provider_priority() -> str:
+        raw = Config.get_env_setting("AI_PROVIDER_PRIORITY", "gemini").strip().lower()
+        return "openai" if raw == "openai" else "gemini"
+
+    @staticmethod
+    def prefer_gemini() -> bool:
+        return Config.get_provider_priority() != "openai"
+
+    @staticmethod
     def get_model(tier: str) -> str:
         """Resolve active model ID for a logical tier from env/.env with legacy migration."""
         norm_tier = str(tier or "main").strip().lower()
-        env_key, default_model = Config._TIER_ENV_DEFAULTS.get(norm_tier, ("AI_MODEL_MAIN", "gpt-6-luna"))
+        env_key, default_model = Config._TIER_ENV_DEFAULTS.get(norm_tier, ("AI_MODEL_MAIN", "gemini-4-helium"))
         raw = Config.get_env_setting(env_key, default_model)
         if norm_tier == "fallback_gemini" and raw == default_model:
             gm = Config.get_env_setting("GEMINI_MODEL", "")
@@ -155,11 +179,43 @@ class Config:
         return Config.migrate_legacy_model(raw, preserve_tier=norm_tier)
 
     @staticmethod
+    def get_gemini_model_for_tier(tier: str = "main") -> str:
+        """Resolve a guaranteed Gemini model ID for the requested logical tier."""
+        norm_tier = str(tier or "main").strip().lower()
+        m = Config.get_model(norm_tier)
+        if Config.is_gemini_model(m):
+            return m
+        if norm_tier == "high":
+            fb = Config.get_model("high_fallback")
+            return fb if Config.is_gemini_model(fb) else "gemini-4-carbon"
+        if norm_tier == "video":
+            fb = Config.get_model("video")
+            return fb if Config.is_gemini_model(fb) else "gemini-4-helium"
+        if norm_tier == "audio":
+            fb = Config.get_model("audio")
+            return fb if Config.is_gemini_model(fb) else "gemini-3.5-flash-lite"
+        fb = Config.get_model("fallback_gemini")
+        return fb if Config.is_gemini_model(fb) else "gemini-3.5-flash-lite"
+
+    @staticmethod
+    def get_openai_model(tier: str = "main") -> str:
+        """Resolve a guaranteed OpenAI model ID for the requested logical tier (never returns gemini-*)."""
+        norm_tier = str(tier or "main").strip().lower()
+        m = Config.get_model(norm_tier)
+        if m and not Config.is_gemini_model(m):
+            return m
+        if norm_tier == "high":
+            return Config.get_model("openai_high")
+        if norm_tier == "fast":
+            return Config.get_model("openai_fast")
+        return Config.get_model("openai_main")
+
+    @staticmethod
     def migrate_legacy_model(model_name: str, preserve_tier: str = "") -> str:
-        """Auto-migrate retired or shutting-down model IDs to active Option A targets."""
+        """Auto-migrate retired or shutting-down model IDs to active targets."""
         raw = str(model_name or "").strip()
         if not raw:
-            return Config._TIER_ENV_DEFAULTS.get(preserve_tier or "main", ("", "gpt-6-luna"))[1]
+            return Config._TIER_ENV_DEFAULTS.get(preserve_tier or "main", ("", "gemini-4-helium"))[1]
         low = raw.lower()
         if low in Config._LEGACY_GEMINI_TO_FALLBACK:
             return Config.get_env_setting("AI_MODEL_FALLBACK_GEMINI", "gemini-3.5-flash-lite")
@@ -168,41 +224,65 @@ class Config:
         if low in ("gemini-3.1-flash-tts-preview", "models/gemini-3.1-flash-tts-preview"):
             return Config.get_env_setting("AI_MODEL_TTS_PRIMARY", "gemini-3.8-flash-lite-tts")
         if low in ("gemini-4-hydrogen", "models/gemini-4-hydrogen"):
-            return Config.get_env_setting("AI_MODEL_HIGH_FALLBACK", "gemini-helium")
+            cand = Config.get_env_setting("AI_MODEL_MAIN", "gemini-4-helium")
+            return cand if Config.is_gemini_model(cand) else "gemini-4-helium"
         if low in Config._LEGACY_OPENAI_TO_MAIN:
-            return Config.get_env_setting("AI_MODEL_MAIN", "gpt-6-luna")
+            return Config.get_env_setting("AI_MODEL_OPENAI_MAIN", "gpt-6-luna")
         if low in Config._LEGACY_OPENAI_TO_HIGH:
-            return Config.get_env_setting("AI_MODEL_HIGH", "gpt-6.1-terra")
+            return Config.get_env_setting("AI_MODEL_OPENAI_HIGH", "gpt-6.1-terra")
         return raw
 
     @staticmethod
     def resolve_selected_models(raw_models=None, has_openai: bool = True, has_gemini: bool = True) -> list:
-        """Normalize, migrate, deduplicate, and order selected models for Option A routing."""
+        """Normalize, migrate, deduplicate, and order selected models respecting AI_PROVIDER_PRIORITY."""
         migrated = []
         for m in (raw_models or []):
             m_clean = Config.migrate_legacy_model(m)
             if m_clean and m_clean not in migrated:
                 migrated.append(m_clean)
 
-        openai_main = Config.get_model("main")
+        gemini_main = Config.get_gemini_model_for_tier("main")
         gemini_fb = Config.get_model("fallback_gemini")
+        openai_main = Config.get_openai_model("main")
 
-        openai_list = [m for m in migrated if "gemini" not in m.lower()]
-        gemini_list = [m for m in migrated if "gemini" in m.lower()]
+        gemini_list = [m for m in migrated if Config.is_gemini_model(m)]
+        openai_list = [m for m in migrated if not Config.is_gemini_model(m)]
+        had_openai_in_raw = bool(openai_list)
+
+        if has_gemini:
+            if not gemini_list:
+                gemini_list = [gemini_main]
+                if gemini_fb and gemini_fb not in gemini_list:
+                    gemini_list.append(gemini_fb)
+            elif (
+                Config.prefer_gemini()
+                and had_openai_in_raw
+                and gemini_list == [gemini_fb]
+                and gemini_main != gemini_fb
+            ):
+                gemini_list = [gemini_main, gemini_fb]
 
         if not openai_list and has_openai:
             openai_list = [openai_main]
-        if not gemini_list and has_gemini:
-            gemini_list = [gemini_fb]
 
-        if has_openai:
-            ordered = openai_list + gemini_list
-        elif has_gemini:
-            ordered = gemini_list + openai_list
+        if Config.prefer_gemini():
+            if has_gemini:
+                ordered = gemini_list + openai_list
+            elif has_openai:
+                ordered = openai_list + gemini_list
+            else:
+                ordered = gemini_list + openai_list
         else:
-            ordered = openai_list + gemini_list
+            if has_openai:
+                ordered = openai_list + gemini_list
+            else:
+                ordered = gemini_list + openai_list
 
-        return ordered or [openai_main, gemini_fb]
+        deduped = []
+        for m in ordered:
+            if m and m not in deduped:
+                deduped.append(m)
+        return deduped or [gemini_main, gemini_fb]
 
     @staticmethod
     def is_openai_reasoning_model(model_name: str) -> bool:
@@ -433,10 +513,24 @@ class Config:
             gen_cfg["mediaResolution"] = media_resolution
 
         eff_think = str(thinking_level or "").strip().lower()
+        low_model = eff_model.lower()
+        is_heavy_thinker = any(tok in low_model for tok in Config._NO_MINIMAL_THINKING_TOKENS)
         if eff_think in ("minimal", "low", "medium", "high", "xhigh") and any(
-            tok in eff_model.lower() for tok in ("gemini-3", "gemini-4", "gemini-helium")
+            tok in low_model for tok in ("gemini-3", "gemini-4", "gemini-helium")
         ):
+            if eff_think == "minimal" and is_heavy_thinker:
+                eff_think = "low"
             gen_cfg["thinkingConfig"] = {"thinkingLevel": eff_think}
+            orig_max_out = int(max_output_tokens)
+            if eff_think == "minimal":
+                eff_max_out = max(orig_max_out, 512) if response_mime_type == "application/json" else orig_max_out
+            elif eff_think == "low":
+                eff_max_out = max(orig_max_out + (512 if is_heavy_thinker else 0), 1024)
+            else:
+                eff_max_out = max(orig_max_out + 1024, 3072)
+            if eff_max_out > 32768 and orig_max_out <= 32768:
+                eff_max_out = 32768
+            gen_cfg["maxOutputTokens"] = eff_max_out
 
         payload = {
             "contents": [{"role": "user", "parts": user_parts}],
@@ -453,10 +547,15 @@ class Config:
                     time.sleep(2.0 * (attempt + 1))
                     last_err = RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:240]}")
                     continue
-                if resp.status_code == 400 and "thinkingConfig" in gen_cfg and attempt == 0:
+                if resp.status_code == 400 and "thinkingConfig" in gen_cfg and attempt < 2:
                     low_err = resp.text.lower()
                     if "thinking" in low_err:
-                        gen_cfg.pop("thinkingConfig", None)
+                        cur_lvl = (gen_cfg.get("thinkingConfig") or {}).get("thinkingLevel")
+                        if cur_lvl == "minimal":
+                            gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
+                            gen_cfg["maxOutputTokens"] = max(int(gen_cfg.get("maxOutputTokens") or 0), 1024)
+                        else:
+                            gen_cfg.pop("thinkingConfig", None)
                         continue
                 if not resp.ok:
                     raise ValueError(f"Gemini HTTP {resp.status_code}: {resp.text[:240]}")
@@ -487,21 +586,25 @@ class Config:
                     time.sleep(1.5 * (attempt + 1))
         raise RuntimeError(f"Gemini REST call failed: {last_err}")
 
-    # GPT / Gemini API 설정 (하위 호환 상수)
-    AI_MODEL_FAST = get_env_setting.__func__('AI_MODEL_FAST', 'gpt-6-luna')
-    AI_MODEL_MAIN = get_env_setting.__func__('AI_MODEL_MAIN', 'gpt-6-luna')
-    AI_MODEL_HIGH = get_env_setting.__func__('AI_MODEL_HIGH', 'gpt-6.1-terra')
+    # GPT / Gemini API 설정 (하위 호환 상수 · Core-Top-Tier Gemini-first)
+    AI_PROVIDER_PRIORITY = get_env_setting.__func__('AI_PROVIDER_PRIORITY', 'gemini')
+    AI_MODEL_FAST = get_env_setting.__func__('AI_MODEL_FAST', 'gemini-3.5-flash-lite')
+    AI_MODEL_MAIN = get_env_setting.__func__('AI_MODEL_MAIN', 'gemini-4-helium')
+    AI_MODEL_HIGH = get_env_setting.__func__('AI_MODEL_HIGH', 'gemini-4-carbon')
     AI_MODEL_FALLBACK_GEMINI = get_env_setting.__func__('AI_MODEL_FALLBACK_GEMINI', 'gemini-3.5-flash-lite')
-    AI_MODEL_HIGH_FALLBACK = get_env_setting.__func__('AI_MODEL_HIGH_FALLBACK', 'gemini-helium')
-    AI_MODEL_VIDEO = get_env_setting.__func__('AI_MODEL_VIDEO', 'gemini-3.5-flash-lite')
+    AI_MODEL_HIGH_FALLBACK = get_env_setting.__func__('AI_MODEL_HIGH_FALLBACK', 'gemini-4-carbon')
+    AI_MODEL_VIDEO = get_env_setting.__func__('AI_MODEL_VIDEO', 'gemini-4-helium')
     AI_MODEL_AUDIO = get_env_setting.__func__('AI_MODEL_AUDIO', 'gemini-3.5-flash-lite')
     AI_MODEL_AUDIO_FALLBACK = get_env_setting.__func__('AI_MODEL_AUDIO_FALLBACK', 'whisper-1')
     GEMINI_IMAGE_MODEL = get_env_setting.__func__('GEMINI_IMAGE_MODEL', 'gemini-3.1-flash-lite-image')
     AI_MODEL_TTS_PRIMARY = get_env_setting.__func__('AI_MODEL_TTS_PRIMARY', 'gemini-3.8-flash-lite-tts')
     AI_MODEL_TTS_FALLBACK = get_env_setting.__func__('AI_MODEL_TTS_FALLBACK', 'gemini-3.8-flash-tts')
+    AI_MODEL_OPENAI_FAST = get_env_setting.__func__('AI_MODEL_OPENAI_FAST', 'gpt-6-luna')
+    AI_MODEL_OPENAI_MAIN = get_env_setting.__func__('AI_MODEL_OPENAI_MAIN', 'gpt-6-luna')
+    AI_MODEL_OPENAI_HIGH = get_env_setting.__func__('AI_MODEL_OPENAI_HIGH', 'gpt-6.1-terra')
     AI_MAX_INPUT_CHARS = int(get_env_setting.__func__('AI_MAX_INPUT_CHARS', '180000') or '180000')
 
-    GPT_MODEL = AI_MODEL_MAIN
+    GPT_MODEL = AI_MODEL_OPENAI_MAIN
     GPT_MAX_TOKENS = 4000
     GPT_TEMPERATURE = 0.8
 
@@ -509,40 +612,50 @@ class Config:
     GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
     GEMINI_MODEL = get_env_setting.__func__('GEMINI_MODEL', AI_MODEL_FALLBACK_GEMINI)
 
-    # AI 모델 정보 (Option A: 2026-12-21 공식 단가 · 환율 1,335원 기준)
+    # AI 모델 정보 (Core-Top-Tier Gemini-first · 환율 1,400원 기준)
     AI_MODELS = {
-        "gpt-6-luna": {
-            "provider": "openai",
-            "name": "GPT-6 Luna (주력·초가성비)",
+        "gemini-4-helium": {
+            "provider": "gemini",
+            "name": "Gemini 4 Helium (주력·글쓰기/숏츠)",
             "context": "1M",
             "free": False,
-            "input_cost_per_1k_krw": 0.13,
-            "output_cost_per_1k_krw": 0.67,
+            "input_cost_per_1k_krw": 2.10,
+            "output_cost_per_1k_krw": 10.50,
+            "daily_limit": 1500,
+        },
+        "gemini-4-carbon": {
+            "provider": "gemini",
+            "name": "Gemini 4 Carbon (최상급·대련/뉴스/계획)",
+            "context": "1M",
+            "free": False,
+            "input_cost_per_1k_krw": 5.60,
+            "output_cost_per_1k_krw": 28.00,
+            "daily_limit": 1000,
         },
         "gemini-3.5-flash-lite": {
             "provider": "gemini",
-            "name": "Gemini 3.5 Flash-Lite (영상·녹취·폴백)",
+            "name": "Gemini 3.5 Flash-Lite (초고속·단순/폴백)",
             "context": "1M",
             "free": False,
-            "input_cost_per_1k_krw": 0.40,
-            "output_cost_per_1k_krw": 3.34,
+            "input_cost_per_1k_krw": 0.42,
+            "output_cost_per_1k_krw": 3.50,
             "daily_limit": 1500,
+        },
+        "gpt-6-luna": {
+            "provider": "openai",
+            "name": "GPT-6 Luna (OpenAI 백업·가성비)",
+            "context": "1M",
+            "free": False,
+            "input_cost_per_1k_krw": 0.14,
+            "output_cost_per_1k_krw": 0.70,
         },
         "gpt-6.1-terra": {
             "provider": "openai",
-            "name": "GPT-6.1 Terra (고난도·뉴스 팩트체크)",
+            "name": "GPT-6.1 Terra (OpenAI 백업·고난도)",
             "context": "1M",
             "free": False,
-            "input_cost_per_1k_krw": 1.34,
-            "output_cost_per_1k_krw": 6.68,
-        },
-        "gemini-helium": {
-            "provider": "gemini",
-            "name": "Gemini Helium (고난도 폴백)",
-            "context": "1M",
-            "free": False,
-            "input_cost_per_1k_krw": 2.00,
-            "output_cost_per_1k_krw": 10.01,
+            "input_cost_per_1k_krw": 1.40,
+            "output_cost_per_1k_krw": 7.00,
         },
     }
     

@@ -541,42 +541,61 @@ def _call_gemini_blog_parts(
 }}"""
 
     from config.config import Config
-    from modules.sns.sns_copywriter import get_ai_model
+
+    gem_main_model = Config.get_gemini_model_for_tier("main")
+    oai_main_model = Config.get_openai_model("main")
+
+    def _run_gem() -> str:
+        return Config.call_gemini_rest(
+            api_key=gemini_key,
+            model=gem_main_model,
+            user_parts=[{"text": prompt}],
+            temperature=0.45,
+            max_output_tokens=4200,
+            thinking_level="minimal",
+            response_mime_type="application/json",
+            timeout=50,
+        )
+
+    def _run_oai() -> str:
+        return Config.call_openai_chat_rest(
+            api_key=openai_key,
+            model=oai_main_model,
+            messages=[
+                {"role": "system", "content": "당신은 어린이 성장·발달 전문 지도자이자 숏폼 기획자입니다. 반드시 순수 JSON 객체만 출력하세요."},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=4200,
+            temperature=0.45,
+            reasoning_effort="low",
+            response_format={"type": "json_object"},
+            prompt_cache_key="lion_blog_to_shorts",
+            timeout=50,
+        )
 
     raw = ""
-    if openai_key:
-        try:
-            raw = Config.call_openai_chat_rest(
-                api_key=openai_key,
-                model=get_ai_model("main"),
-                messages=[
-                    {"role": "system", "content": "당신은 어린이 성장·발달 전문 지도자이자 숏폼 기획자입니다. 반드시 순수 JSON 객체만 출력하세요."},
-                    {"role": "user", "content": prompt},
-                ],
-                max_tokens=4200,
-                temperature=0.45,
-                reasoning_effort="low",
-                response_format={"type": "json_object"},
-                prompt_cache_key="lion_blog_to_shorts",
-                timeout=50,
-            )
-        except Exception as oai_ex:
-            print(f"[Step 2] [BlogToShorts] OpenAI 블로그 요약 실패(Gemini 폴백): {oai_ex}")
-
-    if not raw and gemini_key:
-        try:
-            raw = Config.call_gemini_rest(
-                api_key=gemini_key,
-                model=model_name,
-                user_parts=[{"text": prompt}],
-                temperature=0.45,
-                max_output_tokens=4200,
-                thinking_level="minimal",
-                response_mime_type="application/json",
-                timeout=50,
-            )
-        except Exception as ex:
-            print(f"[Step 2] [BlogToShorts] Gemini 블로그 요약 실패(오프라인 분할 폴백): {ex}")
+    if Config.prefer_gemini():
+        if gemini_key:
+            try:
+                raw = _run_gem()
+            except Exception as ex:
+                print(f"[Step 2] [BlogToShorts] Gemini 블로그 요약 실패(OpenAI 폴백 확인): {ex}")
+        if not raw and openai_key:
+            try:
+                raw = _run_oai()
+            except Exception as oai_ex:
+                print(f"[Step 2] [BlogToShorts] OpenAI 블로그 요약 실패(오프라인 분할 폴백): {oai_ex}")
+    else:
+        if openai_key:
+            try:
+                raw = _run_oai()
+            except Exception as oai_ex:
+                print(f"[Step 2] [BlogToShorts] OpenAI 블로그 요약 실패(Gemini 폴백): {oai_ex}")
+        if not raw and gemini_key:
+            try:
+                raw = _run_gem()
+            except Exception as ex:
+                print(f"[Step 2] [BlogToShorts] Gemini 블로그 요약 실패(오프라인 분할 폴백): {ex}")
 
     if not raw:
         return None

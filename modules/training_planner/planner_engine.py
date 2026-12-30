@@ -391,9 +391,17 @@ def _generate_training_pool(ai_handler, month: int, gym_profile: dict, age_categ
   "금": [ ... ]
 }}
 """
-    # Option A: structured monthly JSON prefers high tier (gpt-6.1-terra -> main -> gemini-helium)
+    # Core-Top-Tier structured monthly JSON: Gemini-first (gemini-4-carbon -> gemini-4-helium -> gemini-3.5-flash-lite)
     from config.config import Config
-    models_to_use = [Config.get_model("high"), Config.get_model("main"), Config.get_model("high_fallback")]
+    models_to_use = []
+    seed_models = (
+        [Config.get_model("high"), Config.get_model("main"), Config.get_model("fallback_gemini")]
+        if Config.prefer_gemini()
+        else [Config.get_model("high"), Config.get_model("main"), Config.get_model("high_fallback")]
+    )
+    for m_seed in seed_models:
+        if m_seed and m_seed not in models_to_use:
+            models_to_use.append(m_seed)
     if hasattr(ai_handler, 'selected_models') and ai_handler.selected_models:
         for m in ai_handler.selected_models:
             m_mig = Config.migrate_legacy_model(m)

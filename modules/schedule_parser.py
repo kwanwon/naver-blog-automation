@@ -134,46 +134,64 @@ def extract_text_from_file(file_path: str, openai_client) -> str:
                 raw_img = image_file.read()
                 base64_image = base64.b64encode(raw_img).decode('utf-8')
             extracted_text = ""
-            if openai_client is not None:
+            g_key = Config.get_env_setting("GEMINI_API_KEY", "")
+            mime = "image/png" if ext == "png" else "image/jpeg"
+            ocr_prompt = "이 이미지에 적힌 모든 행사, 일정, 수련 계획표 텍스트를 하나도 빠짐없이 정확하게 텍스트로 추출해주세요."
+
+            def _ocr_gemini() -> str:
+                if not g_key:
+                    return ""
+                return Config.call_gemini_rest(
+                    api_key=g_key,
+                    model=Config.get_gemini_model_for_tier("main"),
+                    user_parts=[
+                        {"inline_data": {"mime_type": mime, "data": base64_image}},
+                        {"text": ocr_prompt},
+                    ],
+                    temperature=0.0,
+                    max_output_tokens=4000,
+                    thinking_level="minimal",
+                    timeout=60,
+                )
+
+            def _ocr_openai() -> str:
+                if openai_client is None:
+                    return ""
+                return Config.call_openai_chat_sdk(
+                    client=openai_client,
+                    model=Config.get_openai_model("main"),
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": ocr_prompt},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:image/{ext};base64,{base64_image}"}
+                                }
+                            ]
+                        }
+                    ],
+                    max_tokens=4000,
+                    temperature=0.0,
+                    reasoning_effort="low",
+                    prompt_cache_key="lion_schedule_ocr",
+                )
+
+            if Config.prefer_gemini():
                 try:
-                    extracted_text = Config.call_openai_chat_sdk(
-                        client=openai_client,
-                        model=Config.get_model("main"),
-                        messages=[
-                            {
-                                "role": "user",
-                                "content": [
-                                    {"type": "text", "text": "이 이미지에 적힌 모든 행사, 일정, 수련 계획표 텍스트를 하나도 빠짐없이 정확하게 텍스트로 추출해주세요."},
-                                    {
-                                        "type": "image_url",
-                                        "image_url": {"url": f"data:image/{ext};base64,{base64_image}"}
-                                    }
-                                ]
-                            }
-                        ],
-                        max_tokens=4000,
-                        temperature=0.0,
-                        reasoning_effort="low",
-                        prompt_cache_key="lion_schedule_ocr",
-                    )
+                    extracted_text = _ocr_gemini()
+                except Exception as gem_err:
+                    print(f"⚠️ Gemini 비전 OCR 실패, OpenAI 폴백 시도: {gem_err}")
+                if not extracted_text and openai_client is not None:
+                    extracted_text = _ocr_openai()
+            else:
+                try:
+                    extracted_text = _ocr_openai()
                 except Exception as oai_err:
                     print(f"⚠️ OpenAI OCR 실패, Gemini 비전 폴백 시도: {oai_err}")
-            if not extracted_text:
-                g_key = Config.get_env_setting("GEMINI_API_KEY", "")
-                if g_key:
-                    mime = "image/png" if ext == "png" else "image/jpeg"
-                    extracted_text = Config.call_gemini_rest(
-                        api_key=g_key,
-                        model=Config.get_model("fallback_gemini"),
-                        user_parts=[
-                            {"inline_data": {"mime_type": mime, "data": base64_image}},
-                            {"text": "이 이미지에 적힌 모든 행사, 일정, 수련 계획표 텍스트를 하나도 빠짐없이 정확하게 텍스트로 추출해주세요."},
-                        ],
-                        temperature=0.0,
-                        max_output_tokens=4000,
-                        thinking_level="minimal",
-                        timeout=60,
-                    )
+                if not extracted_text and g_key:
+                    extracted_text = _ocr_gemini()
             print(f"✅ 이미지 텍스트 추출 완료 ({len(extracted_text)}자)")
             return extracted_text
         except Exception as e:
@@ -225,9 +243,22 @@ JSON 형식: [{{"date": "YYYY-MM-DD", "title": "내용1\\n내용2", "location": 
 
     try:
         from config.config import Config
-        high_models = [Config.get_model("high"), Config.get_model("high_fallback")]
+        if Config.prefer_gemini():
+            raw_high = [
+                Config.get_gemini_model_for_tier("high"),
+                Config.get_gemini_model_for_tier("main"),
+                Config.get_openai_model("high"),
+            ]
+        else:
+            raw_high = [
+                Config.get_openai_model("high"),
+                Config.get_gemini_model_for_tier("high"),
+            ]
+        high_models = []
+        for hm in raw_high:
+            if hm and hm not in high_models:
+                high_models.append(hm)
         if ai_handler and hasattr(ai_handler, 'ask'):
-            # Option A: high-accuracy structured JSON tier (gpt-6.1-terra -> gemini-helium)
             raw_response = ai_handler.ask(
                 user_prompt=user_message,
                 system_prompt=system_prompt,
@@ -237,7 +268,7 @@ JSON 형식: [{{"date": "YYYY-MM-DD", "title": "내용1\\n내용2", "location": 
         elif openai_client:
             raw_response = Config.call_openai_chat_sdk(
                 client=openai_client,
-                model=Config.get_model("high"),
+                model=Config.get_openai_model("high"),
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_message}

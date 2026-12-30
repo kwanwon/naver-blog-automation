@@ -1977,46 +1977,65 @@ def _locate_scoreboard_anchor_with_vision(
             "{\"found\": true, \"x0\": int, \"y0\": int, \"x1\": int, \"y1\": int} (all 0..1000, or found=false if absent)."
         )
         raw_j = ""
-        if openai_key:
-            try:
-                raw_j = Config.call_openai_chat_rest(
-                    api_key=openai_key,
-                    model=get_ai_model("main"),
-                    messages=[
-                        {"role": "system", "content": "Return ONLY valid JSON."},
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}", "detail": "high"}},
-                                {"type": "text", "text": loc_prompt},
-                            ],
-                        },
-                    ],
-                    max_tokens=200,
-                    temperature=0.0,
-                    reasoning_effort="low",
-                    response_format={"type": "json_object"},
-                    timeout=35,
-                )
-            except Exception:
-                raw_j = ""
-        if not raw_j and api_key:
-            try:
-                raw_j = Config.call_gemini_rest(
-                    api_key=api_key,
-                    model=get_gemini_model(),
-                    user_parts=[
-                        {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
-                        {"text": loc_prompt},
-                    ],
-                    temperature=0.0,
-                    max_output_tokens=200,
-                    thinking_level="low",
-                    response_mime_type="application/json",
-                    timeout=35,
-                )
-            except Exception:
-                raw_j = ""
+
+        def _loc_gem() -> str:
+            return Config.call_gemini_rest(
+                api_key=api_key,
+                model=Config.get_gemini_model_for_tier("main"),
+                user_parts=[
+                    {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
+                    {"text": loc_prompt},
+                ],
+                temperature=0.0,
+                max_output_tokens=512,
+                thinking_level="low",
+                response_mime_type="application/json",
+                timeout=35,
+            )
+
+        def _loc_oai() -> str:
+            return Config.call_openai_chat_rest(
+                api_key=openai_key,
+                model=Config.get_openai_model("main"),
+                messages=[
+                    {"role": "system", "content": "Return ONLY valid JSON."},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}", "detail": "high"}},
+                            {"type": "text", "text": loc_prompt},
+                        ],
+                    },
+                ],
+                max_tokens=200,
+                temperature=0.0,
+                reasoning_effort="low",
+                response_format={"type": "json_object"},
+                timeout=35,
+            )
+
+        if Config.prefer_gemini():
+            if api_key:
+                try:
+                    raw_j = _loc_gem()
+                except Exception:
+                    raw_j = ""
+            if not raw_j and openai_key:
+                try:
+                    raw_j = _loc_oai()
+                except Exception:
+                    raw_j = ""
+        else:
+            if openai_key:
+                try:
+                    raw_j = _loc_oai()
+                except Exception:
+                    raw_j = ""
+            if not raw_j and api_key:
+                try:
+                    raw_j = _loc_gem()
+                except Exception:
+                    raw_j = ""
         if not raw_j:
             return None
         parsed = json.loads(_strip_json_fences(raw_j))
@@ -2229,48 +2248,66 @@ def _scan_scoreboard_timeline_with_vision(
 
         def _read_sb_sheet(b64_sh: str) -> Optional[Dict[str, Any]]:
             raw_j = ""
-            if openai_key:
-                try:
-                    raw_j = Config.call_openai_chat_rest(
-                        api_key=openai_key,
-                        model=get_ai_model("main"),
-                        messages=[
-                            {"role": "system", "content": "Return ONLY valid JSON."},
-                            {
-                                "role": "user",
-                                "content": [
-                                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_sh}", "detail": "high"}},
-                                    {"type": "text", "text": sb_prompt},
-                                ],
-                            },
-                        ],
-                        max_tokens=1500,
-                        temperature=0.0,
-                        reasoning_effort="low",
-                        response_format={"type": "json_object"},
-                        prompt_cache_key="lion_reel_sb_timeline",
-                        timeout=60,
-                    )
-                except Exception as oai_err:
-                    print(f"[Step 2] [ReelEditor] 전광판 타임라인 OpenAI 실패(Gemini 폴백): {oai_err}")
 
-            if not raw_j and api_key:
-                try:
-                    raw_j = Config.call_gemini_rest(
-                        api_key=api_key,
-                        model=get_gemini_model(),
-                        user_parts=[
-                            {"inline_data": {"mime_type": "image/jpeg", "data": b64_sh}},
-                            {"text": sb_prompt},
-                        ],
-                        temperature=0.0,
-                        max_output_tokens=1500,
-                        thinking_level="low",
-                        response_mime_type="application/json",
-                        timeout=60,
-                    )
-                except Exception as gem_err:
-                    print(f"[Step 2] [ReelEditor] 전광판 타임라인 Gemini 실패: {gem_err}")
+            def _sb_gem() -> str:
+                return Config.call_gemini_rest(
+                    api_key=api_key,
+                    model=Config.get_gemini_model_for_tier("main"),
+                    user_parts=[
+                        {"inline_data": {"mime_type": "image/jpeg", "data": b64_sh}},
+                        {"text": sb_prompt},
+                    ],
+                    temperature=0.0,
+                    max_output_tokens=1500,
+                    thinking_level="low",
+                    response_mime_type="application/json",
+                    timeout=60,
+                )
+
+            def _sb_oai() -> str:
+                return Config.call_openai_chat_rest(
+                    api_key=openai_key,
+                    model=Config.get_openai_model("main"),
+                    messages=[
+                        {"role": "system", "content": "Return ONLY valid JSON."},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_sh}", "detail": "high"}},
+                                {"type": "text", "text": sb_prompt},
+                            ],
+                        },
+                    ],
+                    max_tokens=1500,
+                    temperature=0.0,
+                    reasoning_effort="low",
+                    response_format={"type": "json_object"},
+                    prompt_cache_key="lion_reel_sb_timeline",
+                    timeout=60,
+                )
+
+            if Config.prefer_gemini():
+                if api_key:
+                    try:
+                        raw_j = _sb_gem()
+                    except Exception as gem_err:
+                        print(f"[Step 2] [ReelEditor] 전광판 타임라인 Gemini 실패(OpenAI 폴백 확인): {gem_err}")
+                if not raw_j and openai_key:
+                    try:
+                        raw_j = _sb_oai()
+                    except Exception as oai_err:
+                        print(f"[Step 2] [ReelEditor] 전광판 타임라인 OpenAI 실패: {oai_err}")
+            else:
+                if openai_key:
+                    try:
+                        raw_j = _sb_oai()
+                    except Exception as oai_err:
+                        print(f"[Step 2] [ReelEditor] 전광판 타임라인 OpenAI 실패(Gemini 폴백): {oai_err}")
+                if not raw_j and api_key:
+                    try:
+                        raw_j = _sb_gem()
+                    except Exception as gem_err:
+                        print(f"[Step 2] [ReelEditor] 전광판 타임라인 Gemini 실패: {gem_err}")
             if not raw_j:
                 return None
             try:
@@ -3239,46 +3276,14 @@ def _refine_and_verify_match_highlights(
                 "Return ONLY valid JSON: {\"reviews\": [...]}"
             )
             raw_json = ""
-            if openai_key:
-                try:
-                    content_parts: List[Dict[str, Any]] = [
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": f"data:image/jpeg;base64,{base64.b64encode(sheet_bytes).decode('ascii')}",
-                                "detail": "high",
-                            },
-                        },
-                        {"type": "text", "text": sheet_prompt},
-                    ]
-                    raw_json = Config.call_openai_chat_rest(
-                        api_key=openai_key,
-                        model=get_ai_model("main"),
-                        messages=[
-                            {
-                                "role": "system",
-                                "content": "Return ONLY a valid JSON object with key 'reviews' (list of objects).",
-                            },
-                            {"role": "user", "content": content_parts},
-                        ],
-                        max_tokens=1500,
-                        temperature=0.1,
-                        reasoning_effort="low",
-                        response_format={"type": "json_object"},
-                        prompt_cache_key="lion_reel_verify",
-                        timeout=60,
-                    )
-                except Exception as oai_err:
-                    print(f"[Step 2] [ReelEditor] 2차 OpenAI 정밀 검수 시트 {sheet_idx + 1} 실패(Gemini 폴백): {oai_err}")
-
-            if not raw_json and api_key:
+            def _ver_gem() -> str:
                 g_parts: List[Dict[str, Any]] = [
                     {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(sheet_bytes).decode("ascii")}},
                     {"text": sheet_prompt},
                 ]
-                raw_json = Config.call_gemini_rest(
+                return Config.call_gemini_rest(
                     api_key=api_key,
-                    model=get_gemini_model(),
+                    model=Config.get_gemini_model_for_tier("main"),
                     user_parts=g_parts,
                     temperature=0.1,
                     max_output_tokens=2048,
@@ -3286,6 +3291,52 @@ def _refine_and_verify_match_highlights(
                     response_mime_type="application/json",
                     timeout=60,
                 )
+
+            def _ver_oai() -> str:
+                content_parts: List[Dict[str, Any]] = [
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/jpeg;base64,{base64.b64encode(sheet_bytes).decode('ascii')}",
+                            "detail": "high",
+                        },
+                    },
+                    {"text": sheet_prompt},
+                ]
+                return Config.call_openai_chat_rest(
+                    api_key=openai_key,
+                    model=Config.get_openai_model("main"),
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": "Return ONLY a valid JSON object with key 'reviews' (list of objects).",
+                        },
+                        {"role": "user", "content": content_parts},
+                    ],
+                    max_tokens=1500,
+                    temperature=0.1,
+                    reasoning_effort="low",
+                    response_format={"type": "json_object"},
+                    prompt_cache_key="lion_reel_verify",
+                    timeout=60,
+                )
+
+            if Config.prefer_gemini():
+                if api_key:
+                    try:
+                        raw_json = _ver_gem()
+                    except Exception as gem_err:
+                        print(f"[Step 2] [ReelEditor] 2차 Gemini 정밀 검수 시트 {sheet_idx + 1} 실패(OpenAI 폴백 확인): {gem_err}")
+                if not raw_json and openai_key:
+                    raw_json = _ver_oai()
+            else:
+                if openai_key:
+                    try:
+                        raw_json = _ver_oai()
+                    except Exception as oai_err:
+                        print(f"[Step 2] [ReelEditor] 2차 OpenAI 정밀 검수 시트 {sheet_idx + 1} 실패(Gemini 폴백): {oai_err}")
+                if not raw_json and api_key:
+                    raw_json = _ver_gem()
             if not raw_json:
                 return []
             try:
@@ -4026,50 +4077,69 @@ def _inspect_scoring_impacts_with_vision(
             b_prompt = _build_micro_prompt(batch_indices)
             b_imgs = [cut_images_b64[gi] for gi in batch_indices]
             raw_json_b = ""
-            if openai_key:
-                try:
-                    user_content: List[Dict[str, Any]] = [
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}", "detail": "high"}}
-                        for img_b64 in b_imgs
-                    ]
-                    user_content.append({"type": "text", "text": b_prompt})
-                    raw_json_b = Config.call_openai_chat_rest(
-                        api_key=openai_key,
-                        model=get_ai_model("high"),
-                        messages=[
-                            {"role": "system", "content": "Return ONLY valid JSON with key 'cuts'."},
-                            {"role": "user", "content": user_content},
-                        ],
-                        max_tokens=2000 if any_strike_first else 1600,
-                        temperature=0.0,
-                        reasoning_effort="medium" if any_strike_first else "low",
-                        response_format={"type": "json_object"},
-                        prompt_cache_key="lion_reel_impact_micro",
-                        timeout=120,
-                    )
-                except Exception as oai_err:
-                    print(f"[Step 2] [ReelEditor] 임팩트 현미경 OpenAI 실패(Gemini 폴백): {oai_err}")
 
-            if not raw_json_b and api_key:
-                try:
-                    gem_parts: List[Dict[str, Any]] = [
-                        {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}}
-                        for img_b64 in b_imgs
-                    ]
-                    gem_parts.append({"text": b_prompt})
-                    raw_json_b = Config.call_gemini_rest(
-                        api_key=api_key,
-                        model=get_gemini_model(),
-                        user_parts=gem_parts,
-                        temperature=0.0,
-                        max_output_tokens=2000 if any_strike_first else 1800,
-                        thinking_level="medium" if any_strike_first else "low",
-                        response_mime_type="application/json",
-                        timeout=90,
-                    )
-                except Exception as gem_err:
-                    print(f"[Step 2] [ReelEditor] 임팩트 현미경 Gemini 실패: {gem_err}")
-                    raw_json_b = ""
+            def _micro_gem() -> str:
+                gem_parts: List[Dict[str, Any]] = [
+                    {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}}
+                    for img_b64 in b_imgs
+                ]
+                gem_parts.append({"text": b_prompt})
+                return Config.call_gemini_rest(
+                    api_key=api_key,
+                    model=Config.get_gemini_model_for_tier("high"),
+                    user_parts=gem_parts,
+                    temperature=0.0,
+                    max_output_tokens=2000 if any_strike_first else 1800,
+                    thinking_level="medium" if any_strike_first else "low",
+                    response_mime_type="application/json",
+                    timeout=90,
+                )
+
+            def _micro_oai() -> str:
+                user_content: List[Dict[str, Any]] = [
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}", "detail": "high"}}
+                    for img_b64 in b_imgs
+                ]
+                user_content.append({"type": "text", "text": b_prompt})
+                return Config.call_openai_chat_rest(
+                    api_key=openai_key,
+                    model=Config.get_openai_model("high"),
+                    messages=[
+                        {"role": "system", "content": "Return ONLY valid JSON with key 'cuts'."},
+                        {"role": "user", "content": user_content},
+                    ],
+                    max_tokens=2000 if any_strike_first else 1600,
+                    temperature=0.0,
+                    reasoning_effort="medium" if any_strike_first else "low",
+                    response_format={"type": "json_object"},
+                    prompt_cache_key="lion_reel_impact_micro",
+                    timeout=120,
+                )
+
+            if Config.prefer_gemini():
+                if api_key:
+                    try:
+                        raw_json_b = _micro_gem()
+                    except Exception as gem_err:
+                        print(f"[Step 2] [ReelEditor] 임팩트 현미경 Gemini 실패(OpenAI 폴백 확인): {gem_err}")
+                if not raw_json_b and openai_key:
+                    try:
+                        raw_json_b = _micro_oai()
+                    except Exception as oai_err:
+                        print(f"[Step 2] [ReelEditor] 임팩트 현미경 OpenAI 실패: {oai_err}")
+                        raw_json_b = ""
+            else:
+                if openai_key:
+                    try:
+                        raw_json_b = _micro_oai()
+                    except Exception as oai_err:
+                        print(f"[Step 2] [ReelEditor] 임팩트 현미경 OpenAI 실패(Gemini 폴백): {oai_err}")
+                if not raw_json_b and api_key:
+                    try:
+                        raw_json_b = _micro_gem()
+                    except Exception as gem_err:
+                        print(f"[Step 2] [ReelEditor] 임팩트 현미경 Gemini 실패: {gem_err}")
+                        raw_json_b = ""
             if not raw_json_b:
                 return {}
             try:
@@ -6106,42 +6176,11 @@ def select_action_timestamps_with_vision(
         from modules.sns.sns_copywriter import get_ai_model
 
         raw_json = ""
-        if openai_key:
-            try:
-                content_parts: List[Dict[str, Any]] = [
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(s).decode('ascii')}", "detail": "low"}}
-                    for s in sheets
-                ]
-                content_parts.append({"type": "text", "text": prompt})
-                raw_json = Config.call_openai_chat_rest(
-                    api_key=openai_key,
-                    model=get_ai_model("main"),
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": (
-                                "Return ONLY a valid JSON object with exact keys: "
-                                "preset ('action_match'|'kids_play'|'growth_warm'), "
-                                "action_tile_ids (list of int tile IDs), "
-                                "climax_tile_id (int), finish_tile_id (int), scene_summary (Korean string)."
-                            ),
-                        },
-                        {"role": "user", "content": content_parts},
-                    ],
-                    max_tokens=1000,
-                    temperature=0.1,
-                    reasoning_effort="low",
-                    response_format={"type": "json_object"},
-                    prompt_cache_key="lion_reel_director",
-                    timeout=45,
-                )
-            except Exception as oai_err:
-                print(f"[Step 2] [ReelEditor] OpenAI 비전 타임라인 감독 실패(Gemini 폴백): {oai_err}")
 
-        if not raw_json and api_key:
-            raw_json = Config.call_gemini_rest(
+        def _dir_gem() -> str:
+            return Config.call_gemini_rest(
                 api_key=api_key,
-                model=get_gemini_model(),
+                model=Config.get_gemini_model_for_tier("main"),
                 user_parts=parts,
                 temperature=0.1,
                 max_output_tokens=2048,
@@ -6150,6 +6189,52 @@ def select_action_timestamps_with_vision(
                 response_schema=response_schema,
                 timeout=45,
             )
+
+        def _dir_oai() -> str:
+            content_parts: List[Dict[str, Any]] = [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(s).decode('ascii')}", "detail": "low"}}
+                for s in sheets
+            ]
+            content_parts.append({"type": "text", "text": prompt})
+            return Config.call_openai_chat_rest(
+                api_key=openai_key,
+                model=Config.get_openai_model("main"),
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "Return ONLY a valid JSON object with exact keys: "
+                            "preset ('action_match'|'kids_play'|'growth_warm'), "
+                            "action_tile_ids (list of int tile IDs), "
+                            "climax_tile_id (int), finish_tile_id (int), scene_summary (Korean string)."
+                        ),
+                    },
+                    {"role": "user", "content": content_parts},
+                ],
+                max_tokens=1000,
+                temperature=0.1,
+                reasoning_effort="low",
+                response_format={"type": "json_object"},
+                prompt_cache_key="lion_reel_director",
+                timeout=45,
+            )
+
+        if Config.prefer_gemini():
+            if api_key:
+                try:
+                    raw_json = _dir_gem()
+                except Exception as gem_err:
+                    print(f"[Step 2] [ReelEditor] Gemini 비전 타임라인 감독 실패(OpenAI 폴백 확인): {gem_err}")
+            if not raw_json and openai_key:
+                raw_json = _dir_oai()
+        else:
+            if openai_key:
+                try:
+                    raw_json = _dir_oai()
+                except Exception as oai_err:
+                    print(f"[Step 2] [ReelEditor] OpenAI 비전 타임라인 감독 실패(Gemini 폴백): {oai_err}")
+            if not raw_json and api_key:
+                raw_json = _dir_gem()
         if not raw_json:
             return None
         parsed = json.loads(_strip_json_fences(raw_json))
@@ -6960,42 +7045,11 @@ def _analyze_reel_copy_with_vision(
         from modules.sns.sns_copywriter import get_ai_model
 
         raw_json = ""
-        if openai_key:
-            try:
-                content_parts: List[Dict[str, Any]] = [
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(f).decode('ascii')}", "detail": "low"}}
-                    for f in frames
-                ]
-                content_parts.append({"type": "text", "text": prompt})
-                raw_json = Config.call_openai_chat_rest(
-                    api_key=openai_key,
-                    model=get_ai_model("main"),
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": (
-                                "Return ONLY a valid JSON object with exact keys: "
-                                "preset ('action_match'|'kids_play'|'growth_warm'), "
-                                "hook_text (string), scene_captions (list of strings), "
-                                "ending_text (string), title (string), caption (string), hashtags (list of strings)."
-                            ),
-                        },
-                        {"role": "user", "content": content_parts},
-                    ],
-                    max_tokens=1200,
-                    temperature=0.45,
-                    reasoning_effort="low",
-                    response_format={"type": "json_object"},
-                    prompt_cache_key="lion_reel_copy",
-                    timeout=35,
-                )
-            except Exception as oai_err:
-                print(f"[Step 2] [ReelEditor] OpenAI 릴스 카피 실패(Gemini 폴백): {oai_err}")
 
-        if not raw_json and api_key:
-            raw_json = Config.call_gemini_rest(
+        def _copy_gem() -> str:
+            return Config.call_gemini_rest(
                 api_key=api_key,
-                model=get_gemini_model(),
+                model=Config.get_gemini_model_for_tier("main"),
                 user_parts=parts,
                 temperature=0.45,
                 max_output_tokens=2048,
@@ -7004,6 +7058,52 @@ def _analyze_reel_copy_with_vision(
                 response_schema=response_schema,
                 timeout=35,
             )
+
+        def _copy_oai() -> str:
+            content_parts: List[Dict[str, Any]] = [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(f).decode('ascii')}", "detail": "low"}}
+                for f in frames
+            ]
+            content_parts.append({"type": "text", "text": prompt})
+            return Config.call_openai_chat_rest(
+                api_key=openai_key,
+                model=Config.get_openai_model("main"),
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "Return ONLY a valid JSON object with exact keys: "
+                            "preset ('action_match'|'kids_play'|'growth_warm'), "
+                            "hook_text (string), scene_captions (list of strings), "
+                            "ending_text (string), title (string), caption (string), hashtags (list of strings)."
+                        ),
+                    },
+                    {"role": "user", "content": content_parts},
+                ],
+                max_tokens=1200,
+                temperature=0.45,
+                reasoning_effort="low",
+                response_format={"type": "json_object"},
+                prompt_cache_key="lion_reel_copy",
+                timeout=35,
+            )
+
+        if Config.prefer_gemini():
+            if api_key:
+                try:
+                    raw_json = _copy_gem()
+                except Exception as gem_err:
+                    print(f"[Step 2] [ReelEditor] Gemini 릴스 카피 실패(OpenAI 폴백 확인): {gem_err}")
+            if not raw_json and openai_key:
+                raw_json = _copy_oai()
+        else:
+            if openai_key:
+                try:
+                    raw_json = _copy_oai()
+                except Exception as oai_err:
+                    print(f"[Step 2] [ReelEditor] OpenAI 릴스 카피 실패(Gemini 폴백): {oai_err}")
+            if not raw_json and api_key:
+                raw_json = _copy_gem()
         if not raw_json:
             return fallback
         parsed = json.loads(_strip_json_fences(raw_json))

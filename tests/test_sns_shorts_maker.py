@@ -5343,7 +5343,7 @@ class TestShortsEngine(unittest.TestCase):
         call_url = mock_post.call_args.args[0]
         call_headers = mock_post.call_args.kwargs.get("headers") or {}
         call_json = mock_post.call_args.kwargs.get("json") or {}
-        self.assertIn("gemini-3.5-flash-lite", call_url)
+        self.assertIn("gemini-4-helium", call_url)
         self.assertNotIn("gemini-2.5-flash", call_url)
         self.assertNotIn("?key=", call_url)
         self.assertEqual(call_headers.get("x-goog-api-key"), "fake-key-123")
@@ -8395,7 +8395,7 @@ class TestShortsEngine(unittest.TestCase):
         self.assertEqual(Config.migrate_legacy_model("gpt-4o-mini"), "gpt-6-luna")
         self.assertEqual(Config.migrate_legacy_model("gpt-3.5-turbo"), "gpt-6-luna")
         self.assertEqual(Config.migrate_legacy_model("gpt-4o"), "gpt-6.1-terra")
-        self.assertEqual(Config.migrate_legacy_model("gemini-4-hydrogen"), "gemini-helium")
+        self.assertEqual(Config.migrate_legacy_model("gemini-4-hydrogen"), "gemini-4-helium")
 
         # 2) OpenAI GPT-6 kwargs: max_completion_tokens, reasoning_effort, temperature omission when effort != none
         kw_none = Config.build_openai_chat_kwargs(
@@ -8444,6 +8444,42 @@ class TestShortsEngine(unittest.TestCase):
         self.assertNotIn("thinkingBudget", sent_cfg)
         self.assertEqual(mock_gem_post.call_args.kwargs["headers"]["x-goog-api-key"], "fake_g")
 
+        # 3b) Gemini REST auto-promotes thinking_level="minimal" -> "low" and guarantees maxOutputTokens >= 1024 on heavy thinkers
+        for heavy_m in ("gemini-4-carbon", "gemini-4-neon", "gemini-3.1-pro-preview", "gemini-3.8-flash"):
+            with patch("requests.post", return_value=fake_gem_resp) as mock_heavy_post:
+                out_h = Config.call_gemini_rest(
+                    api_key="fake_g",
+                    model=heavy_m,
+                    user_parts=[{"text": "ping"}],
+                    max_output_tokens=200,
+                    thinking_level="minimal",
+                    response_mime_type="application/json",
+                )
+            self.assertEqual(out_h, '{"ok": true}')
+            h_cfg = mock_heavy_post.call_args.kwargs["json"]["generationConfig"]
+            self.assertEqual(h_cfg["thinkingConfig"], {"thinkingLevel": "low"}, msg=heavy_m)
+            self.assertGreaterEqual(h_cfg["maxOutputTokens"], 1024, msg=heavy_m)
+
+        # 3c) Core-Top-Tier default getters guarantee OpenAI never gets gemini-* IDs
+        with patch.dict(
+            _os.environ,
+            {
+                "AI_PROVIDER_PRIORITY": "gemini",
+                "AI_MODEL_FAST": "gemini-3.5-flash-lite",
+                "AI_MODEL_MAIN": "gemini-4-helium",
+                "AI_MODEL_HIGH": "gemini-4-carbon",
+                "AI_MODEL_VIDEO": "gemini-4-helium",
+                "AI_MODEL_HIGH_FALLBACK": "gemini-4-carbon",
+            },
+        ):
+            self.assertEqual(Config.get_model("fast"), "gemini-3.5-flash-lite")
+            self.assertEqual(Config.get_model("main"), "gemini-4-helium")
+            self.assertEqual(Config.get_model("high"), "gemini-4-carbon")
+            self.assertEqual(Config.get_model("video"), "gemini-4-helium")
+            self.assertEqual(Config.get_openai_model("fast"), "gpt-6-luna")
+            self.assertEqual(Config.get_openai_model("main"), "gpt-6-luna")
+            self.assertEqual(Config.get_openai_model("high"), "gpt-6.1-terra")
+
         # 4) News context indexer preserves key legal/evidence section when > 32,000 chars
         filler = "\n=== 일반 잡담 ===\n" + ("무관한 내용 " * 6000)
         evidence = "\n=== 징계 결정서 ===\n공식 규정 제12조 위반 및 소청 결정 사항 확인\n"
@@ -8454,11 +8490,13 @@ class TestShortsEngine(unittest.TestCase):
         self.assertIn("징계 결정서", indexed)
         self.assertIn("사건 개요", indexed)
 
-        # 5) News Pass-1 + Pass-2 share identical system source prefix & prompt_cache_key on gpt-6.1-terra, fallback to gemini-helium
-        oai_calls = []
-        def _fake_oai_rest(**kw):
-            oai_calls.append(kw)
-            if len(oai_calls) == 1:
+        # 5) News Pass-1 + Pass-2 run Gemini-first on gemini-4-carbon, fallback to gpt-6.1-terra on failure
+        gem_calls = []
+        oai_fb_calls = []
+
+        def _fake_gem_news(**kw):
+            gem_calls.append(kw)
+            if len(gem_calls) == 1:
                 return _json.dumps({
                     "series_name": "테스트 사건",
                     "official_event_name": "전국대회",
@@ -8483,7 +8521,11 @@ class TestShortsEngine(unittest.TestCase):
                         }],
                     }],
                 }, ensure_ascii=False)
-            raise RuntimeError("simulated OpenAI outage for Pass-2")
+            raise RuntimeError("simulated Gemini outage for Pass-2")
+
+        def _fake_oai_fb(**kw):
+            oai_fb_calls.append(kw)
+            return fake_helium_json
 
         fake_helium_json = _json.dumps({
             "episodes": [{
@@ -8510,9 +8552,10 @@ class TestShortsEngine(unittest.TestCase):
         }, ensure_ascii=False)
 
         with (
+            patch.dict(_os.environ, {"AI_PROVIDER_PRIORITY": "gemini", "AI_MODEL_HIGH": "gemini-4-carbon"}),
             patch("modules.sns.news_researcher._resolve_api_keys", return_value=("fake_g", "fake_o")),
-            patch("config.config.Config.call_openai_chat_rest", side_effect=_fake_oai_rest),
-            patch("modules.sns.news_researcher._gemini_generate_content", return_value=fake_helium_json) as mock_gem_fb,
+            patch("modules.sns.news_researcher._gemini_generate_content", side_effect=_fake_gem_news),
+            patch("config.config.Config.call_openai_chat_rest", side_effect=_fake_oai_fb),
         ):
             res = nr.plan_case_storyline(
                 case_info={"summary_text": "공식 결정서 내용 요약", "asset_inventory_text": "", "media_paths": [], "folder": "/tmp/case"},
@@ -8520,14 +8563,35 @@ class TestShortsEngine(unittest.TestCase):
                 target_episodes=1,
                 run_fact_check=True,
             )
-        self.assertEqual(len(oai_calls), 2)
-        self.assertEqual(oai_calls[0]["model"], "gpt-6.1-terra")
-        self.assertEqual(oai_calls[1]["model"], "gpt-6.1-terra")
-        self.assertEqual(oai_calls[0]["prompt_cache_key"], oai_calls[1]["prompt_cache_key"])
-        self.assertEqual(oai_calls[0]["messages"][0]["content"], oai_calls[1]["messages"][0]["content"])
-        self.assertEqual(mock_gem_fb.call_args.kwargs["model"], "gemini-helium")
-        self.assertEqual(mock_gem_fb.call_args.kwargs["thinking_level"], "medium")
+        self.assertEqual(len(gem_calls), 2)
+        self.assertEqual(gem_calls[0]["model"], "gemini-4-carbon")
+        self.assertEqual(gem_calls[1]["model"], "gemini-4-carbon")
+        self.assertEqual(gem_calls[0]["system_instruction"], gem_calls[1]["system_instruction"])
+        self.assertEqual(gem_calls[1]["thinking_level"], "medium")
+        self.assertEqual(len(oai_fb_calls), 1)
+        self.assertEqual(oai_fb_calls[0]["model"], "gpt-6.1-terra")
         self.assertEqual(len(res["storyboards"]), 1)
+
+        # 5b) Explicit AI_PROVIDER_PRIORITY=openai keeps OpenAI-first on gpt-6.1-terra -> Gemini fallback
+        oai_calls = []
+
+        def _fake_oai_first(**kw):
+            oai_calls.append(kw)
+            raise RuntimeError("simulated OpenAI outage")
+
+        with (
+            patch.dict(_os.environ, {"AI_PROVIDER_PRIORITY": "openai", "AI_MODEL_HIGH": "gemini-4-carbon", "AI_MODEL_HIGH_FALLBACK": "gemini-4-carbon"}),
+            patch("modules.sns.news_researcher._resolve_api_keys", return_value=("fake_g", "fake_o")),
+            patch("config.config.Config.call_openai_chat_rest", side_effect=_fake_oai_first),
+            patch("modules.sns.news_researcher._gemini_generate_content", return_value=fake_helium_json) as mock_gem_fb,
+        ):
+            nr.audit_series_facts(
+                episodes_payload={"episodes": [{"episode_number": 1, "scenes": []}]},
+                source_text="원본",
+                official_event_name="전국대회",
+            )
+        self.assertEqual(oai_calls[0]["model"], "gpt-6.1-terra")
+        self.assertEqual(mock_gem_fb.call_args.kwargs["model"], "gemini-4-carbon")
 
         # 6) Env var override dynamically switches model selection without code changes
         with patch.dict(_os.environ, {"AI_MODEL_MAIN": "gpt-6.1-sol", "AI_MODEL_VIDEO": "gemini-helium"}):
@@ -8588,12 +8652,13 @@ class TestShortsEngine(unittest.TestCase):
             ):
                 return AIHandler(use_dummy=False)
 
-        # 9-a) Both OpenAI + Gemini keys present
+        # 9-a) Both OpenAI + Gemini keys present -> Gemini-first Core-Top-Tier
         h_both = _init_handler_with({"selected_models": ["gpt-6-luna"], "api_key": "sk-test", "gemini_api_key": "g-test"})
         self.assertEqual(h_both.blog_expert.api_key, "sk-test")
         self.assertIsNotNone(h_both.blog_expert.openai_client)
-        self.assertEqual(h_both.selected_models[0], "gpt-6-luna")
+        self.assertEqual(h_both.selected_models[0], "gemini-4-helium")
         self.assertIn("gemini-3.5-flash-lite", h_both.selected_models)
+        self.assertIn("gpt-6-luna", h_both.selected_models)
 
         # 9-b) Gemini-only (no OpenAI key)
         h_gem = _init_handler_with({"selected_models": ["gemini-3.5-flash-lite"], "api_key": "", "gemini_api_key": "g-test"})
@@ -9412,8 +9477,8 @@ class TestShortsEngine(unittest.TestCase):
             )
         from config.config import Config
         self.assertEqual(mock_oai_micro.call_count, 2)
-        self.assertEqual(mock_oai_micro.call_args_list[0].kwargs.get("model"), Config.get_model("main"))
-        self.assertEqual(mock_oai_micro.call_args_list[1].kwargs.get("model"), Config.get_model("high"))
+        self.assertEqual(mock_oai_micro.call_args_list[0].kwargs.get("model"), Config.get_openai_model("main"))
+        self.assertEqual(mock_oai_micro.call_args_list[1].kwargs.get("model"), Config.get_openai_model("high"))
         # Warning foul at 41s dropped; remaining 3 action cuts + ceremony = 4
         self.assertEqual(len(ver), 4)
         self.assertFalse(any(39.0 <= c["start_sec"] <= 43.0 for c in ver))
@@ -12764,6 +12829,183 @@ class TestShortsEngine(unittest.TestCase):
             sp1 = json.load(sf)
         self.assertIn("226만 개", " ".join(sp1["items"]))
         self.assertNotIn("서핑", sp1["title"] + " ".join(sp1["items"]))
+
+
+    def test_gemini_first_core_top_tier_routing_zero_openai_calls(self):
+        """With both Gemini and OpenAI keys active, Gemini-first routing hits exact Core-Top-Tier models and makes 0 OpenAI calls."""
+        import json as _json
+        import os as _os
+        from unittest.mock import MagicMock, patch
+        from config.config import Config
+        from modules.sns import blog_to_shorts as b2s
+        from modules.sns import comment_manager as cm
+        from modules.sns import privacy_blur as pb
+        from modules.sns import reel_editor as re_mod
+        from modules.sns import shorts_pipeline as sp
+        from modules.sns.models import SceneItem, ShortsStoryboard
+        from modules.sns.sns_copywriter import ShortsCopywriter
+        from modules.news_poster import ai_generator as news_ai
+
+        gem_env = {
+            "AI_PROVIDER_PRIORITY": "gemini",
+            "AI_MODEL_FAST": "gemini-3.5-flash-lite",
+            "AI_MODEL_MAIN": "gemini-4-helium",
+            "AI_MODEL_HIGH": "gemini-4-carbon",
+            "AI_MODEL_VIDEO": "gemini-4-helium",
+            "AI_MODEL_HIGH_FALLBACK": "gemini-4-carbon",
+            "AI_MODEL_FALLBACK_GEMINI": "gemini-3.5-flash-lite",
+        }
+        gem_models_seen = []
+
+        def _fail_oai(*_a, **_kw):
+            raise AssertionError("OpenAI MUST NOT be called when Gemini succeeds in Gemini-first mode!")
+
+        def _record_gem(**kw):
+            gem_models_seen.append(kw.get("model"))
+            return _json.dumps({
+                "parts": [{"part_number": 1, "scenes": [{"caption": "A", "narration": "테스트입니다.", "photo_index": 0}]}],
+                "scenes": [{"index": 0, "caption": "A", "narration": "압축 테스트."}],
+                "hook_text": "훅",
+                "scene_captions": ["A"],
+                "scene_narrations": ["테스트"],
+                "ending_cta": "마무리",
+                "title": "제목 #Shorts",
+                "description": "설명",
+                "hashtags": ["합기도"],
+                "mood": "warm",
+                "priority": "green",
+                "reason": "응원",
+                "suggested_reply": "감사합니다!",
+                "is_public_event": False,
+                "blur_ids": [],
+                "preset": "action_match",
+                "action_tile_ids": [1],
+                "climax_tile_id": 1,
+                "finish_tile_id": 1,
+                "scene_summary": "대련",
+                "thumbnail_title": "대련",
+                "thumbnail_subtitle": "확인",
+                "ending_text": "끝",
+                "caption": "본문",
+                "cuts": [{"cut": 1, "has_score": True, "landed": True, "impact_sec": 1.0}],
+            }, ensure_ascii=False)
+
+        with (
+            patch.dict(_os.environ, gem_env),
+            patch("config.config.Config.call_openai_chat_rest", side_effect=_fail_oai),
+            patch("config.config.Config.call_openai_chat_sdk", side_effect=_fail_oai),
+            patch("config.config.Config.call_gemini_rest", side_effect=_record_gem),
+            patch("modules.sns.blog_to_shorts._resolve_api_keys", return_value=("fake_g", "fake_o")),
+            patch("modules.sns.shorts_pipeline._resolve_api_keys", return_value=("fake_g", "fake_o")),
+            patch("modules.sns.comment_manager._resolve_api_keys", return_value=("fake_g", "fake_o")),
+            patch("modules.sns.privacy_blur._resolve_api_keys", return_value=("fake_g", "fake_o")),
+            patch("modules.sns.reel_editor._resolve_api_keys", return_value=("fake_g", "fake_o")),
+        ):
+            # 1) blog_to_shorts -> main (gemini-4-helium)
+            gem_models_seen.clear()
+            b2s._call_gemini_blog_parts("제목", "본문 내용입니다.", n_parts=1, scenes_per_part=1, dojang_name="라이온")
+            self.assertEqual(gem_models_seen, ["gemini-4-helium"])
+
+            # 2) shorts_pipeline compression -> fast (gemini-3.5-flash-lite)
+            gem_models_seen.clear()
+            sb_dummy = ShortsStoryboard(scenes=[SceneItem(media_path="a.jpg", media_type="image", narration="긴 문장입니다.", caption="A", order=0)])
+            sp._ai_compress_scenes(sb_dummy, per_scene_budget=25, total_char_budget=80, target_sec=25.0)
+            self.assertEqual(gem_models_seen, ["gemini-3.5-flash-lite"])
+
+            # 3) sns_copywriter -> main (gemini-4-helium)
+            gem_models_seen.clear()
+            cw = ShortsCopywriter(gemini_api_key="fake_g", openai_api_key="fake_o")
+            cw.generate_copy(media_paths=[], scene_count=1, memo="훈련", use_vision=False)
+            self.assertEqual(gem_models_seen, ["gemini-4-helium"])
+
+            # 4) comment_manager -> fast (gemini-3.5-flash-lite)
+            gem_models_seen.clear()
+            cm.classify_comment("멋집니다!", author="부모", platform="youtube", use_ai=True)
+            self.assertEqual(gem_models_seen, ["gemini-3.5-flash-lite"])
+
+            # 5) privacy_blur -> fast (gemini-3.5-flash-lite)
+            gem_models_seen.clear()
+            with patch("modules.sns.privacy_blur._encode_annotated_som_jpeg", return_value="b64"):
+                pb.select_third_party_face_ids("a.jpg", faces=[{"id": 1, "box": [0, 0, 10, 10]}], api_key="")
+            self.assertEqual(gem_models_seen, ["gemini-3.5-flash-lite"])
+
+            # 6) reel_editor timeline director -> main (gemini-4-helium)
+            gem_models_seen.clear()
+            with (
+                patch("modules.sns.reel_editor.probe_media", return_value={"duration": 20.0}),
+                patch("modules.sns.reel_editor._build_timeline_contact_sheets", return_value=([b"jpg"], [{"tile_id": 1, "time_sec": 3.0}])),
+            ):
+                re_mod.select_action_timestamps_with_vision("dummy.mp4", memo="대련", use_ai=True)
+            self.assertEqual(gem_models_seen, ["gemini-4-helium"])
+
+            # 7) reel_editor impact microscope -> high (gemini-4-carbon)
+            import tempfile as _tempfile
+
+            gem_models_seen.clear()
+            with (
+                _tempfile.TemporaryDirectory() as _td,
+                patch("modules.sns.reel_editor._locate_strike_impact_point", return_value={"impact_x": 0.5, "impact_y": 0.4, "zoom_x": 0.5, "zoom_y": 0.4, "pair_dx": 0.14}),
+                patch("cv2.VideoCapture") as mock_cap,
+                patch("cv2.imencode", return_value=(True, type("B", (), {"tobytes": lambda self: b"jpg"})())),
+            ):
+                _vid_tmp = _os.path.join(_td, "dummy.mp4")
+                with open(_vid_tmp, "wb") as _vf:
+                    _vf.write(b"fake")
+                inst = mock_cap.return_value
+                inst.isOpened.return_value = True
+                inst.get.side_effect = lambda prop: 30.0 if prop == 5 else (1280.0 if prop == 3 else 720.0)
+                inst.read.return_value = (True, __import__("numpy").zeros((720, 1280, 3), dtype=__import__("numpy").uint8))
+                re_mod._inspect_scoring_impacts_with_vision(
+                    video_path=_vid_tmp,
+                    action_cuts=[{"start_sec": 1.0, "end_sec": 4.0, "action_tag": "body_kick", "impact_sec": 2.0}],
+                    total_dur=20.0,
+                    focus_athlete="red",
+                    use_ai=True,
+                    use_vision=True,
+                )
+            self.assertEqual(gem_models_seen, ["gemini-4-carbon"])
+
+            # 8) news_poster.ai_generator -> main (gemini-4-helium)
+            gem_models_seen.clear()
+            gen_inst = news_ai.AIGenerator()
+            with (
+                patch.object(Config, "get_env_setting", side_effect=lambda k, d="": gem_env.get(k, d)),
+                patch.object(gen_inst, "_load_settings", return_value=({"api_key": "fake_o", "gemini_api_key": "fake_g"}, {})),
+                patch("config.config.Config.call_gemini_rest", return_value="[제목] 테스트\n[본문] 내용\n[검색어] kids") as mock_np_gem,
+            ):
+                gen_inst.generate_news_post("키즈 건강", "요약 내용")
+            self.assertEqual(mock_np_gem.call_args.kwargs["model"], "gemini-4-helium")
+
+            # 8b) schedule_parser.extract_text_from_file -> main (gemini-4-helium), 0 OpenAI calls
+            from modules import schedule_parser as sched_p
+
+            gem_models_seen.clear()
+            with _tempfile.TemporaryDirectory() as _td_img:
+                _img_tmp = _os.path.join(_td_img, "sched.jpg")
+                with open(_img_tmp, "wb") as _imf:
+                    _imf.write(b"\xff\xd8\xff\xe0fakejpg")
+                with patch.object(Config, "get_env_setting", side_effect=lambda k, d="": "fake_g" if k == "GEMINI_API_KEY" else gem_env.get(k, d)):
+                    ocr_txt = sched_p.extract_text_from_file(_img_tmp, openai_client=object())
+            self.assertTrue(ocr_txt)
+            self.assertEqual(gem_models_seen, ["gemini-4-helium"])
+
+        # 9) Fallback safety: when Gemini fails, OpenAI fallback ONLY receives gpt-6-* model IDs (never gemini-*)
+        oai_fb_seen = []
+
+        def _capture_oai(**kw):
+            oai_fb_seen.append(kw.get("model"))
+            return _json.dumps({"scenes": [{"index": 0, "caption": "A", "narration": "백업."}]}, ensure_ascii=False)
+
+        with (
+            patch.dict(_os.environ, gem_env),
+            patch("modules.sns.shorts_pipeline._resolve_api_keys", return_value=("fake_g", "fake_o")),
+            patch("config.config.Config.call_gemini_rest", side_effect=RuntimeError("gem down")),
+            patch("config.config.Config.call_openai_chat_rest", side_effect=_capture_oai),
+        ):
+            sb_fb = ShortsStoryboard(scenes=[SceneItem(media_path="a.jpg", media_type="image", narration="긴 문장.", caption="A", order=0)])
+            sp._ai_compress_scenes(sb_fb, per_scene_budget=25, total_char_budget=80, target_sec=25.0)
+        self.assertEqual(oai_fb_seen, ["gpt-6-luna"])
+        self.assertFalse(any("gemini" in str(m).lower() for m in oai_fb_seen))
 
 
 if __name__ == "__main__":

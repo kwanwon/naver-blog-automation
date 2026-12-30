@@ -299,7 +299,7 @@ class CafeExpert(BaseAIExpert):
             if not self._check_daily_limit(model_name): continue
 
             try:
-                provider = Config.AI_MODELS.get(model_name, {}).get("provider", "openai")
+                provider = "gemini" if "gemini" in str(model_name or "").lower() else Config.AI_MODELS.get(model_name, {}).get("provider", "openai")
                 if provider == "openai":
                     content = self._call_openai_chat(
                         model_name=model_name,

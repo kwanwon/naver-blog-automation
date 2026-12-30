@@ -445,8 +445,9 @@ class ShortsCopywriter:
         )
 
     def _call_gemini(self, prompt: str, frame_bytes: List[bytes]) -> str:
-        model_name = get_gemini_model()
-        return self._call_gemini_rest(prompt, frame_bytes, model_name)
+        from config.config import Config
+
+        return self._call_gemini_rest(prompt, frame_bytes, Config.get_gemini_model_for_tier("main"))
 
     def _call_openai(self, prompt: str, frame_bytes: List[bytes]) -> str:
         from openai import OpenAI
@@ -463,7 +464,7 @@ class ShortsCopywriter:
 
         return Config.call_openai_chat_sdk(
             client=client,
-            model=get_ai_model("main"),
+            model=Config.get_openai_model("main"),
             messages=[
                 {"role": "system", "content": "Always reply with valid JSON only."},
                 {"role": "user", "content": user_content},
@@ -523,30 +524,60 @@ class ShortsCopywriter:
             next_episode_hint=next_episode_hint,
         )
 
-        # Option A: OpenAI gpt-6-luna primary (non-training + low cost), Gemini 3.5 Flash-Lite fallback
-        if self.openai_api_key:
-            try:
-                print(f"[Step 1] [ShortsCopywriter] OpenAI 비전 카피 생성 시도 (이미지 {len(frame_bytes)}장, 테마 {theme}) (상태: 시도)")
-                raw = self._call_openai(prompt, frame_bytes)
-                result = self.parse_response_json(
-                    raw, scene_count=count, memo=memo, dojang_name=dojang_name, theme=theme
-                )
-                print("[Step 2] [ShortsCopywriter] OpenAI 카피 생성 완료 (상태: 성공)")
-                return result
-            except Exception as oai_err:
-                print(f"[Step 2] [ShortsCopywriter] OpenAI 카피 생성 실패, Gemini 폴백 확인: {oai_err} (상태: 실패)")
+        from config.config import Config
 
-        if self.gemini_api_key:
-            try:
-                print(f"[Step 1] [ShortsCopywriter] Gemini 비전 카피 생성 시도 (이미지 {len(frame_bytes)}장, 테마 {theme}) (상태: 시도)")
-                raw = self._call_gemini(prompt, frame_bytes)
-                result = self.parse_response_json(
-                    raw, scene_count=count, memo=memo, dojang_name=dojang_name, theme=theme
-                )
-                print("[Step 2] [ShortsCopywriter] Gemini 카피 생성 완료 (상태: 성공)")
-                return result
-            except Exception as gem_err:
-                print(f"[Step 2] [ShortsCopywriter] Gemini 카피 생성 실패, 오프라인 기본값 사용: {gem_err} (상태: 실패)")
+        def _try_gemini() -> Optional[Dict[str, Any]]:
+            if not self.gemini_api_key:
+                return None
+            print(f"[Step 1] [ShortsCopywriter] Gemini 비전 카피 생성 시도 (이미지 {len(frame_bytes)}장, 테마 {theme}) (상태: 시도)")
+            raw = self._call_gemini(prompt, frame_bytes)
+            result = self.parse_response_json(
+                raw, scene_count=count, memo=memo, dojang_name=dojang_name, theme=theme
+            )
+            print("[Step 2] [ShortsCopywriter] Gemini 카피 생성 완료 (상태: 성공)")
+            return result
+
+        def _try_openai() -> Optional[Dict[str, Any]]:
+            if not self.openai_api_key:
+                return None
+            print(f"[Step 1] [ShortsCopywriter] OpenAI 비전 카피 생성 시도 (이미지 {len(frame_bytes)}장, 테마 {theme}) (상태: 시도)")
+            raw = self._call_openai(prompt, frame_bytes)
+            result = self.parse_response_json(
+                raw, scene_count=count, memo=memo, dojang_name=dojang_name, theme=theme
+            )
+            print("[Step 2] [ShortsCopywriter] OpenAI 카피 생성 완료 (상태: 성공)")
+            return result
+
+        if Config.prefer_gemini():
+            if self.gemini_api_key:
+                try:
+                    res = _try_gemini()
+                    if res is not None:
+                        return res
+                except Exception as gem_err:
+                    print(f"[Step 2] [ShortsCopywriter] Gemini 카피 생성 실패, OpenAI 폴백 확인: {gem_err} (상태: 실패)")
+            if self.openai_api_key:
+                try:
+                    res = _try_openai()
+                    if res is not None:
+                        return res
+                except Exception as oai_err:
+                    print(f"[Step 2] [ShortsCopywriter] OpenAI 카피 생성 실패, 오프라인 기본값 사용: {oai_err} (상태: 실패)")
+        else:
+            if self.openai_api_key:
+                try:
+                    res = _try_openai()
+                    if res is not None:
+                        return res
+                except Exception as oai_err:
+                    print(f"[Step 2] [ShortsCopywriter] OpenAI 카피 생성 실패, Gemini 폴백 확인: {oai_err} (상태: 실패)")
+            if self.gemini_api_key:
+                try:
+                    res = _try_gemini()
+                    if res is not None:
+                        return res
+                except Exception as gem_err:
+                    print(f"[Step 2] [ShortsCopywriter] Gemini 카피 생성 실패, 오프라인 기본값 사용: {gem_err} (상태: 실패)")
 
         print("[Step 2] [ShortsCopywriter] 오프라인 기본 자막 생성 사용 (상태: 성공)")
         return _build_fallback_copy(scene_count=count, memo=memo, dojang_name=dojang_name, theme=theme)
