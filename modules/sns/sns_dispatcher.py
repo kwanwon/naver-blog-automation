@@ -250,6 +250,7 @@ def publish_video_to_platforms(
     bgm_path: str = "",
     diversify_tags: bool = True,
     source_type: str = "",
+    thumb_offset_ms: int = 0,
 ) -> Dict[str, Any]:
     """Publish a 9:16 MP4 video across selected SNS platforms with per-platform error isolation."""
     if not video_path or not os.path.isfile(video_path):
@@ -325,17 +326,23 @@ def publish_video_to_platforms(
                     account="news",
                 )
             elif plat == "instagram":
-                res = upload_instagram_reel(
-                    video_path=video_path,
-                    caption=caption_full,
-                    config_path=config_path,
-                )
+                ig_kwargs: Dict[str, Any] = {
+                    "video_path": video_path,
+                    "caption": caption_full,
+                    "config_path": config_path,
+                }
+                if int(thumb_offset_ms or 0) > 0:
+                    ig_kwargs["thumb_offset_ms"] = int(thumb_offset_ms)
+                res = upload_instagram_reel(**ig_kwargs)
             else:
-                res = upload_facebook_reel(
-                    video_path=video_path,
-                    description=caption_full,
-                    config_path=config_path,
-                )
+                fb_kwargs: Dict[str, Any] = {
+                    "video_path": video_path,
+                    "description": caption_full,
+                    "config_path": config_path,
+                }
+                if thumbnail_path and os.path.isfile(thumbnail_path):
+                    fb_kwargs["thumbnail_path"] = thumbnail_path
+                res = upload_facebook_reel(**fb_kwargs)
 
             succeeded.append(plat)
             results[plat] = res
@@ -454,6 +461,7 @@ def publish_portal_media_to_sns(
         thumbnail_path=thumb_jpg,
         youtube_privacy=youtube_privacy,
         config_path=config_path,
+        thumb_offset_ms=int(getattr(sb, "thumbnail_offset_ms", 0) or 0),
     )
     return (
         list(pub_res["succeeded"]),

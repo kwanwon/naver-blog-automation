@@ -159,6 +159,8 @@ class SceneItem:
     impact_zoom_at_sec: float = 0.0
     impact_point_x: float = 0.0
     impact_point_y: float = 0.0
+    impact_sec: float = 0.0
+    thumbnail_sec: float = 0.0
 
     def __post_init__(self) -> None:
         self.media_type = self.media_type if self.media_type in VALID_MEDIA_TYPES else "image"
@@ -226,6 +228,8 @@ class SceneItem:
         ipy = _safe_float(self.impact_point_y, 0.0)
         self.impact_point_x = 0.0 if ipx <= 0.0 else max(0.05, min(0.95, ipx))
         self.impact_point_y = 0.0 if ipy <= 0.0 else max(0.05, min(0.95, ipy))
+        self.impact_sec = max(0.0, _safe_float(self.impact_sec, 0.0))
+        self.thumbnail_sec = max(0.0, _safe_float(self.thumbnail_sec, 0.0))
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -266,6 +270,8 @@ class SceneItem:
             impact_zoom_at_sec=_safe_float(data.get("impact_zoom_at_sec"), 0.0),
             impact_point_x=_safe_float(data.get("impact_point_x"), 0.0),
             impact_point_y=_safe_float(data.get("impact_point_y"), 0.0),
+            impact_sec=_safe_float(data.get("impact_sec"), 0.0),
+            thumbnail_sec=_safe_float(data.get("thumbnail_sec"), 0.0),
         )
 
 
@@ -429,6 +435,8 @@ class ShortsStoryboard:
     fact_check_notes: List[str] = field(default_factory=list)
     hook_text: str = ""
     thumbnail_title: str = ""
+    thumbnail_subtitle: str = ""
+    thumbnail_offset_ms: int = 0
     ending_cta: str = ""
     source_note: str = ""
     title: str = ""
@@ -454,6 +462,8 @@ class ShortsStoryboard:
         self.fact_check_notes = [str(n).strip() for n in (self.fact_check_notes or []) if str(n).strip()]
         self.hook_text = _safe_str(self.hook_text).strip()
         self.thumbnail_title = _safe_str(self.thumbnail_title).strip()
+        self.thumbnail_subtitle = _safe_str(self.thumbnail_subtitle).strip()
+        self.thumbnail_offset_ms = max(0, _safe_int(self.thumbnail_offset_ms, 0))
         self.ending_cta = _safe_str(self.ending_cta).strip()
         self.source_note = _safe_str(self.source_note).strip()
         self.title = _safe_str(self.title).strip()
@@ -482,6 +492,8 @@ class ShortsStoryboard:
             "fact_check_notes": list(self.fact_check_notes),
             "hook_text": self.hook_text,
             "thumbnail_title": self.thumbnail_title,
+            "thumbnail_subtitle": self.thumbnail_subtitle,
+            "thumbnail_offset_ms": self.thumbnail_offset_ms,
             "ending_cta": self.ending_cta,
             "source_note": self.source_note,
             "title": self.title,
@@ -521,6 +533,8 @@ class ShortsStoryboard:
             fact_check_notes=notes_list,
             hook_text=_safe_str(data.get("hook_text"), ""),
             thumbnail_title=_safe_str(data.get("thumbnail_title"), ""),
+            thumbnail_subtitle=_safe_str(data.get("thumbnail_subtitle"), ""),
+            thumbnail_offset_ms=_safe_int(data.get("thumbnail_offset_ms"), 0),
             ending_cta=_safe_str(data.get("ending_cta"), ""),
             source_note=_safe_str(data.get("source_note"), ""),
             title=_safe_str(data.get("title"), ""),

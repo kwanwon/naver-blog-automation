@@ -340,6 +340,7 @@ def upload_instagram_reel(
     poll_interval: float = 3.0,
     max_polls: int = 30,
     config_path: Optional[str] = None,
+    thumb_offset_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Upload a local 9:16 MP4 directly to Instagram Reels via Graph API resumable rupload."""
     if not video_path or not os.path.isfile(video_path):
@@ -374,20 +375,35 @@ def upload_instagram_reel(
             cur_size = os.path.getsize(active_video_path)
             cycle_tag = "" if cycle == 0 else f" [재시도 {cycle + 1}/3]"
             print(f"[Step 1] [MetaAPI] 인스타그램 릴스 업로드 세션 생성 ({os.path.basename(video_path)}){cycle_tag} (상태: 시도)")
+            init_payload: Dict[str, str] = {
+                "media_type": "REELS",
+                "upload_type": "resumable",
+                "caption": str(caption or "").strip()[:2200],
+                "share_to_feed": "true" if share_to_feed else "false",
+                "access_token": token,
+            }
+            eff_thumb_offset = 0
+            if thumb_offset_ms is not None:
+                try:
+                    eff_thumb_offset = max(0, int(thumb_offset_ms))
+                except (TypeError, ValueError):
+                    eff_thumb_offset = 0
+            if eff_thumb_offset > 0:
+                init_payload["thumb_offset"] = str(eff_thumb_offset)
             init_resp = None
             for attempt in range(2):
                 init_resp = requests.post(
                     f"{GRAPH_BASE}/{ig_user_id}/media",
-                    data={
-                        "media_type": "REELS",
-                        "upload_type": "resumable",
-                        "caption": str(caption or "").strip()[:2200],
-                        "share_to_feed": "true" if share_to_feed else "false",
-                        "access_token": token,
-                    },
+                    data=init_payload,
                     timeout=30,
                 )
                 sc = getattr(init_resp, "status_code", 200)
+                if sc == 400 and "thumb_offset" in init_payload:
+                    err_body_low = str(getattr(init_resp, "text", "") or "").lower()
+                    if "thumb_offset" in err_body_low or "invalid" in err_body_low or "parameter" in err_body_low:
+                        print("[Step 1] [MetaAPI] 인스타 thumb_offset 미지원 응답 -> 기본 커버로 자동 재시도 (상태: 경고)")
+                        init_payload.pop("thumb_offset", None)
+                        continue
                 if not isinstance(sc, int) or sc < 500 or attempt == 1:
                     break
                 time.sleep(1.5)
@@ -503,6 +519,7 @@ def upload_facebook_reel(
     video_path: str,
     description: str = "",
     config_path: Optional[str] = None,
+    thumbnail_path: str = "",
 ) -> Dict[str, Any]:
     """Upload a local 9:16 MP4 directly to a Facebook Page via the 3-phase video_reels API."""
     if not video_path or not os.path.isfile(video_path):
@@ -592,6 +609,24 @@ def upload_facebook_reel(
         raise
     except Exception:
         pass
+    if thumbnail_path and os.path.isfile(thumbnail_path):
+        try:
+            t_ext = os.path.splitext(thumbnail_path)[1].lower()
+            t_mime = "image/png" if t_ext == ".png" else "image/jpeg"
+            with open(thumbnail_path, "rb") as tf:
+                th_resp = requests.post(
+                    f"{GRAPH_BASE}/{video_id}/thumbnails",
+                    data={"is_preferred": "true", "access_token": token},
+                    files={"source": (os.path.basename(thumbnail_path), tf, t_mime)},
+                    timeout=30,
+                )
+            if getattr(th_resp, "ok", False):
+                print(f"[Step 2] [MetaAPI] 페이스북 릴스 커스텀 커버 적용 완료 ({video_id}) (상태: 성공)")
+            else:
+                print(f"[Step 2] [MetaAPI] 페이스북 릴스 커버 적용 건너뜀(HTTP {getattr(th_resp, 'status_code', '?')})")
+        except Exception as th_ex:
+            print(f"[Step 2] [MetaAPI] 페이스북 릴스 커버 적용 건너뜀: {_sanitize_meta_text(str(th_ex), (token,))}")
+
     reel_url = f"https://www.facebook.com/reel/{video_id}"
     print(f"[Step 3] [MetaAPI] 페이스북 릴스 게시 완료 -> {reel_url} (상태: 성공)")
     return {"platform": "facebook", "video_id": video_id, "url": reel_url}

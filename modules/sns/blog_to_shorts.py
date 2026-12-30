@@ -1432,6 +1432,9 @@ def approve_and_publish_draft(
             "bgm_path": eff_bgm_path,
             "source_type": str(target.get("source_type") or "").strip(),
         }
+        t_off_ms = int(getattr(sb, "thumbnail_offset_ms", 0) or 0)
+        if t_off_ms > 0:
+            pub_kwargs["thumb_offset_ms"] = t_off_ms
         if on_progress is not None:
             pub_kwargs["on_progress"] = on_progress
         if history_path:

@@ -1804,6 +1804,10 @@ def build_thumbnail_series_texts(storyboard: Any, first_caption: str = "") -> Di
         if (thumb_title and thumb_title != title_txt)
         else (ending_cta or str(first_caption or "").strip())
     )
+    if theme == "reel":
+        thumb_sub = str(getattr(storyboard, "thumbnail_subtitle", "") or "").strip()
+        title_txt = thumb_title or hook or raw_title
+        sub_txt = thumb_sub or "과연 이 기술, 들어갔을까?!"
     badge = "합기도 뉴스" if theme == "news" else ""
     footer = dojo if theme != "news" else ""
     series_label = ""
@@ -1962,7 +1966,7 @@ def render_thumbnail_card(
     # Bottom Zone below centered photo (y=1375..1640): Highlight sub-card + Dojo label pill
     sub_clean = _clean_render_text(subtitle_text).replace("*", "")
     if not sub_clean and norm_theme != "news":
-        sub_clean = "아이 성장과 발달, 핵심 원리부터 짚어봅니다"
+        sub_clean = "과연 결과는? 끝까지 확인!" if norm_theme == "reel" else "아이 성장과 발달, 핵심 원리부터 짚어봅니다"
     card_bottom = 1380
     if sub_clean:
         sub_font = _load_font(size=42, bold=True, preferred_path=font_path)

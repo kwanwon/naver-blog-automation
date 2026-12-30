@@ -2403,15 +2403,76 @@ class ShortsMaker:
         if proc.returncode != 0 or not os.path.isfile(final_path):
             shutil.copy2(assembled_path, final_path)
 
+    @staticmethod
+    def _resolve_reel_thumbnail_extract_sec(scene: SceneItem, pre_impact: bool = False) -> float:
+        """Pick the exact impact peak frame (default) or pre-impact frame inside a sparring reel scene."""
+        st = max(0.0, float(getattr(scene, "start_sec", 0.0) or 0.0))
+        dur = max(0.5, float(getattr(scene, "duration", 2.0) or 2.0))
+        spd = max(0.20, float(getattr(scene, "speed_factor", 1.0) or 1.0))
+        src_end = st + dur * spd
+        th_s = float(getattr(scene, "thumbnail_sec", 0.0) or 0.0)
+        if not pre_impact and th_s > 0.0 and (st - 0.50) <= th_s <= (src_end + 0.30):
+            return round(max(0.0, th_s), 3)
+        lead = 0.22 if pre_impact else 0.0
+        imp = float(getattr(scene, "impact_sec", 0.0) or 0.0)
+        if st <= imp <= src_end + 0.10:
+            return round(max(st + 0.04, min(src_end, imp - lead)), 3)
+        pop_txt = str(getattr(scene, "score_popup_text", "") or "").strip()
+        pop_delay = float(getattr(scene, "score_popup_delay", 0.0) or 0.0)
+        if pop_txt and pop_delay > 0.0:
+            cand_p = st + pop_delay * spd
+            if st <= cand_p <= src_end + 0.10:
+                return round(max(st + 0.04, min(src_end, cand_p - lead)), 3)
+        return round(st + dur * spd * (0.38 if pre_impact else 0.45), 3)
+
     def _select_thumbnail_scene(
         self,
         storyboard: ShortsStoryboard,
         norm_scenes: Sequence[SceneItem],
         sub_scene: Optional[SceneItem] = None,
     ) -> SceneItem:
-        """Select thumbnail scene using 2:1:1 rotation (photo, photo, anchor, baby_lion)."""
-        if storyboard.theme in ("news", "reel"):
+        """Select thumbnail scene: climax +2pt impact for reels, scene 0 for news, 2:1:1 rotation for dojo shorts."""
+        if storyboard.theme == "news":
             return norm_scenes[0]
+        if storyboard.theme == "reel":
+            best_sc: Optional[SceneItem] = None
+            best_rank: Tuple[int, int, int, int] = (0, 0, 0, -1)
+            for idx, sc in enumerate(norm_scenes):
+                if sc.media_type != "video" or bool(getattr(sc, "reverse", False)):
+                    continue
+                cap = str(getattr(sc, "caption", "") or "")
+                pop = str(getattr(sc, "score_popup_text", "") or "")
+                is_slow = float(getattr(sc, "speed_factor", 1.0) or 1.0) < 0.85
+                has_imp = 1 if float(getattr(sc, "impact_sec", 0.0) or 0.0) > 0.0 else 0
+                is_2pt_txt = any(
+                    k in cap or k in pop
+                    for k in ("+2점", "2점", "들어찍기", "내려찍기", "상단", "뒤돌려차기", "넘기기")
+                )
+                if any(k in cap for k in ("들어찍기", "내려찍기", "뒤돌려차기")):
+                    tech_prio = 4
+                elif "상단" in cap:
+                    tech_prio = 3
+                elif "넘기기" in cap:
+                    tech_prio = 2
+                elif is_2pt_txt:
+                    tech_prio = 1
+                else:
+                    tech_prio = 0
+                if is_slow and is_2pt_txt:
+                    tier = 4
+                elif has_imp and is_2pt_txt:
+                    tier = 3
+                elif is_slow:
+                    tier = 2
+                elif has_imp:
+                    tier = 1
+                else:
+                    tier = 0
+                rk = (tier, tech_prio, has_imp, idx)
+                if tier > 0 and rk > best_rank:
+                    best_rank = rk
+                    best_sc = sc
+            return best_sc if best_sc is not None else norm_scenes[0]
         from modules.sns.topic_matcher import (
             is_anchor_clip_path,
             is_baby_lion_clip_path,
@@ -2477,7 +2538,11 @@ class ShortsMaker:
                 extract_ss = (
                     first_scene.start_sec + min(1.0, max(0.35, float(first_scene.duration or 3.0) * 0.35))
                     if (is_anchor_thumb or is_baby_thumb)
-                    else first_scene.start_sec
+                    else (
+                        self._resolve_reel_thumbnail_extract_sec(first_scene, pre_impact=False)
+                        if storyboard.theme == "reel"
+                        else first_scene.start_sec
+                    )
                 )
                 run_subprocess_safe(
                     [
@@ -2487,7 +2552,7 @@ class ShortsMaker:
                         "-loglevel",
                         "error",
                         "-ss",
-                        f"{extract_ss:.2f}",
+                        f"{extract_ss:.3f}",
                         "-i",
                         first_scene.media_path,
                         "-frames:v",
@@ -2547,6 +2612,10 @@ class ShortsMaker:
                     if tw_src >= 120 and th_src >= 120:
                         t_fx = max(0.05, min(0.95, float(getattr(first_scene, "video_focus_x", 0.5) or 0.5)))
                         t_fy = max(0.05, min(0.95, float(getattr(first_scene, "video_focus_y", 0.5) or 0.5)))
+                        if storyboard.theme == "reel" and getattr(first_scene, "track_points", None):
+                            t_rel_th = max(0.0, float(extract_ss) - float(getattr(first_scene, "start_sec", 0.0) or 0.0))
+                            t_fx = max(0.05, min(0.95, _eval_piecewise_linear([(float(p[0]), float(p[1])) for p in first_scene.track_points], t_rel_th, t_fx)))
+                            t_fy = max(0.05, min(0.95, _eval_piecewise_linear([(float(p[0]), float(p[2])) for p in first_scene.track_points], t_rel_th, t_fy)))
                         if t_fmode == "fullscreen_track":
                             eff_z = max(1.0, min(2.20, t_zoom))
                             t_ar = storyboard.render.width / float(max(1, storyboard.render.height))
@@ -2619,6 +2688,70 @@ class ShortsMaker:
             thumb_img.save(thumb_path, format="JPEG", quality=92)
         except Exception as ex:
             print(f"[Step 3] [ShortsMaker] 썸네일 저장 건너뜀: {ex}")
+
+    def _prepend_animated_cover_intro(
+        self,
+        assembled_path: str,
+        thumb_path: str,
+        cfg: RenderConfig,
+        work_dir: str,
+        hold_sec: float = 1.00,
+        fade_sec: float = 1.80,
+    ) -> bool:
+        """Hold the pre-impact curiosity cover card briefly, then zoom-lift-fade it smoothly into Scene 0."""
+        if not thumb_path or not os.path.isfile(thumb_path) or not assembled_path or not os.path.isfile(assembled_path):
+            return False
+        fps = max(24, int(cfg.fps or 30))
+        W, H = int(cfg.width), int(cfg.height)
+        actual_hold = max(0.15, float(hold_sec))
+        pad_frames = max(1, int(round((actual_hold + max(0.0, float(fade_sec)) * 0.40) * fps)))
+        pad_ms = int(round((pad_frames / float(fps)) * 1000.0))
+        intro_total = round(actual_hold + max(0.10, float(fade_sec)), 3)
+        has_audio = bool(probe_media(assembled_path).get("has_audio"))
+        out_intro = os.path.join(work_dir, "assembled_cover_intro.mp4")
+
+        p_expr = f"max(0,min(1,(t-{actual_hold:.3f})/{fade_sec:.3f}))"
+        ease_expr = f"pow({p_expr},2)*(3-2*{p_expr})"
+        v_zoom_fade = (
+            f"[0:v]tpad=start={pad_frames}:start_mode=clone,setpts=PTS-STARTPTS[base_v];"
+            f"[1:v]scale={W}:{H},setsar=1,format=rgba,"
+            f"scale=w='trunc(iw*(1+0.18*{ease_expr})/2)*2':"
+            f"h='trunc(ih*(1+0.18*{ease_expr})/2)*2':eval=frame,"
+            f"crop={W}:{H}:'(iw-{W})/2':'(ih-{H})/2',"
+            f"fade=t=out:st={actual_hold:.3f}:d={fade_sec:.3f}:alpha=1[cov_v];"
+            f"[base_v][cov_v]overlay=x=0:y='-90*{ease_expr}':eof_action=pass:shortest=0,format=yuv420p[vout]"
+        )
+        v_plain_fade = (
+            f"[0:v]tpad=start={pad_frames}:start_mode=clone,setpts=PTS-STARTPTS[base_v];"
+            f"[1:v]scale={W}:{H},setsar=1,format=rgba,"
+            f"fade=t=out:st={actual_hold:.3f}:d={fade_sec:.3f}:alpha=1[cov_v];"
+            f"[base_v][cov_v]overlay=x=0:y=0:eof_action=pass:shortest=0,format=yuv420p[vout]"
+        )
+        a_expr = f";[0:a]adelay={pad_ms}|{pad_ms}[aout]" if has_audio else ""
+        a_maps = ["-map", "[aout]", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", cfg.audio_bitrate] if has_audio else ["-an"]
+
+        for label, v_expr in (("zoom-fade", v_zoom_fade), ("fade", v_plain_fade)):
+            try:
+                cmd = [
+                    "-i", assembled_path,
+                    "-loop", "1", "-framerate", str(fps), "-t", f"{intro_total:.3f}", "-i", thumb_path,
+                    "-filter_complex", v_expr + a_expr,
+                    "-map", "[vout]",
+                    *a_maps,
+                ]
+                self._run_ffmpeg_with_fallback(cmd, cfg, out_intro)
+                if os.path.isfile(out_intro) and os.path.getsize(out_intro) > 1024:
+                    shutil.move(out_intro, assembled_path)
+                    print(f"[Step 2] [ShortsMaker] 오프닝 커버 애니메이션 합성 완료 ({label}, 유지 {actual_hold:.2f}s + 사라짐 {fade_sec:.2f}s)")
+                    return True
+            except Exception as cov_err:
+                print(f"[Step 2] [ShortsMaker] 오프닝 커버({label}) 합성 건너뜀: {cov_err}")
+                if os.path.isfile(out_intro):
+                    try:
+                        os.remove(out_intro)
+                    except OSError:
+                        pass
+        return False
 
     def _pick_subscribe_cta_backdrop(
         self,
@@ -2902,6 +3035,57 @@ class ShortsMaker:
                 except Exception as ticker_err:
                     print(f"[Step 2] [ShortsMaker] 상단 흐르는 띠 합성 건너뜀: {ticker_err}")
 
+            thumb_scene = self._select_thumbnail_scene(
+                storyboard,
+                norm_scenes,
+                sub_scene=(sub_scene if has_appended_sub else None),
+            )
+            self._export_thumbnail(storyboard, thumb_scene, work_dir, abs_out)
+            thumb_path_out = f"{os.path.splitext(abs_out)[0]}_thumb.jpg"
+            intro_baked = False
+            if (
+                storyboard.theme == "reel"
+                and len(norm_scenes) >= 2
+                and bool(str(storyboard.thumbnail_title or storyboard.hook_text or "").strip())
+                and os.path.isfile(thumb_path_out)
+            ):
+                intro_baked = self._prepend_animated_cover_intro(
+                    assembled_path=assembled_path,
+                    thumb_path=thumb_path_out,
+                    cfg=cfg,
+                    work_dir=work_dir,
+                    hold_sec=1.00,
+                    fade_sec=1.80,
+                )
+            if intro_baked:
+                storyboard.thumbnail_offset_ms = 100
+            elif storyboard.theme == "reel" and thumb_scene.media_type == "video":
+                try:
+                    eff_durs = (
+                        list(clip_durs)
+                        if len(clip_durs) >= len(norm_scenes)
+                        else [self._probe_video_duration(assembled_path)]
+                        if len(norm_scenes) == 1
+                        else [float(s.duration or 0.0) for s in norm_scenes]
+                    )
+                    thumb_idx = next((i for i, s in enumerate(norm_scenes) if s is thumb_scene), 0)
+                    xf_overlap = float(cfg.transition_sec) if used_xfade else 0.0
+                    starts_out: List[float] = []
+                    run_t = 0.0
+                    for i_d, d_v in enumerate(eff_durs):
+                        starts_out.append(run_t)
+                        run_t += max(0.0, float(d_v)) - (xf_overlap if i_d < len(eff_durs) - 1 else 0.0)
+                    total_out_dur = max(0.3, float(self._probe_video_duration(assembled_path) or run_t))
+                    src_imp_t = self._resolve_reel_thumbnail_extract_sec(thumb_scene, pre_impact=False)
+                    spd_th = max(0.20, float(getattr(thumb_scene, "speed_factor", 1.0) or 1.0))
+                    clip_d_th = max(0.2, float(eff_durs[thumb_idx]) if thumb_idx < len(eff_durs) else float(thumb_scene.duration or 1.0))
+                    local_sec = max(0.0, min(clip_d_th - 0.15, (src_imp_t - float(thumb_scene.start_sec or 0.0)) / spd_th))
+                    sc_start_out = starts_out[thumb_idx] if thumb_idx < len(starts_out) else 0.0
+                    max_ms = max(0, int((total_out_dur - 0.3) * 1000))
+                    storyboard.thumbnail_offset_ms = max(0, min(max_ms, int(round((sc_start_out + local_sec) * 1000))))
+                except Exception as off_err:
+                    print(f"[Step 2] [ShortsMaker] 릴스 썸네일 타임스탬프 계산 건너뜀: {off_err}")
+
             raw_bgm = str(storyboard.bgm_path or "").strip()
             if raw_bgm.lower() == "auto":
                 try:
@@ -2927,13 +3111,6 @@ class ShortsMaker:
                 )
             else:
                 self._finalize_no_bgm(assembled_path, abs_out)
-
-            thumb_scene = self._select_thumbnail_scene(
-                storyboard,
-                norm_scenes,
-                sub_scene=(sub_scene if has_appended_sub else None),
-            )
-            self._export_thumbnail(storyboard, thumb_scene, work_dir, abs_out)
             if os.path.basename(os.path.dirname(abs_out)) == "sns_outputs":
                 try:
                     from modules.sns.storage_cleanup import cleanup_sns_storage
