@@ -762,17 +762,35 @@ def sync_and_triage_comments(
             errors.append(f"페북 댓글 조회 실패: {ex}")
 
     yt_cfg = get_youtube_config(config_path=config_path)
+    news_yt_cfg = get_youtube_config(config_path=config_path, account="news")
     meta_cfg = get_meta_config(config_path=config_path)
+    own_ids_by_plat = {
+        "youtube": {
+            str(yt_cfg.get("channel_id") or "").strip().lower(),
+            str(news_yt_cfg.get("channel_id") or "").strip().lower(),
+        } - {""},
+        "instagram": {
+            str(meta_cfg.get("ig_user_id") or "").strip().lower(),
+        } - {""},
+        "facebook": {
+            str(meta_cfg.get("page_id") or "").strip().lower(),
+        } - {""},
+    }
     own_authors_by_plat = {
         "youtube": {
-            str(yt_cfg.get("channel_title") or "").strip().lower(),
+            str(yt_cfg.get("channel_title") or "").strip().lstrip("@").lower(),
             str(yt_cfg.get("channel_id") or "").strip().lower(),
+            str(yt_cfg.get("channel_handle") or "").strip().lstrip("@").lower(),
+            str(news_yt_cfg.get("channel_title") or "").strip().lstrip("@").lower(),
+            str(news_yt_cfg.get("channel_handle") or "").strip().lstrip("@").lower(),
         } - {""},
         "instagram": {
             str(meta_cfg.get("ig_username") or "").strip().lstrip("@").lower(),
+            str(meta_cfg.get("ig_user_id") or "").strip().lower(),
         } - {""},
         "facebook": {
             str(meta_cfg.get("page_name") or "").strip().lower(),
+            str(meta_cfg.get("page_id") or "").strip().lower(),
         } - {""},
     }
 
@@ -783,6 +801,23 @@ def sync_and_triage_comments(
             for item in existing_list
             if item.get("comment_id")
         }
+        stale_own_keys = [
+            k
+            for k, item in by_key.items()
+            if (
+                bool(item.get("is_own_comment"))
+                or (
+                    str(item.get("author_channel_id") or item.get("author_id") or "").strip().lower()
+                    in own_ids_by_plat.get(str(item.get("platform") or "").strip().lower(), set())
+                )
+                or (
+                    str(item.get("author") or "").strip().lstrip("@").lower()
+                    in own_authors_by_plat.get(str(item.get("platform") or "").strip().lower(), set())
+                )
+            )
+        ]
+        for k in stale_own_keys:
+            by_key.pop(k, None)
     with _TIP_LOCK:
         tip_items = load_tip_queue(tip_queue_path=tip_queue_path)
         tip_by_key: Dict[str, Dict[str, Any]] = {
@@ -814,7 +849,14 @@ def sync_and_triage_comments(
         if not cid:
             continue
         author_norm = str(c.get("author") or "").strip().lstrip("@").lower()
-        if author_norm and author_norm in own_authors_by_plat.get(plat, set()):
+        author_id_norm = str(c.get("author_channel_id") or c.get("author_id") or "").strip().lower()
+        is_own_comment = (
+            bool(c.get("is_own_comment"))
+            or (bool(author_id_norm) and author_id_norm in own_ids_by_plat.get(plat, set()))
+            or (bool(author_norm) and author_norm in own_authors_by_plat.get(plat, set()))
+        )
+        if is_own_comment:
+            by_key.pop(f"{plat}:{cid}", None)
             continue
 
         pub_ts = str(c.get("published_at") or c.get("created_at") or "").strip()

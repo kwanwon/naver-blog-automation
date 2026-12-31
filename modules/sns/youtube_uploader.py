@@ -93,12 +93,15 @@ def connect_youtube_account(
 
     ch_id = ""
     ch_title = ""
+    ch_handle = ""
     try:
         ch_resp = service.channels().list(part="snippet", mine=True).execute()
         items = ch_resp.get("items") or []
         if items:
             ch_id = str(items[0].get("id") or "")
-            ch_title = str(((items[0].get("snippet") or {}).get("title")) or "")
+            snip = items[0].get("snippet") or {}
+            ch_title = str(snip.get("title") or "")
+            ch_handle = str(snip.get("customUrl") or "").strip()
     except Exception as ex:
         print(f"[Step 2] [YouTubeAPI] 채널명 조회 건너뜀: {ex}")
 
@@ -110,14 +113,17 @@ def connect_youtube_account(
                 "선택한 채널이 도장 채널과 같습니다! 뉴스 전용 별도 유튜브 채널 계정으로 로그인해 주세요."
             )
 
+    save_payload = {
+        "client_secret_path": secret_abs,
+        "token_json": creds.to_json(),
+        "channel_id": ch_id,
+        "channel_title": ch_title,
+        "connected_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    if ch_handle:
+        save_payload["channel_handle"] = ch_handle
     save_youtube_config(
-        {
-            "client_secret_path": secret_abs,
-            "token_json": creds.to_json(),
-            "channel_id": ch_id,
-            "channel_title": ch_title,
-            "connected_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        },
+        save_payload,
         config_path=config_path,
         account=account,
     )
@@ -165,14 +171,22 @@ def refresh_youtube_channel_info(config_path: Optional[str] = None, account: str
     ch_resp = service.channels().list(part="snippet", mine=True).execute()
     items = ch_resp.get("items") or []
     ch_id = str(items[0].get("id") or "") if items else ""
-    ch_title = str(((items[0].get("snippet") or {}).get("title")) or "") if items else ""
-    if ch_id or ch_title:
+    snip = (items[0].get("snippet") or {}) if items else {}
+    ch_title = str(snip.get("title") or "")
+    ch_handle = str(snip.get("customUrl") or "").strip()
+    if ch_id or ch_title or ch_handle:
+        payload: Dict[str, str] = {"channel_id": ch_id, "channel_title": ch_title}
+        if ch_handle:
+            payload["channel_handle"] = ch_handle
         save_youtube_config(
-            {"channel_id": ch_id, "channel_title": ch_title},
+            payload,
             config_path=config_path,
             account=account,
         )
-    return {"channel_id": ch_id, "channel_title": ch_title}
+    out = {"channel_id": ch_id, "channel_title": ch_title}
+    if ch_handle:
+        out["channel_handle"] = ch_handle
+    return out
 
 
 def upload_youtube_short(
@@ -289,6 +303,7 @@ def fetch_youtube_comments(
     yt_cfg = get_youtube_config(config_path=config_path, account=account)
     own_ch_id = str(yt_cfg.get("channel_id") or "").strip()
     own_ch_title = str(yt_cfg.get("channel_title") or "").strip().lower()
+    own_ch_handle = str(yt_cfg.get("channel_handle") or "").strip().lstrip("@").lower()
     params: Dict[str, Any] = {
         "part": "snippet,replies",
         "maxResults": max(1, min(50, int(max_results or 25))),
@@ -319,6 +334,17 @@ def fetch_youtube_comments(
         vid = str(t_snip.get("videoId") or c_snip.get("videoId") or "")
         if not cid:
             continue
+        thread_ch_id = str(t_snip.get("channelId") or c_snip.get("channelId") or "").strip()
+        author_ch_id = str((c_snip.get("authorChannelId") or {}).get("value") or "").strip()
+        author_display = str(c_snip.get("authorDisplayName") or "시청자")
+        author_norm = author_display.strip().lstrip("@").lower()
+        is_own_top = bool(
+            (author_ch_id and ((own_ch_id and author_ch_id == own_ch_id) or (thread_ch_id and author_ch_id == thread_ch_id)))
+            or (own_ch_title and author_norm and author_norm == own_ch_title.lstrip("@"))
+            or (own_ch_handle and author_norm and author_norm == own_ch_handle)
+        )
+        if is_own_top:
+            continue
         total_replies = int(t_snip.get("totalReplyCount", 0) or 0)
         inline_replies = ((thread.get("replies") or {}).get("comments") or [])
         has_owner_reply: Optional[bool] = False if total_replies == 0 else None
@@ -327,8 +353,11 @@ def fetch_youtube_comments(
             r_snip = rep.get("snippet") or {}
             r_ch_id = str((r_snip.get("authorChannelId") or {}).get("value") or "").strip()
             r_author = str(r_snip.get("authorDisplayName") or "").strip().lower()
-            if (own_ch_id and r_ch_id and r_ch_id == own_ch_id) or (
-                own_ch_title and r_author and r_author == own_ch_title
+            r_author_norm = r_author.lstrip("@")
+            if (
+                (r_ch_id and ((own_ch_id and r_ch_id == own_ch_id) or (thread_ch_id and r_ch_id == thread_ch_id)))
+                or (own_ch_title and r_author_norm and r_author_norm == own_ch_title.lstrip("@"))
+                or (own_ch_handle and r_author_norm and r_author_norm == own_ch_handle)
             ):
                 has_owner_reply = True
                 owner_reply_text = str(r_snip.get("textDisplay") or r_snip.get("textOriginal") or "").strip()
@@ -339,7 +368,9 @@ def fetch_youtube_comments(
             "comment_id": cid,
             "video_id": vid,
             "video_title": "",
-            "author": str(c_snip.get("authorDisplayName") or "시청자"),
+            "author": author_display,
+            "author_channel_id": author_ch_id,
+            "is_own_comment": False,
             "text": str(c_snip.get("textDisplay") or c_snip.get("textOriginal") or "").strip(),
             "published_at": str(c_snip.get("publishedAt") or ""),
             "permalink": f"https://www.youtube.com/watch?v={vid}&lc={cid}" if vid else "",
@@ -431,3 +462,20 @@ def reply_youtube_comment(
     )
     print(f"[Step 2] [YouTubeAPI] 댓글 답글 등록 완료 ({parent_comment_id}) (상태: 성공)")
     return {"platform": "youtube", "reply_id": str((resp or {}).get("id") or ""), "ok": True}
+
+
+def delete_youtube_comment(
+    comment_id: str,
+    config_path: Optional[str] = None,
+    service: Any = None,
+    account: str = "dojang",
+) -> Dict[str, Any]:
+    """Delete a YouTube comment or reply owned by the connected channel."""
+    cid = str(comment_id or "").strip()
+    if not cid:
+        raise ValueError("삭제할 댓글 ID가 필요합니다.")
+    yt = service if service is not None else _build_youtube_service(config_path=config_path, account=account)
+    print(f"[Step 1] [YouTubeAPI] 댓글 삭제 시도 ({cid}) (상태: 시도)")
+    yt.comments().delete(id=cid).execute()
+    print(f"[Step 2] [YouTubeAPI] 댓글 삭제 완료 ({cid}) (상태: 성공)")
+    return {"platform": "youtube", "comment_id": cid, "deleted": True, "ok": True}

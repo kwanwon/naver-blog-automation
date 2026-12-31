@@ -13834,6 +13834,190 @@ class TestShortsEngine(unittest.TestCase):
         self.assertEqual(oai_fb_seen, ["gpt-6-luna"])
         self.assertFalse(any("gemini" in str(m).lower() for m in oai_fb_seen))
 
+    def test_own_channel_comments_filtered_by_channel_id_handle_and_meta_ids(self) -> None:
+        from datetime import datetime, timezone
+        from unittest.mock import MagicMock, patch
+        import modules.sns.comment_manager as cm
+        import modules.sns.meta_uploader as mu
+        from modules.sns.youtube_uploader import delete_youtube_comment, fetch_youtube_comments
+
+        # 1) fetch_youtube_comments skips own channel top-level comments by authorChannelId even when author is @handle
+        fake_yt = MagicMock()
+        fake_yt.commentThreads.return_value.list.return_value.execute.return_value = {
+            "items": [
+                {
+                    "id": "th_own_handle",
+                    "snippet": {
+                        "channelId": "UC_DOJANG",
+                        "videoId": "v1",
+                        "totalReplyCount": 0,
+                        "topLevelComment": {
+                            "id": "c_own_handle",
+                            "snippet": {
+                                "channelId": "UC_DOJANG",
+                                "authorDisplayName": "@lionhapki",
+                                "authorChannelId": {"value": "UC_DOJANG"},
+                                "textDisplay": "합기도 대련에서 한 번의 공격으로 3점이 나오는 순간?",
+                                "publishedAt": "2026-12-31T00:48:58Z",
+                            },
+                        },
+                    },
+                },
+                {
+                    "id": "th_viewer",
+                    "snippet": {
+                        "channelId": "UC_DOJANG",
+                        "videoId": "v1",
+                        "totalReplyCount": 0,
+                        "topLevelComment": {
+                            "id": "c_viewer",
+                            "snippet": {
+                                "channelId": "UC_DOJANG",
+                                "authorDisplayName": "@real_viewer",
+                                "authorChannelId": {"value": "UC_VIEWER_999"},
+                                "textDisplay": "멋진 경기네요!",
+                                "publishedAt": "2026-12-31T01:00:00Z",
+                            },
+                        },
+                    },
+                },
+            ]
+        }
+        fake_yt.videos.return_value.list.return_value.execute.return_value = {"items": []}
+
+        # Case A: channel_id configured, channel_title differs from @handle
+        with patch(
+            "modules.sns.youtube_uploader.get_youtube_config",
+            return_value={"channel_id": "UC_DOJANG", "channel_title": "라이온체육관"},
+        ):
+            rows_a = fetch_youtube_comments(service=fake_yt)
+        self.assertEqual([r["comment_id"] for r in rows_a], ["c_viewer"])
+        self.assertEqual(rows_a[0]["author_channel_id"], "UC_VIEWER_999")
+        self.assertFalse(rows_a[0]["is_own_comment"])
+
+        # Case B: own_ch_id empty, falls back to snippet.channelId match
+        with patch(
+            "modules.sns.youtube_uploader.get_youtube_config",
+            return_value={"channel_id": "", "channel_title": "라이온체육관"},
+        ):
+            rows_b = fetch_youtube_comments(service=fake_yt)
+        self.assertEqual([r["comment_id"] for r in rows_b], ["c_viewer"])
+
+        # 2) delete_youtube_comment calls comments().delete(id=...)
+        del_res = delete_youtube_comment("c_reply_123", service=fake_yt)
+        fake_yt.comments.return_value.delete.assert_called_once_with(id="c_reply_123")
+        self.assertTrue(del_res["deleted"])
+        self.assertTrue(del_res["ok"])
+
+        # 3) fetch_instagram_comments skips own IG username; fetch_facebook_comments skips own page_id
+        ig_media_resp = MagicMock(ok=True)
+        ig_media_resp.json.return_value = {"data": [{"id": "m1", "permalink": "https://ig/1", "caption": "cap"}]}
+        ig_cmts_resp = MagicMock(ok=True)
+        ig_cmts_resp.json.return_value = {
+            "data": [
+                {"id": "ig_own", "text": "첫 댓글", "username": "kwanwonl", "timestamp": "2026-12-31T01:00:00+0000"},
+                {"id": "ig_fan", "text": "멋져요", "username": "fan_user", "timestamp": "2026-12-31T01:01:00+0000"},
+            ]
+        }
+        fb_posts_resp = MagicMock(ok=True)
+        fb_posts_resp.json.return_value = {"data": [{"id": "p1", "permalink_url": "https://fb/1", "message": "msg"}]}
+        fb_cmts_resp = MagicMock(ok=True)
+        fb_cmts_resp.json.return_value = {
+            "data": [
+                {"id": "fb_own", "message": "페이지 댓글", "from": {"id": "PAGE_123", "name": "다른이름"}, "created_time": "2026-12-31T01:00:00+0000"},
+                {"id": "fb_fan", "message": "응원합니다", "from": {"id": "USER_456", "name": "학부모"}, "created_time": "2026-12-31T01:01:00+0000"},
+            ]
+        }
+        with (
+            patch(
+                "modules.sns.meta_uploader.get_meta_config",
+                return_value={
+                    "ig_user_id": "IG_123",
+                    "ig_username": "kwanwonl",
+                    "page_id": "PAGE_123",
+                    "page_name": "라이온 Masters",
+                    "page_access_token": "tok",
+                },
+            ),
+            patch("modules.sns.meta_uploader.requests.get", side_effect=[ig_media_resp, ig_cmts_resp, fb_posts_resp, fb_cmts_resp]),
+        ):
+            ig_rows = mu.fetch_instagram_comments()
+            fb_rows = mu.fetch_facebook_comments()
+        self.assertEqual([r["comment_id"] for r in ig_rows], ["ig_fan"])
+        self.assertEqual([r["comment_id"] for r in fb_rows], ["fb_fan"])
+
+        # 4) sync_and_triage_comments skips own comments and purges stale own entries from inbox
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        inbox_p = os.path.join(self.tmp_dir, "own_filter_inbox.json")
+        tip_p = os.path.join(self.tmp_dir, "own_filter_tips.json")
+        with open(inbox_p, "w", encoding="utf-8") as f:
+            json.dump(
+                [
+                    {
+                        "platform": "youtube",
+                        "comment_id": "stale_own_1",
+                        "author": "@lionhapki",
+                        "author_channel_id": "UC_DOJANG",
+                        "is_own_comment": True,
+                        "text": "예전 본인 댓글",
+                        "published_at": now_iso,
+                    },
+                    {
+                        "platform": "youtube",
+                        "comment_id": "keep_viewer_1",
+                        "author": "@viewer_old",
+                        "author_channel_id": "UC_VIEWER_OLD",
+                        "text": "좋은 영상 감사합니다",
+                        "replied": True,
+                        "reply_mode": "manual",
+                        "reply_text": "감사합니다!",
+                        "published_at": now_iso,
+                    },
+                ],
+                f,
+                ensure_ascii=False,
+            )
+        fetched_mix = [
+            {
+                "platform": "youtube",
+                "comment_id": "new_own_by_id",
+                "author": "@lionhapki",
+                "author_channel_id": "UC_DOJANG",
+                "text": "새 본인 첫 댓글",
+                "published_at": now_iso,
+                "reply_count": 0,
+                "has_owner_reply": False,
+            },
+            {
+                "platform": "youtube",
+                "comment_id": "new_own_by_flag",
+                "author": "@other_alias",
+                "is_own_comment": True,
+                "text": "플래그 본인 댓글",
+                "published_at": now_iso,
+                "reply_count": 0,
+                "has_owner_reply": False,
+            },
+        ]
+        with (
+            patch("modules.sns.comment_manager.get_connection_status", return_value={"youtube": {"connected": True}, "instagram": {"connected": False}, "facebook": {"connected": False}}),
+            patch("modules.sns.comment_manager.get_youtube_config", return_value={"channel_id": "UC_DOJANG", "channel_title": "라이온체육관"}),
+            patch("modules.sns.comment_manager.get_meta_config", return_value={}),
+            patch("modules.sns.comment_manager.fetch_youtube_comments", return_value=fetched_mix),
+            patch("modules.sns.comment_manager.reply_youtube_comment") as mock_reply_yt,
+        ):
+            cm.sync_and_triage_comments(
+                auto_reply_green=True,
+                auto_reply_red=True,
+                use_ai=False,
+                inbox_path=inbox_p,
+                tip_queue_path=tip_p,
+                platforms=("youtube",),
+            )
+        mock_reply_yt.assert_not_called()
+        saved_items = cm.load_comment_inbox(inbox_path=inbox_p)
+        self.assertEqual([it["comment_id"] for it in saved_items], ["keep_viewer_1"])
+
 
 if __name__ == "__main__":
     unittest.main()

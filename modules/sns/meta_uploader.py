@@ -653,6 +653,7 @@ def fetch_instagram_comments(
     _raise_meta_http_error(media_resp, "인스타그램 댓글 조회", config_path=config_path)
     out: List[Dict[str, Any]] = []
     own_ig = str(meta.get("ig_username") or "").strip().lstrip("@").lower()
+    own_ig_id = str(meta.get("ig_user_id") or "").strip()
     for m in (media_resp.json().get("data") or []):
         mid = str(m.get("id") or "")
         permalink = str(m.get("permalink") or "")
@@ -675,6 +676,10 @@ def fetch_instagram_comments(
             cid = str(c.get("id") or "")
             if not cid:
                 continue
+            c_user = str(c.get("username") or "").strip().lstrip("@").lower()
+            c_from_id = str(((c.get("from") or {}).get("id")) or "").strip()
+            if (own_ig and c_user == own_ig) or (own_ig_id and c_from_id and c_from_id == own_ig_id):
+                continue
             reps_obj = c.get("replies")
             has_owner_reply: Optional[bool] = None
             owner_reply_text = ""
@@ -695,6 +700,8 @@ def fetch_instagram_comments(
                 "video_id": mid,
                 "video_title": video_title,
                 "author": str(c.get("username") or "인스타 사용자"),
+                "author_id": c_from_id,
+                "is_own_comment": False,
                 "text": str(c.get("text") or "").strip(),
                 "published_at": str(c.get("timestamp") or ""),
                 "permalink": permalink,
@@ -801,6 +808,7 @@ def fetch_facebook_comments(
     )
     _raise_meta_http_error(posts_resp, "페이스북 댓글 조회", config_path=config_path)
     out: List[Dict[str, Any]] = []
+    own_page_name = str(meta.get("page_name") or "").strip().lower()
     for p in (posts_resp.json().get("data") or []):
         pid = str(p.get("id") or "")
         permalink = str(p.get("permalink_url") or "")
@@ -817,13 +825,21 @@ def fetch_facebook_comments(
             cid = str(c.get("id") or "")
             if not cid:
                 continue
-            author = str(((c.get("from") or {}).get("name")) or "페이스북 사용자")
+            from_obj = c.get("from") or {}
+            from_id = str(from_obj.get("id") or "").strip()
+            author = str(from_obj.get("name") or "페이스북 사용자")
+            if (page_id and from_id and from_id == page_id) or (
+                own_page_name and author.strip().lower() == own_page_name
+            ):
+                continue
             out.append({
                 "platform": "facebook",
                 "comment_id": cid,
                 "video_id": pid,
                 "video_title": video_title,
                 "author": author,
+                "author_id": from_id,
+                "is_own_comment": False,
                 "text": str(c.get("message") or "").strip(),
                 "published_at": str(c.get("created_time") or ""),
                 "permalink": permalink,
