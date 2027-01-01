@@ -2877,7 +2877,26 @@ def build_shorts_studio_tab(
                     news_status_text.value = f"[{step}/{total}] {msg}"
                     _safe_update()
 
-                final_mp4 = render_storyboard(nsb, out_mp4, on_progress=_on_prog)
+                render_did = _current_news_draft_id(render_idx)
+                live_match = None
+                sched_target_date = None
+                if render_did:
+                    try:
+                        live_match = next((d for d in load_draft_queue() if d.get("draft_id") == render_did), None)
+                        if live_match is not None:
+                            from modules.sns.shorts_maker import parse_iso_date
+
+                            sched_target_date = parse_iso_date(live_match.get("scheduled_publish_at"))
+                    except Exception:
+                        live_match = None
+                        sched_target_date = None
+
+                final_mp4 = render_storyboard(
+                    nsb,
+                    out_mp4,
+                    on_progress=_on_prog,
+                    target_date=sched_target_date,
+                )
                 thumb_cand = f"{os.path.splitext(final_mp4)[0]}_thumb.jpg"
                 thumb_ok = thumb_cand if os.path.isfile(thumb_cand) else ""
                 ep_outputs = state.get("news_episode_outputs")
@@ -2885,10 +2904,10 @@ def build_shorts_studio_tab(
                     ep_outputs = {}
                     state["news_episode_outputs"] = ep_outputs
                 ep_outputs[render_idx] = {"mp4": final_mp4, "thumb": thumb_ok}
-                render_did = _current_news_draft_id(render_idx)
                 if render_did:
                     try:
-                        live_match = next((d for d in load_draft_queue() if d.get("draft_id") == render_did), None)
+                        if live_match is None:
+                            live_match = next((d for d in load_draft_queue() if d.get("draft_id") == render_did), None)
                         if live_match is not None and str(live_match.get("status") or "") not in ("published", "publishing"):
                             update_draft_storyboard(
                                 render_did,
@@ -2897,6 +2916,9 @@ def build_shorts_studio_tab(
                                 thumbnail_path=thumb_ok,
                                 clear_stale_mp4=False,
                                 rendered_bgm_path=str(nsb.bgm_path or ""),
+                                extra_updates={
+                                    "rendered_seasonal_intro": bool(getattr(nsb, "_last_render_seasonal_intro", False)),
+                                },
                             )
                             _render_draft_queue()
                             _render_news_draft_queue()
@@ -3564,6 +3586,7 @@ def build_shorts_studio_tab(
                     youtube_privacy=str(yt_privacy_dropdown.value or "unlisted"),
                     on_progress=_on_up_progress,
                     bgm_path=(sb.bgm_path if sb else ""),
+                    thumb_offset_ms=(int(getattr(sb, "thumbnail_offset_ms", 0) or 0) if sb else 0),
                 )
                 msgs = list(res.get("success_msgs") or []) + list(res.get("failure_msgs") or [])
                 is_all_ok = bool(res.get("succeeded")) and not bool(res.get("failed"))

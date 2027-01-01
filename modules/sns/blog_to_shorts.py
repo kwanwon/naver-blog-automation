@@ -1398,10 +1398,34 @@ def approve_and_publish_draft(
     rendered_bgm = str(target.get("rendered_bgm_path") or "").strip()
 
     try:
-        if not mp4_path or not os.path.isfile(mp4_path):
+        need_render = (not mp4_path or not os.path.isfile(mp4_path))
+        had_seasonal = target.get("rendered_seasonal_intro")
+        if (
+            not need_render
+            and had_seasonal is not None
+            and not target.get("succeeded_platforms")
+            and not is_news_draft
+            and str(getattr(sb, "theme", "") or "").strip().lower() not in ("news", "reel")
+        ):
+            from modules.sns.shorts_maker import resolve_active_seasonal_intro_path
+
+            want_seasonal = bool(
+                getattr(sb.render, "use_seasonal_intro", False)
+                and resolve_active_seasonal_intro_path()
+            )
+            if bool(had_seasonal) != want_seasonal:
+                print(
+                    f"[Step 1] [BlogToShorts] 예약일 시즌 인트로 상태 변경 감지 "
+                    f"(기존={bool(had_seasonal)} -> 현재={want_seasonal}) -> 재렌더링 진행"
+                )
+                need_render = True
+
+        did_render_now = False
+        rendered_seasonal_val: Optional[bool] = None
+        if need_render:
             if callable(on_progress):
                 try:
-                    on_progress(0, max(1, len(platforms or [])), "🎬 완성 영상이 없어 먼저 렌더링 중...")
+                    on_progress(0, max(1, len(platforms or [])), "🎬 업로드 시점에 맞춰 영상 렌더링 중...")
                 except Exception:
                     pass
             out_dir = os.path.join(get_app_data_dir(), "sns_outputs")
@@ -1410,6 +1434,8 @@ def approve_and_publish_draft(
 
             mp4_path = os.path.join(out_dir, build_readable_output_filename(sb, draft_id=draft_id))
             mp4_path = render_storyboard(sb, mp4_path)
+            did_render_now = True
+            rendered_seasonal_val = bool(getattr(sb, "_last_render_seasonal_intro", False))
             rendered_bgm = str(sb.bgm_path or "").strip()
             thumb_cand = f"{os.path.splitext(mp4_path)[0]}_thumb.jpg"
             if os.path.isfile(thumb_cand):
@@ -1492,6 +1518,9 @@ def approve_and_publish_draft(
             "remaining_platforms": unpub_all,
             "platform_published_at": plat_pub_at,
         }
+        if did_render_now:
+            updates["storyboard"] = sb.to_dict()
+            updates["rendered_seasonal_intro"] = bool(rendered_seasonal_val)
         if now_succ and not merged_fail and not still_scheduled:
             updates["status"] = "published"
             updates["published_at"] = now_iso
@@ -1668,6 +1697,7 @@ def update_draft_storyboard(
             target["output_mp4"] = ""
             target["preview_storage_path"] = ""
             target["rendered_bgm_path"] = ""
+            target["rendered_seasonal_intro"] = None
             removed_stale = True
 
         clean_thumb = str(thumbnail_path or "").strip()

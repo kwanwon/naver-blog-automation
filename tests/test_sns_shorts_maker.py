@@ -14132,6 +14132,251 @@ class TestShortsEngine(unittest.TestCase):
         self.assertTrue(rc_rt.use_seasonal_intro)
         self.assertFalse(RenderConfig.from_dict({}).use_seasonal_intro)
 
+    def test_seasonal_intro_path_utils_ig_offset_schedule_date_and_editor_toggle(self) -> None:
+        import datetime
+        import shutil
+        from unittest.mock import patch
+        import cv2
+        import numpy as np
+        from modules.sns.blog_to_shorts import approve_and_publish_draft, load_draft_queue, save_draft_queue
+        from modules.sns.models import RenderConfig, SceneItem, ShortsStoryboard
+        from modules.sns.shorts_maker import (
+            SEASONAL_INTRO_FILENAME,
+            ShortsMaker,
+            resolve_active_seasonal_intro_path,
+        )
+        from modules.sns.shorts_pipeline import render_storyboard
+
+        # 1) Path resolution MUST use real utils.path_utils (never utils.path_helper)
+        with open(os.path.join("modules", "sns", "shorts_maker.py"), "r", encoding="utf-8") as f:
+            sm_src = f.read()
+        self.assertNotIn("utils.path_helper", sm_src)
+        self.assertIn("from utils.path_utils import get_app_data_dir, get_resource_path", sm_src)
+
+        bundled_intro = os.path.abspath(os.path.join("assets", "sns", "intros", SEASONAL_INTRO_FILENAME))
+        self.assertTrue(os.path.isfile(bundled_intro))
+
+        cfg_on = os.path.join(self.tmp_dir, "seasonal_cfg_on.json")
+        with open(cfg_on, "w", encoding="utf-8") as f:
+            json.dump({"seasonal_intro_enabled": True}, f)
+
+        fake_app_data = os.path.join(self.tmp_dir, "fake_app_data")
+        user_intro_dir = os.path.join(fake_app_data, "sns_intros")
+        os.makedirs(user_intro_dir, exist_ok=True)
+        user_override_intro = os.path.join(user_intro_dir, SEASONAL_INTRO_FILENAME)
+        shutil.copy2(bundled_intro, user_override_intro)
+
+        with patch("utils.path_utils.get_app_data_dir", return_value=fake_app_data):
+            resolved_override = resolve_active_seasonal_intro_path(
+                today=datetime.date(2027, 1, 1),
+                settings_path=cfg_on,
+            )
+            self.assertEqual(os.path.abspath(resolved_override), os.path.abspath(user_override_intro))
+
+        empty_app_data = os.path.join(self.tmp_dir, "empty_app_data")
+        os.makedirs(empty_app_data, exist_ok=True)
+        frozen_res_intro = os.path.join(self.tmp_dir, "frozen_res", SEASONAL_INTRO_FILENAME)
+        os.makedirs(os.path.dirname(frozen_res_intro), exist_ok=True)
+        shutil.copy2(bundled_intro, frozen_res_intro)
+
+        with patch("utils.path_utils.get_app_data_dir", return_value=empty_app_data), \
+             patch("utils.path_utils.get_resource_path", return_value=frozen_res_intro):
+            resolved_frozen = resolve_active_seasonal_intro_path(
+                today=datetime.date(2027, 1, 1),
+                settings_path=cfg_on,
+            )
+            self.assertEqual(os.path.abspath(resolved_frozen), os.path.abspath(frozen_res_intro))
+
+        # 2) Instagram thumbnail_offset_ms shift, idempotency on re-render, and reset when OFF
+        content_img = os.path.join(self.tmp_dir, "audit_blue.jpg")
+        img_arr = np.zeros((960, 540, 3), dtype=np.uint8)
+        img_arr[:, :] = (210, 80, 30)
+        cv2.imwrite(content_img, img_arr)
+
+        maker = ShortsMaker()
+        with patch("modules.sns.shorts_maker.resolve_active_seasonal_intro_path", return_value=bundled_intro):
+            sb_base = ShortsStoryboard(
+                theme="kids",
+                voice_style="none",
+                bgm_path="",
+                hook_text="오프셋 기준",
+                scenes=[SceneItem(media_path=content_img, media_type="image", duration=2.2, caption="본문", order=0)],
+                render=RenderConfig(
+                    width=360, height=640, fps=24, transition_sec=0.0,
+                    show_top_ticker=False, show_key_point_banner=False, full_bleed=True,
+                    use_seasonal_intro=False,
+                ),
+            )
+            out_base = os.path.join(self.tmp_dir, "audit_base.mp4")
+            maker.render(sb_base, out_base)
+            dur_base = float(maker._probe_video_duration(out_base))
+            self.assertEqual(sb_base.thumbnail_offset_ms, 0)
+            self.assertFalse(getattr(sb_base, "_last_render_seasonal_intro", True))
+
+            sb_kids = ShortsStoryboard(
+                theme="kids",
+                voice_style="none",
+                bgm_path="",
+                hook_text="오프셋 테스트",
+                scenes=[SceneItem(media_path=content_img, media_type="image", duration=2.2, caption="본문", order=0)],
+                render=RenderConfig(
+                    width=360, height=640, fps=24, transition_sec=0.0,
+                    show_top_ticker=False, show_key_point_banner=False, full_bleed=True,
+                    use_seasonal_intro=True,
+                ),
+            )
+            out_kids_1 = os.path.join(self.tmp_dir, "audit_kids_1.mp4")
+            maker.render(sb_kids, out_kids_1)
+            first_offset = int(sb_kids.thumbnail_offset_ms)
+            self.assertGreaterEqual(first_offset, 2500)
+            self.assertTrue(getattr(sb_kids, "_last_render_seasonal_intro", False))
+
+            # Re-rendering the SAME storyboard must NOT double-shift thumbnail_offset_ms
+            out_kids_2 = os.path.join(self.tmp_dir, "audit_kids_2.mp4")
+            maker.render(sb_kids, out_kids_2)
+            self.assertEqual(int(sb_kids.thumbnail_offset_ms), first_offset)
+            self.assertTrue(getattr(sb_kids, "_last_render_seasonal_intro", False))
+
+            # Turning seasonal intro OFF must reset thumbnail_offset_ms to 0
+            sb_kids.render.use_seasonal_intro = False
+            out_kids_off = os.path.join(self.tmp_dir, "audit_kids_off.mp4")
+            maker.render(sb_kids, out_kids_off)
+            self.assertEqual(int(sb_kids.thumbnail_offset_ms), 0)
+            self.assertFalse(getattr(sb_kids, "_last_render_seasonal_intro", True))
+
+            # News theme must keep thumbnail_offset_ms == 0 even when use_seasonal_intro=True
+            sb_news = ShortsStoryboard(
+                theme="news",
+                voice_style="none",
+                bgm_path="",
+                hook_text="뉴스",
+                scenes=[SceneItem(media_path=content_img, media_type="image", duration=2.2, caption="뉴스", order=0)],
+                render=RenderConfig(
+                    width=360, height=640, fps=24, transition_sec=0.0,
+                    show_top_ticker=False, show_key_point_banner=False, full_bleed=True,
+                    use_seasonal_intro=True,
+                ),
+            )
+            out_news = os.path.join(self.tmp_dir, "audit_news.mp4")
+            maker.render(sb_news, out_news)
+            self.assertEqual(int(sb_news.thumbnail_offset_ms), 0)
+
+        # 3) target_date forwarding in render_storyboard + publish-time reconciliation in approve_and_publish_draft
+        sb_jan8 = ShortsStoryboard(
+            theme="kids",
+            voice_style="none",
+            bgm_path="",
+            hook_text="예약일 테스트",
+            scenes=[SceneItem(media_path=content_img, media_type="image", duration=2.2, caption="본문", order=0)],
+            render=RenderConfig(
+                width=360, height=640, fps=24, transition_sec=0.0,
+                show_top_ticker=False, show_key_point_banner=False, full_bleed=True,
+                use_seasonal_intro=True,
+            ),
+        )
+        out_jan8 = os.path.join(self.tmp_dir, "audit_jan8.mp4")
+        render_storyboard(sb_jan8, out_jan8, target_date=datetime.date(2027, 1, 8))
+        self.assertLess(abs(float(maker._probe_video_duration(out_jan8)) - dur_base), 0.35)
+        self.assertEqual(int(sb_jan8.thumbnail_offset_ms), 0)
+
+        sb_feb5 = ShortsStoryboard.from_dict(sb_jan8.to_dict())
+        out_feb5 = os.path.join(self.tmp_dir, "audit_feb5.mp4")
+        render_storyboard(sb_feb5, out_feb5, target_date=datetime.date(2027, 2, 5))
+        self.assertGreater(float(maker._probe_video_duration(out_feb5)), dur_base + 1.8)
+        self.assertGreaterEqual(int(sb_feb5.thumbnail_offset_ms), 2500)
+
+        qpath = os.path.join(self.tmp_dir, "audit_queue.json")
+        fake_mp4 = os.path.join(self.tmp_dir, "prerendered.mp4")
+        with open(fake_mp4, "wb") as f:
+            f.write(b"0" * 2048)
+
+        def _make_draft(draft_id: str, rendered_seasonal: bool, use_seasonal: bool, succeeded: list) -> dict:
+            return {
+                "draft_id": draft_id,
+                "source_type": "blog",
+                "status": "pending_approval",
+                "title": draft_id,
+                "output_mp4": fake_mp4,
+                "thumbnail_path": "",
+                "rendered_seasonal_intro": rendered_seasonal,
+                "succeeded_platforms": list(succeeded),
+                "storyboard": ShortsStoryboard(
+                    theme="kids",
+                    voice_style="none",
+                    bgm_path="",
+                    hook_text="테스트",
+                    scenes=[SceneItem(media_path=content_img, media_type="image", duration=2.2, caption="본문", order=0)],
+                    render=RenderConfig(use_seasonal_intro=use_seasonal),
+                ).to_dict(),
+            }
+
+        save_draft_queue(
+            [
+                _make_draft("d_strip", rendered_seasonal=True, use_seasonal=True, succeeded=[]),
+                _make_draft("d_add", rendered_seasonal=False, use_seasonal=True, succeeded=[]),
+                _make_draft("d_per_off", rendered_seasonal=False, use_seasonal=False, succeeded=[]),
+                _make_draft("d_mid_pub", rendered_seasonal=True, use_seasonal=True, succeeded=["facebook"]),
+            ],
+            queue_path=qpath,
+        )
+
+        def _fake_render_off(sb_arg, out_arg, **_kw):
+            sb_arg.thumbnail_offset_ms = 0
+            setattr(sb_arg, "_last_render_seasonal_intro", False)
+            with open(out_arg, "wb") as f:
+                f.write(b"1" * 2048)
+            return out_arg
+
+        def _fake_render_on(sb_arg, out_arg, **_kw):
+            sb_arg.thumbnail_offset_ms = 3400
+            setattr(sb_arg, "_last_render_seasonal_intro", True)
+            with open(out_arg, "wb") as f:
+                f.write(b"2" * 2048)
+            return out_arg
+
+        # 3a) d_strip: pre-rendered WITH intro, publishing outside holiday -> re-renders WITHOUT intro
+        with patch("modules.sns.shorts_maker.resolve_active_seasonal_intro_path", return_value=""), \
+             patch("modules.sns.blog_to_shorts.render_storyboard", side_effect=_fake_render_off) as m_rend, \
+             patch("modules.sns.blog_to_shorts.publish_video_to_platforms", return_value={"succeeded": ["instagram"], "failed": [], "results": {}}) as m_pub:
+            approve_and_publish_draft("d_strip", platforms=["instagram"], queue_path=qpath)
+            self.assertEqual(m_rend.call_count, 1)
+            self.assertNotIn("thumb_offset_ms", m_pub.call_args.kwargs)
+        d_strip_after = next(d for d in load_draft_queue(queue_path=qpath) if d["draft_id"] == "d_strip")
+        self.assertFalse(d_strip_after["rendered_seasonal_intro"])
+
+        # 3b) d_add: pre-rendered WITHOUT intro, publishing inside holiday -> re-renders WITH intro & forwards offset
+        with patch("modules.sns.shorts_maker.resolve_active_seasonal_intro_path", return_value=bundled_intro), \
+             patch("modules.sns.blog_to_shorts.render_storyboard", side_effect=_fake_render_on) as m_rend, \
+             patch("modules.sns.blog_to_shorts.publish_video_to_platforms", return_value={"succeeded": ["instagram"], "failed": [], "results": {}}) as m_pub:
+            approve_and_publish_draft("d_add", platforms=["instagram"], queue_path=qpath)
+            self.assertEqual(m_rend.call_count, 1)
+            self.assertEqual(m_pub.call_args.kwargs.get("thumb_offset_ms"), 3400)
+        d_add_after = next(d for d in load_draft_queue(queue_path=qpath) if d["draft_id"] == "d_add")
+        self.assertTrue(d_add_after["rendered_seasonal_intro"])
+
+        # 3c) d_per_off: per-video toggle OFF -> must NOT re-render even during holiday window
+        with patch("modules.sns.shorts_maker.resolve_active_seasonal_intro_path", return_value=bundled_intro), \
+             patch("modules.sns.blog_to_shorts.render_storyboard", side_effect=_fake_render_on) as m_rend, \
+             patch("modules.sns.blog_to_shorts.publish_video_to_platforms", return_value={"succeeded": ["instagram"], "failed": [], "results": {}}):
+            approve_and_publish_draft("d_per_off", platforms=["instagram"], queue_path=qpath)
+            self.assertEqual(m_rend.call_count, 0)
+
+        # 3d) d_mid_pub: already succeeded on another platform -> must NOT re-render mid-staggered publish
+        with patch("modules.sns.shorts_maker.resolve_active_seasonal_intro_path", return_value=""), \
+             patch("modules.sns.blog_to_shorts.render_storyboard", side_effect=_fake_render_off) as m_rend, \
+             patch("modules.sns.blog_to_shorts.publish_video_to_platforms", return_value={"succeeded": ["instagram"], "failed": [], "results": {}}):
+            approve_and_publish_draft("d_mid_pub", platforms=["instagram"], queue_path=qpath)
+            self.assertEqual(m_rend.call_count, 0)
+
+        # 4) Editor per-video toggle & news/reel isolation check
+        with open(os.path.join("modules", "sns", "shorts_editor_window.py"), "r", encoding="utf-8") as f:
+            ed_src = f.read()
+        self.assertIn("seasonal_intro_sw = ft.Switch(", ed_src)
+        self.assertIn("sb.render.use_seasonal_intro = bool(seasonal_intro_sw.value)", ed_src)
+        self.assertNotIn("sb.render.use_seasonal_intro = True", ed_src)
+        self.assertIn("seasonal_intro_sw.visible = False", ed_src)
+        self.assertIn("seasonal_intro_sw.on_change = _on_pacing_option_change", ed_src)
+
 
 if __name__ == "__main__":
     unittest.main()

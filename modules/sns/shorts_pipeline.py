@@ -294,9 +294,17 @@ def render_storyboard(
     storyboard: ShortsStoryboard,
     output_path: str,
     on_progress: ProgressCallback = None,
+    target_date: Any = None,
 ) -> str:
     """Render any Full-Auto or user-edited Semi-Auto storyboard into an MP4 file."""
-    result_path = ShortsMaker().render(storyboard, output_path, on_progress=on_progress)
+    from modules.sns.shorts_maker import parse_iso_date
+
+    result_path = ShortsMaker().render(
+        storyboard,
+        output_path,
+        on_progress=on_progress,
+        target_date=parse_iso_date(target_date),
+    )
     try:
         record_used_media([s.media_path for s in storyboard.scenes])
         if storyboard.series_name and storyboard.episode_number > 0:

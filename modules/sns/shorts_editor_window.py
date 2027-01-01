@@ -38,6 +38,7 @@ from modules.sns.media_utils import (
 from modules.sns.models import (
     DEFAULT_SPEECH_RATE,
     SPEECH_RATE_OPTIONS,
+    RenderConfig,
     SceneItem,
     ShortsStoryboard,
     format_speech_rate_key,
@@ -55,6 +56,7 @@ from modules.sns.publish_scheduler import (
     schedule_drafts_in_order,
     schedule_news_drafts_in_order,
 )
+from modules.sns.shorts_maker import parse_iso_date
 from modules.sns.shorts_pipeline import (
     compress_storyboard_to_target_duration,
     estimate_storyboard_duration,
@@ -848,6 +850,7 @@ def build_shorts_editor_view(
                 ending_cta="궁금한 점은 댓글로 남겨주세요!",
                 hashtags=["합기도", "라이온체육관", "쇼츠"],
                 scenes=[],
+                render=RenderConfig(use_seasonal_intro=True),
             ),
         }
 
@@ -871,6 +874,17 @@ def build_shorts_editor_view(
 
     def _current_mode() -> str:
         return resolve_editor_mode(_current_item(), _current_sb(), forced_mode=forced_mode)
+
+    def _resolve_item_target_date(target_item: Dict[str, Any], draft_id_val: str) -> Any:
+        raw_s = str(target_item.get("scheduled_publish_at") or "").strip()
+        if not raw_s and draft_id_val:
+            try:
+                live_d = next((d for d in load_draft_queue(queue_path=queue_path) if d.get("draft_id") == draft_id_val), None)
+                if live_d:
+                    raw_s = str(live_d.get("scheduled_publish_at") or "").strip()
+            except Exception:
+                raw_s = ""
+        return parse_iso_date(raw_s)
 
     video_frame_cache: Dict[tuple, str] = {}
 
@@ -1041,6 +1055,10 @@ def build_shorts_editor_view(
         value=True,
     )
     outro_sw = ft.Switch(label="마지막 도장 아웃트로 붙이기", value=False)
+    seasonal_intro_sw = ft.Switch(
+        label="🌅 새해 일출 인트로 붙이기 (1/1~1/7·설연휴 자동)",
+        value=True,
+    )
     dynamic_cut_sw = ft.Switch(label="🎞️ 긴 사진 자연스러운 왕복 무빙 (줌인→아웃·좌→우)", value=True)
     ticker_sw = ft.Switch(label="🎞️ 상단 흐르는 띠(전광판)", value=True)
     ticker_field = ft.TextField(label="상단 흐르는 띠 문구 (비우면 자동)", text_size=12, dense=True, expand=True)
@@ -1212,10 +1230,12 @@ def build_shorts_editor_view(
             sb.render.show_top_ticker = False
             sb.render.reel_preset = str(reel_preset_dd.value or "auto")
             sb.render.color_grade = str(color_grade_dd.value or "")
+            sb.render.use_seasonal_intro = False
         elif mode == "news":
             sb.theme = "news"
             sb.ending_cta = ""
             sb.outro.enabled = False
+            sb.render.use_seasonal_intro = False
             if voice_dd.value:
                 sb.voice_style = str(voice_dd.value)
             sb.render.show_top_ticker = bool(ticker_sw.value)
@@ -1242,7 +1262,7 @@ def build_shorts_editor_view(
             if fb_on:
                 sb.render.bgm_ducking = True
             sb.render.append_subscribe_cta = True
-            sb.render.use_seasonal_intro = True
+            sb.render.use_seasonal_intro = bool(seasonal_intro_sw.value)
             sb.render.show_top_ticker = bool(ticker_sw.value)
             sb.render.top_ticker_text = (ticker_field.value or "").strip()
             try:
@@ -2027,6 +2047,7 @@ def build_shorts_editor_view(
                     matched_opt_key = custom_bgm_key
                 bgm_dd.value = matched_opt_key or "auto"
             outro_sw.value = False if mode in ("reel", "news") else bool(sb.outro.enabled)
+            seasonal_intro_sw.value = False if mode in ("reel", "news") else bool(getattr(sb.render, "use_seasonal_intro", False))
             ticker_sw.value = False if mode == "reel" else bool(getattr(sb.render, "show_top_ticker", True))
             ticker_field.value = str(getattr(sb.render, "top_ticker_text", "") or "")
             t_dur_val = float(getattr(sb.render, "target_duration_sec", 0.0) or 0.0)
@@ -2096,6 +2117,8 @@ def build_shorts_editor_view(
                 ticker_row.visible = True
                 switches_row.visible = True
                 outro_sw.visible = False
+                seasonal_intro_sw.visible = False
+                seasonal_intro_sw.value = False
                 full_bleed_sw.visible = False
                 full_bleed_sw.value = False
                 dynamic_cut_sw.visible = True
@@ -2142,6 +2165,7 @@ def build_shorts_editor_view(
                 ticker_row.visible = True
                 switches_row.visible = True
                 outro_sw.visible = True
+                seasonal_intro_sw.visible = True
                 full_bleed_sw.visible = True
                 full_bleed_sw.value = bool(getattr(sb.render, "full_bleed", False))
                 dynamic_cut_sw.visible = True
@@ -2451,7 +2475,10 @@ def build_shorts_editor_view(
                     _safe_page_update(page)
 
                 render_sb = ShortsStoryboard.from_dict(sb.to_dict())
-                rendered = render_storyboard(render_sb, out_path, on_progress=_cb)
+                t_date = _resolve_item_target_date(item, did)
+                rendered = render_storyboard(render_sb, out_path, on_progress=_cb, target_date=t_date)
+                sb.thumbnail_offset_ms = int(getattr(render_sb, "thumbnail_offset_ms", 0) or 0)
+                item["rendered_seasonal_intro"] = bool(getattr(render_sb, "_last_render_seasonal_intro", False))
                 item["output_mp4"] = rendered
                 item["rendered_bgm_path"] = str(render_sb.bgm_path or "").strip()
                 item["dirty_since_render"] = False
@@ -2477,6 +2504,7 @@ def build_shorts_editor_view(
                         clear_stale_mp4=False,
                         queue_path=queue_path,
                         rendered_bgm_path=str(item.get("rendered_bgm_path") or ""),
+                        extra_updates={"rendered_seasonal_intro": item["rendered_seasonal_intro"]},
                     )
                 try:
                     remove_managed_output_artifacts(
@@ -2651,6 +2679,7 @@ def build_shorts_editor_view(
                             render_sb,
                             os.path.join(_get_outputs_dir(), build_readable_output_filename(render_sb)),
                         )
+                        sb.thumbnail_offset_ms = int(getattr(render_sb, "thumbnail_offset_ms", 0) or 0)
                         used_bgm_path = render_sb.bgm_path
                         item["output_mp4"] = mp4
                         item["rendered_bgm_path"] = used_bgm_path
@@ -2669,6 +2698,7 @@ def build_shorts_editor_view(
                         config_path=config_path,
                         on_progress=_on_up_progress,
                         bgm_path=used_bgm_path,
+                        thumb_offset_ms=int(getattr(sb, "thumbnail_offset_ms", 0) or 0),
                     )
                 msgs = list(pub.get("success_msgs") or []) + list(pub.get("failure_msgs") or [])
                 summary_line = " | ".join(msgs) or "업로드 완료"
@@ -2934,6 +2964,7 @@ def build_shorts_editor_view(
 
                 render_sb = ShortsStoryboard.from_dict(first_sb.to_dict())
                 rendered = render_storyboard(render_sb, out_path, on_progress=_cb_rb)
+                first_sb.thumbnail_offset_ms = int(getattr(render_sb, "thumbnail_offset_ms", 0) or 0)
                 thumb_cand = f"{os.path.splitext(rendered)[0]}_thumb.jpg"
                 thumb_p = thumb_cand if os.path.isfile(thumb_cand) else ""
                 item["output_mp4"] = rendered
@@ -3041,6 +3072,7 @@ def build_shorts_editor_view(
     voice_dd.on_change = _on_pacing_option_change
     bgm_dd.on_change = _on_pacing_option_change
     outro_sw.on_change = _on_pacing_option_change
+    seasonal_intro_sw.on_change = _on_pacing_option_change
     full_bleed_sw.on_change = _on_full_bleed_change
     ticker_sw.on_change = lambda e: (_on_pacing_option_change(e), _refresh_cover_preview(sync=False))
     reel_preset_dd.on_change = _on_pacing_option_change
@@ -3184,7 +3216,7 @@ def build_shorts_editor_view(
 
     pacing_compress_row = ft.Row([target_dur_dd, speed_dd, btn_compress], spacing=8, wrap=True)
     ticker_row = ft.Row([ticker_sw, ticker_field], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)
-    switches_row = ft.Row([full_bleed_sw, outro_sw, dynamic_cut_sw], spacing=14, wrap=True)
+    switches_row = ft.Row([full_bleed_sw, seasonal_intro_sw, outro_sw, dynamic_cut_sw], spacing=14, wrap=True)
     btn_auto_blur = ft.OutlinedButton(
         text="🛡️ 초상권 자동 모자이크",
         on_click=_on_auto_privacy_blur_click,

@@ -49,6 +49,21 @@ SEASONAL_INTRO_WINDOWS: Tuple[Tuple[str, str], ...] = (
 SEASONAL_INTRO_FILENAME = "new_year_2027_intro.mp4"
 
 
+def parse_iso_date(raw_value: Any) -> Optional[datetime.date]:
+    """Parse a YYYY-MM-DD / ISO-8601 datetime string or date object into a datetime.date, or None."""
+    if isinstance(raw_value, datetime.datetime):
+        return raw_value.date()
+    if isinstance(raw_value, datetime.date):
+        return raw_value
+    text = str(raw_value or "").strip()
+    if len(text) < 10:
+        return None
+    try:
+        return datetime.date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
 def resolve_active_seasonal_intro_path(
     today: Optional[datetime.date] = None,
     settings_path: Optional[str] = None,
@@ -78,7 +93,7 @@ def resolve_active_seasonal_intro_path(
         candidates.append(custom_path)
 
     try:
-        from utils.path_helper import get_app_data_dir, get_resource_path
+        from utils.path_utils import get_app_data_dir, get_resource_path
 
         candidates.append(os.path.join(get_app_data_dir(), "sns_intros", SEASONAL_INTRO_FILENAME))
         candidates.append(get_resource_path(os.path.join("assets", "sns", "intros", SEASONAL_INTRO_FILENAME)))
@@ -2813,16 +2828,19 @@ class ShortsMaker:
         intro_path: str,
         cfg: RenderConfig,
         work_dir: str,
-    ) -> bool:
-        """Prepend a seasonal greeting intro MP4 before Scene 0 with a smooth 0.30s fade transition."""
+    ) -> float:
+        """Prepend a seasonal greeting intro MP4 before Scene 0 with a smooth 0.30s fade transition.
+
+        Returns the content-start shift in seconds (0.0 if skipped or failed).
+        """
         if not intro_path or not os.path.isfile(intro_path) or not assembled_path or not os.path.isfile(assembled_path):
-            return False
+            return 0.0
         W, H = int(cfg.width), int(cfg.height)
         fps = max(24, int(cfg.fps or 30))
         intro_dur = float(self._probe_video_duration(intro_path) or 0.0)
         main_dur = float(self._probe_video_duration(assembled_path) or 0.0)
         if intro_dur < 0.5 or main_dur < 0.4:
-            return False
+            return 0.0
         fade_d = min(0.30, intro_dur * 0.25, main_dur * 0.25)
         offset = max(0.10, intro_dur - fade_d)
         intro_has_audio = bool(probe_media(intro_path).get("has_audio"))
@@ -2877,7 +2895,7 @@ class ShortsMaker:
                         f"[Step 2] [ShortsMaker] 시즌 인사 인트로 합성 완료 "
                         f"({os.path.basename(intro_path)}, {intro_dur:.2f}s, {label})"
                     )
-                    return True
+                    return float(offset) if label == "xfade" else float(intro_dur)
             except Exception as ex:
                 print(f"[Step 2] [ShortsMaker] 시즌 인사 인트로({label}) 합성 건너뜀: {ex}")
                 if os.path.isfile(out_path):
@@ -2885,7 +2903,7 @@ class ShortsMaker:
                         os.remove(out_path)
                     except OSError:
                         pass
-        return False
+        return 0.0
 
     def _pick_subscribe_cta_backdrop(
         self,
@@ -2932,6 +2950,7 @@ class ShortsMaker:
         storyboard: ShortsStoryboard,
         output_path: str,
         on_progress: ProgressCallback = None,
+        target_date: Optional[datetime.date] = None,
     ) -> str:
         """Render the complete ShortsStoryboard into output_path and return the path."""
         ordered_scenes = storyboard.ordered_scenes()
@@ -3245,18 +3264,38 @@ class ShortsMaker:
                 )
             else:
                 self._finalize_no_bgm(assembled_path, abs_out)
+            setattr(storyboard, "_last_render_seasonal_intro", False)
+            if storyboard.theme != "reel":
+                storyboard.thumbnail_offset_ms = 0
             if (
                 bool(getattr(cfg, "use_seasonal_intro", False))
                 and storyboard.theme not in ("news", "reel")
             ):
-                seasonal_intro_path = resolve_active_seasonal_intro_path()
+                eff_target_date = parse_iso_date(target_date)
+                seasonal_intro_path = resolve_active_seasonal_intro_path(today=eff_target_date)
                 if seasonal_intro_path:
-                    self._prepend_seasonal_intro_clip(
-                        assembled_path=abs_out,
-                        intro_path=seasonal_intro_path,
-                        cfg=cfg,
-                        work_dir=work_dir,
+                    intro_shift_sec = float(
+                        self._prepend_seasonal_intro_clip(
+                            assembled_path=abs_out,
+                            intro_path=seasonal_intro_path,
+                            cfg=cfg,
+                            work_dir=work_dir,
+                        )
+                        or 0.0
                     )
+                    if intro_shift_sec > 0.0:
+                        setattr(storyboard, "_last_render_seasonal_intro", True)
+                        out_dur_after = float(self._probe_video_duration(abs_out) or 0.0)
+                        base_off_ms = int(getattr(storyboard, "thumbnail_offset_ms", 0) or 0)
+                        if base_off_ms > 0:
+                            new_off_ms = base_off_ms + int(round(intro_shift_sec * 1000.0))
+                        else:
+                            # 0.50s after xfade start (~0.20s after 0.30s fade finishes) so Scene 0 is crisp for IG cover
+                            new_off_ms = int(round((intro_shift_sec + 0.50) * 1000.0))
+                        if out_dur_after > 0.6:
+                            max_off_ms = max(0, int(round((out_dur_after - 0.30) * 1000.0)))
+                            new_off_ms = min(new_off_ms, max_off_ms)
+                        storyboard.thumbnail_offset_ms = max(0, new_off_ms)
             if os.path.basename(os.path.dirname(abs_out)) == "sns_outputs":
                 try:
                     from modules.sns.storage_cleanup import cleanup_sns_storage
