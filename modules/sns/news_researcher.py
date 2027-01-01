@@ -2830,6 +2830,7 @@ def plan_dojo_news_shorts(
             show_top_ticker=False,
             show_key_point_banner=False,
             append_subscribe_cta=True,
+            use_seasonal_intro=True,
             bgm_ducking=bgm_duck,
         ),
     )

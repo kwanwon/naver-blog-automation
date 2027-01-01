@@ -275,6 +275,7 @@ def build_storyboard(
                 transition_sfx=True,
                 bgm_ducking=True,
                 append_subscribe_cta=True,
+                use_seasonal_intro=True,
                 target_duration_sec=round(eff_target_dur, 1) if eff_target_dur > 0.0 else 0.0,
                 speech_speed=eff_speed_preset,
                 speech_rate=eff_speech_rate,

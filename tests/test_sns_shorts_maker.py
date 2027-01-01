@@ -14018,6 +14018,120 @@ class TestShortsEngine(unittest.TestCase):
         saved_items = cm.load_comment_inbox(inbox_path=inbox_p)
         self.assertEqual([it["comment_id"] for it in saved_items], ["keep_viewer_1"])
 
+    def test_seasonal_new_year_intro_window_isolation_and_prepend(self) -> None:
+        import datetime
+        from unittest.mock import patch
+        import cv2
+        import numpy as np
+        from modules.sns.models import RenderConfig, SceneItem, ShortsStoryboard
+        from modules.sns.shorts_maker import (
+            SEASONAL_INTRO_FILENAME,
+            ShortsMaker,
+            resolve_active_seasonal_intro_path,
+        )
+
+        # 1) Date window gating & master toggle
+        cfg_on = os.path.join(self.tmp_dir, "seasonal_on.json")
+        with open(cfg_on, "w", encoding="utf-8") as f:
+            json.dump({"seasonal_intro_enabled": True}, f)
+        cfg_off = os.path.join(self.tmp_dir, "seasonal_off.json")
+        with open(cfg_off, "w", encoding="utf-8") as f:
+            json.dump({"seasonal_intro_enabled": False}, f)
+
+        for d_ok in (
+            datetime.date(2027, 1, 1),
+            datetime.date(2027, 1, 7),
+            datetime.date(2027, 2, 5),
+            datetime.date(2027, 2, 10),
+        ):
+            p = resolve_active_seasonal_intro_path(today=d_ok, settings_path=cfg_on)
+            self.assertTrue(p.endswith(SEASONAL_INTRO_FILENAME), f"Expected intro on {d_ok}, got {p!r}")
+            self.assertTrue(os.path.isfile(p))
+            self.assertEqual(resolve_active_seasonal_intro_path(today=d_ok, settings_path=cfg_off), "")
+
+        for d_no in (
+            datetime.date(2026, 12, 31),
+            datetime.date(2027, 1, 8),
+            datetime.date(2027, 2, 4),
+            datetime.date(2027, 2, 11),
+        ):
+            self.assertEqual(resolve_active_seasonal_intro_path(today=d_no, settings_path=cfg_on), "")
+
+        # 2) Render isolation: kids gets intro (~+2.3s) & keeps content thumbnail; news & reel NEVER get intro
+        content_img = os.path.join(self.tmp_dir, "content_blue.jpg")
+        img_arr = np.zeros((960, 540, 3), dtype=np.uint8)
+        img_arr[:, :] = (220, 90, 20)  # bright blue (BGR) so sunrise orange is easily distinguishable
+        cv2.imwrite(content_img, img_arr)
+
+        bundled_intro = os.path.abspath(os.path.join("assets", "sns", "intros", SEASONAL_INTRO_FILENAME))
+        self.assertTrue(os.path.isfile(bundled_intro))
+
+        maker = ShortsMaker()
+        with patch("modules.sns.shorts_maker.resolve_active_seasonal_intro_path", return_value=bundled_intro):
+            # Baseline kids without seasonal intro
+            sb_base = ShortsStoryboard(
+                theme="kids",
+                voice_style="none",
+                bgm_path="",
+                hook_text="테스트 제목",
+                scenes=[SceneItem(media_path=content_img, media_type="image", duration=2.2, caption="본문", order=0)],
+                render=RenderConfig(
+                    width=360, height=640, fps=24, transition_sec=0.0,
+                    show_top_ticker=False, show_key_point_banner=False, full_bleed=True,
+                    use_seasonal_intro=False,
+                ),
+            )
+            out_base = os.path.join(self.tmp_dir, "ny_base.mp4")
+            maker.render(sb_base, out_base)
+            dur_base = float(maker._probe_video_duration(out_base))
+
+            # Dojo kids WITH seasonal intro
+            sb_kids = ShortsStoryboard(
+                theme="kids",
+                voice_style="none",
+                bgm_path="",
+                hook_text="테스트 제목",
+                scenes=[SceneItem(media_path=content_img, media_type="image", duration=2.2, caption="본문", order=0)],
+                render=RenderConfig(
+                    width=360, height=640, fps=24, transition_sec=0.0,
+                    show_top_ticker=False, show_key_point_banner=False, full_bleed=True,
+                    use_seasonal_intro=True,
+                ),
+            )
+            out_kids = os.path.join(self.tmp_dir, "ny_kids.mp4")
+            maker.render(sb_kids, out_kids)
+            dur_kids = float(maker._probe_video_duration(out_kids))
+            self.assertGreater(dur_kids, dur_base + 1.8)
+            # Content thumbnail must remain blue-dominant (not overwritten by orange sunrise intro)
+            thumb_kids = cv2.imread(os.path.join(self.tmp_dir, "ny_kids_thumb.jpg"))
+            self.assertIsNotNone(thumb_kids)
+            mean_b, _, mean_r = cv2.mean(thumb_kids)[:3]
+            self.assertGreater(mean_b, mean_r)
+
+            # News & Reel MUST strictly ignore use_seasonal_intro=True
+            for iso_theme in ("news", "reel"):
+                sb_iso = ShortsStoryboard(
+                    theme=iso_theme,
+                    voice_style="none",
+                    bgm_path="",
+                    hook_text="",
+                    scenes=[SceneItem(media_path=content_img, media_type="image", duration=2.2, caption="격리", order=0)],
+                    render=RenderConfig(
+                        width=360, height=640, fps=24, transition_sec=0.0,
+                        show_top_ticker=False, show_key_point_banner=False, full_bleed=True,
+                        use_seasonal_intro=True,
+                    ),
+                )
+                out_iso = os.path.join(self.tmp_dir, f"ny_iso_{iso_theme}.mp4")
+                maker.render(sb_iso, out_iso)
+                dur_iso = float(maker._probe_video_duration(out_iso))
+                self.assertLess(abs(dur_iso - dur_base), 0.35, f"{iso_theme} must NOT prepend seasonal intro")
+
+        # 3) Entrypoint defaults check (RenderConfig roundtrip + storyboard builders)
+        rc_rt = RenderConfig.from_dict(RenderConfig(use_seasonal_intro=True).to_dict())
+        self.assertTrue(rc_rt.use_seasonal_intro)
+        self.assertFalse(RenderConfig.from_dict({}).use_seasonal_intro)
+
 
 if __name__ == "__main__":
     unittest.main()

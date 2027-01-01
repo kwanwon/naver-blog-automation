@@ -1216,6 +1216,7 @@ def plan_blog_to_shorts(
                 transition_sfx=True,
                 bgm_ducking=True,
                 append_subscribe_cta=True,
+                use_seasonal_intro=True,
                 target_duration_sec=round(eff_target, 1),
                 speech_speed=eff_speed_preset,
                 speech_rate=eff_speech_rate,

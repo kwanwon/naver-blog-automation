@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import math
 import os
@@ -40,6 +41,59 @@ from modules.sns.tts_narrator import compute_scene_voice_padding, probe_audio_du
 from modules.sns.visual_cards import get_visual_card_spec_path
 
 _VARIETY_MOTION_CYCLE = ("zoom_punch", "pan_diag_tl_br", "zoom_out", "pan_diag_tr_bl", "zoom_in")
+
+SEASONAL_INTRO_WINDOWS: Tuple[Tuple[str, str], ...] = (
+    ("2027-01-01", "2027-01-07"),
+    ("2027-02-05", "2027-02-10"),
+)
+SEASONAL_INTRO_FILENAME = "new_year_2027_intro.mp4"
+
+
+def resolve_active_seasonal_intro_path(
+    today: Optional[datetime.date] = None,
+    settings_path: Optional[str] = None,
+) -> str:
+    """Return active seasonal dojo intro MP4 path when enabled and inside a configured holiday window."""
+    data: dict = {}
+    try:
+        from modules.sns.publish_scheduler import load_sns_automation_settings
+
+        loaded = load_sns_automation_settings(settings_path=settings_path)
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+
+    if data.get("seasonal_intro_enabled") is False:
+        return ""
+
+    cur_date = today if isinstance(today, datetime.date) else datetime.date.today()
+    d_str = cur_date.isoformat()
+    if not any(start <= d_str <= end for start, end in SEASONAL_INTRO_WINDOWS):
+        return ""
+
+    candidates: List[str] = []
+    custom_path = str(data.get("seasonal_intro_path") or "").strip()
+    if custom_path:
+        candidates.append(custom_path)
+
+    try:
+        from utils.path_helper import get_app_data_dir, get_resource_path
+
+        candidates.append(os.path.join(get_app_data_dir(), "sns_intros", SEASONAL_INTRO_FILENAME))
+        candidates.append(get_resource_path(os.path.join("assets", "sns", "intros", SEASONAL_INTRO_FILENAME)))
+    except Exception:
+        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        candidates.append(os.path.join(base_dir, "assets", "sns", "intros", SEASONAL_INTRO_FILENAME))
+
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            try:
+                if os.path.getsize(cand) > 1024:
+                    return cand
+            except OSError:
+                continue
+    return ""
 
 
 def _build_piecewise_linear_expr(points: List[Tuple[float, float]], default_val: float) -> str:
@@ -2753,6 +2807,86 @@ class ShortsMaker:
                         pass
         return False
 
+    def _prepend_seasonal_intro_clip(
+        self,
+        assembled_path: str,
+        intro_path: str,
+        cfg: RenderConfig,
+        work_dir: str,
+    ) -> bool:
+        """Prepend a seasonal greeting intro MP4 before Scene 0 with a smooth 0.30s fade transition."""
+        if not intro_path or not os.path.isfile(intro_path) or not assembled_path or not os.path.isfile(assembled_path):
+            return False
+        W, H = int(cfg.width), int(cfg.height)
+        fps = max(24, int(cfg.fps or 30))
+        intro_dur = float(self._probe_video_duration(intro_path) or 0.0)
+        main_dur = float(self._probe_video_duration(assembled_path) or 0.0)
+        if intro_dur < 0.5 or main_dur < 0.4:
+            return False
+        fade_d = min(0.30, intro_dur * 0.25, main_dur * 0.25)
+        offset = max(0.10, intro_dur - fade_d)
+        intro_has_audio = bool(probe_media(intro_path).get("has_audio"))
+        main_has_audio = bool(probe_media(assembled_path).get("has_audio"))
+        out_path = os.path.join(work_dir, "assembled_seasonal_intro.mp4")
+
+        v_norm = (
+            f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
+            f"crop={W}:{H},setsar=1,fps={fps},format=yuv420p[v0];"
+            f"[1:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
+            f"crop={W}:{H},setsar=1,fps={fps},format=yuv420p[v1];"
+        )
+        if intro_has_audio:
+            a0_src = "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a0];"
+        else:
+            a0_src = f"anullsrc=r=48000:cl=stereo,atrim=0:{intro_dur:.3f},asetpts=PTS-STARTPTS[a0];"
+        if main_has_audio:
+            a1_src = "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a1];"
+        else:
+            a1_src = f"anullsrc=r=48000:cl=stereo,atrim=0:{main_dur:.3f},asetpts=PTS-STARTPTS[a1];"
+
+        fc_xfade = (
+            f"{v_norm}[v0][v1]xfade=transition=fade:duration={fade_d:.3f}:offset={offset:.3f},format=yuv420p[vout];"
+            f"{a0_src}{a1_src}[a0][a1]acrossfade=d={min(0.25, fade_d):.3f}:c1=tri:c2=tri[aout]"
+        )
+        fc_concat = (
+            f"{v_norm}{a0_src}{a1_src}[v0][a0][v1][a1]concat=n=2:v=1:a=1[vout][aout]"
+        )
+
+        for label, fc in (("xfade", fc_xfade), ("concat", fc_concat)):
+            try:
+                cmd = [
+                    "-i", intro_path,
+                    "-i", assembled_path,
+                    "-filter_complex", fc,
+                    "-map", "[vout]",
+                    "-map", "[aout]",
+                    "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", cfg.audio_bitrate,
+                    "-movflags", "+faststart",
+                ]
+                self._run_ffmpeg_with_fallback(cmd, cfg, out_path)
+                if os.path.isfile(out_path) and os.path.getsize(out_path) > 1024:
+                    try:
+                        os.replace(out_path, assembled_path)
+                    except OSError:
+                        shutil.copy2(out_path, assembled_path)
+                        try:
+                            os.remove(out_path)
+                        except OSError:
+                            pass
+                    print(
+                        f"[Step 2] [ShortsMaker] 시즌 인사 인트로 합성 완료 "
+                        f"({os.path.basename(intro_path)}, {intro_dur:.2f}s, {label})"
+                    )
+                    return True
+            except Exception as ex:
+                print(f"[Step 2] [ShortsMaker] 시즌 인사 인트로({label}) 합성 건너뜀: {ex}")
+                if os.path.isfile(out_path):
+                    try:
+                        os.remove(out_path)
+                    except OSError:
+                        pass
+        return False
+
     def _pick_subscribe_cta_backdrop(
         self,
         ordered_scenes: List[SceneItem],
@@ -3111,6 +3245,18 @@ class ShortsMaker:
                 )
             else:
                 self._finalize_no_bgm(assembled_path, abs_out)
+            if (
+                bool(getattr(cfg, "use_seasonal_intro", False))
+                and storyboard.theme not in ("news", "reel")
+            ):
+                seasonal_intro_path = resolve_active_seasonal_intro_path()
+                if seasonal_intro_path:
+                    self._prepend_seasonal_intro_clip(
+                        assembled_path=abs_out,
+                        intro_path=seasonal_intro_path,
+                        cfg=cfg,
+                        work_dir=work_dir,
+                    )
             if os.path.basename(os.path.dirname(abs_out)) == "sns_outputs":
                 try:
                     from modules.sns.storage_cleanup import cleanup_sns_storage
